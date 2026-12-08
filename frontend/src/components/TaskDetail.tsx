@@ -1,0 +1,143 @@
+/**
+ * 任务详情工作区：四个标签页共享同一份任务上下文。
+ *
+ * - 实时监控：阶段推进 + 进度条 + 终端日志（StageMonitor / LogConsole）
+ * - 二创配方：RemixStudio（所见即所得预览 + 保存配方）
+ * - 字幕校对：SubtitleEditor（双语对照 + 1080p 渲染触发）
+ * - 成片导出：ExportPanel（在线预览 / 下载 MP4 / 清理缓存）
+ */
+
+import { useEffect, useState } from "react";
+import {
+  Captions,
+  Clapperboard,
+  MonitorPlay,
+  Rocket,
+} from "lucide-react";
+
+import { ExportPanel } from "./ExportPanel";
+import { LogConsole } from "./LogConsole";
+import { RemixStudio } from "./RemixStudio";
+import { StageMonitor } from "./StageMonitor";
+import { SubtitleEditor } from "./SubtitleEditor";
+import type { TaskMonitor } from "../hooks/useTaskMonitor";
+import type { RemixRecipe, SubtitleItem, TaskResponse } from "../types/api";
+import type { ActionState } from "../types/ui";
+
+export interface TaskDetailProps {
+  task: TaskResponse;
+  monitor: TaskMonitor;
+  recipe: RemixRecipe;
+  onRecipeChange: (next: RemixRecipe) => void;
+  subtitles: SubtitleItem[];
+  onSubtitlesChange: (next: SubtitleItem[]) => void;
+  actions: {
+    retry: { run: () => void; pending: boolean };
+    saveRecipe: { run: () => void; pending: boolean; state: ActionState };
+    saveSubtitles: { run: () => void; pending: boolean; state: ActionState };
+    render: { run: () => void; pending: boolean; state: ActionState };
+    clearCache: { run: () => void; pending: boolean; state: ActionState };
+  };
+}
+
+type TabKey = "monitor" | "recipe" | "subtitles" | "export";
+
+const TABS: { key: TabKey; label: string; icon: typeof MonitorPlay }[] = [
+  { key: "monitor", label: "实时监控", icon: MonitorPlay },
+  { key: "recipe", label: "二创配方", icon: Clapperboard },
+  { key: "subtitles", label: "字幕校对", icon: Captions },
+  { key: "export", label: "成片导出", icon: Rocket },
+];
+
+export function TaskDetail({
+  task,
+  monitor,
+  recipe,
+  onRecipeChange,
+  subtitles,
+  onSubtitlesChange,
+  actions,
+}: TaskDetailProps) {
+  const [tab, setTab] = useState<TabKey>("monitor");
+
+  // 切换任务时回到监控页，避免停留在上一个任务的校对/导出上下文。
+  useEffect(() => {
+    setTab("monitor");
+  }, [task.id]);
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <nav className="flex shrink-0 items-center gap-1 border-b border-zinc-800 px-4 py-2">
+        {TABS.map(({ key, label, icon: Icon }) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setTab(key)}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              tab === key
+                ? "bg-brand-300/15 text-brand-200"
+                : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        {tab === "monitor" ? (
+          <div className="flex min-h-full flex-col gap-4">
+            <StageMonitor
+              task={task}
+              liveStage={monitor.stage}
+              liveProgress={monitor.liveProgress}
+              connection={monitor.state}
+              onRetry={actions.retry.run}
+              retrying={actions.retry.pending}
+              onReconnect={monitor.reconnect}
+            />
+            <div className="flex min-h-[280px] flex-1 flex-col">
+              <LogConsole events={monitor.events} onClear={monitor.clearEvents} />
+            </div>
+          </div>
+        ) : null}
+
+        {tab === "recipe" ? (
+          <RemixStudio
+            taskId={task.id}
+            recipe={recipe}
+            onRecipeChange={onRecipeChange}
+            onSave={actions.saveRecipe.run}
+            saving={actions.saveRecipe.pending}
+            saveState={actions.saveRecipe.state}
+            previewProgress={monitor.liveProgress ?? undefined}
+          />
+        ) : null}
+
+        {tab === "subtitles" ? (
+          <SubtitleEditor
+            taskId={task.id}
+            subtitles={subtitles}
+            onSubtitlesChange={onSubtitlesChange}
+            onSave={actions.saveSubtitles.run}
+            saving={actions.saveSubtitles.pending}
+            saveState={actions.saveSubtitles.state}
+            onRender={actions.render.run}
+            rendering={actions.render.pending}
+            renderState={actions.render.state}
+          />
+        ) : null}
+
+        {tab === "export" ? (
+          <ExportPanel
+            task={task}
+            onClearCache={actions.clearCache.run}
+            clearing={actions.clearCache.pending}
+            clearState={actions.clearCache.state}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,115 @@
+@import "tailwindcss";
+
+/* Dark Studio 设计令牌：品牌色直接取自后端 RemixRecipe 的默认爆款标题色 #FFD400，
+   让界面主色与成片渲染默认参数保持同一套视觉语言。 */
+@theme {
+  --color-brand-50: #fffbe6;
+  --color-brand-100: #fff3b0;
+  --color-brand-200: #ffe97a;
+  --color-brand-300: #ffd400;
+  --color-brand-400: #e0b800;
+  --color-brand-500: #b89500;
+  --color-brand-600: #8f7000;
+  --color-brand-700: #664f00;
+  --color-brand-800: #3d2f00;
+  --color-brand-900: #1c1500;
+
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", "Menlo", ui-monospace,
+    "Cascadia Code", monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-zinc-950 text-zinc-200 antialiased;
+    font-family: var(--font-sans);
+    font-feature-settings: "tnum" 1;
+  }
+
+  /* 暗色滚动条：避免原生亮色滚动条割裂工作台质感 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #3f3f46 #09090b;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #09090b;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #3f3f46;
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: #52525b;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-brand-300;
+  }
+}
+
+@layer components {
+  /* 通用面板 */
+  .studio-panel {
+    @apply rounded-xl border border-zinc-800 bg-zinc-900/60;
+  }
+
+  /* 主按钮：品牌实心 */
+  .studio-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand-300
+      px-3 py-1.5 text-sm font-semibold text-zinc-950 transition
+      hover:bg-brand-200 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  /* 次按钮：暗色描边 */
+  .studio-btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700
+      bg-zinc-800/60 px-3 py-1.5 text-sm font-medium text-zinc-200 transition
+      hover:border-zinc-600 hover:bg-zinc-700/60 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  /* 危险按钮 */
+  .studio-btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-900/70
+      bg-rose-950/40 px-3 py-1.5 text-sm font-medium text-rose-300 transition
+      hover:border-rose-700 hover:bg-rose-900/40 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .studio-input {
+    @apply w-full rounded-lg border border-zinc-700 bg-zinc-950/70 px-2.5 py-1.5 text-sm
+      text-zinc-100 placeholder:text-zinc-600 transition
+      focus:border-brand-400 focus:outline-none;
+  }
+
+  .studio-label {
+    @apply mb-1 block text-xs font-medium tracking-wide text-zinc-400;
+  }
+
+  /* 滑块：统一为品牌色轨道 */
+  .studio-range {
+    @apply h-1.5 w-full cursor-pointer appearance-none rounded-full bg-zinc-700;
+  }
+
+  .studio-range::-webkit-slider-thumb {
+    @apply h-3.5 w-3.5 appearance-none rounded-full bg-brand-300 shadow
+      ring-2 ring-zinc-900 transition;
+  }
+
+  .studio-range::-moz-range-thumb {
+    @apply h-3.5 w-3.5 rounded-full border-0 bg-brand-300 shadow ring-2 ring-zinc-900;
+  }
+}

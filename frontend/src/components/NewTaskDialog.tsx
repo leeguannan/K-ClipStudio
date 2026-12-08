@@ -1,0 +1,298 @@
+/**
+ * 新建任务弹窗。
+ * 提交 POST /api/tasks：source_url 必填，其余按后端 TaskCreate 契约可选。
+ */
+
+import { useEffect, useRef, useState } from "react";
+import { LoaderCircle, Plus, Trash2, X } from "lucide-react";
+
+import type { OutputPreset, TaskCreate } from "../types/api";
+
+export interface NewTaskDialogProps {
+  open: boolean;
+  onClose: () => void;
+  /** 提交任务；失败时抛出异常，错误信息由弹窗展示。 */
+  onSubmit: (payload: TaskCreate) => Promise<void>;
+}
+
+interface GlossaryRow {
+  id: number;
+  key: string;
+  value: string;
+}
+
+let glossarySeed = 0;
+
+const emptyForm = () => ({
+  sourceUrl: "",
+  cookiesPath: "",
+  outputPreset: "portrait_1080p" as OutputPreset,
+  autoPipeline: false,
+  demucsEnabled: false,
+  glossary: [] as GlossaryRow[],
+});
+
+export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
+  const [form, setForm] = useState(emptyForm);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+
+  // 每次打开都重置表单，避免上一次残留的源地址被误提交。
+  useEffect(() => {
+    if (open) {
+      setForm(emptyForm());
+      setError(null);
+      window.setTimeout(() => urlInputRef.current?.focus(), 30);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !submitting) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, submitting, onClose]);
+
+  if (!open) return null;
+
+  const patch = (next: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...next }));
+
+  const addGlossaryRow = () =>
+    setForm((prev) => ({
+      ...prev,
+      glossary: [...prev.glossary, { id: ++glossarySeed, key: "", value: "" }],
+    }));
+
+  const updateGlossaryRow = (id: number, field: "key" | "value", value: string) =>
+    setForm((prev) => ({
+      ...prev,
+      glossary: prev.glossary.map((row) =>
+        row.id === id ? { ...row, [field]: value } : row,
+      ),
+    }));
+
+  const removeGlossaryRow = (id: number) =>
+    setForm((prev) => ({
+      ...prev,
+      glossary: prev.glossary.filter((row) => row.id !== id),
+    }));
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const sourceUrl = form.sourceUrl.trim();
+    if (!sourceUrl) {
+      setError("请填写视频源 URL");
+      return;
+    }
+
+    // 专有名词表：丢弃空行与半截行，只提交键值皆有的条目。
+    const glossary: Record<string, string> = {};
+    for (const row of form.glossary) {
+      const key = row.key.trim();
+      const value = row.value.trim();
+      if (key && value) glossary[key] = value;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSubmit({
+        source_url: sourceUrl,
+        cookies_path: form.cookiesPath.trim() || null,
+        output_preset: form.outputPreset,
+        auto_pipeline: form.autoPipeline,
+        demucs_enabled: form.demucsEnabled,
+        glossary,
+      });
+      onClose();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/70 p-4 backdrop-blur-sm"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !submitting) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="new-task-title"
+        className="studio-panel my-8 w-full max-w-2xl border-zinc-700 bg-zinc-900 shadow-2xl shadow-black/60"
+      >
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+          <h2 id="new-task-title" className="text-sm font-semibold text-zinc-100">
+            新建二创任务
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+            aria-label="关闭"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4 px-5 py-4">
+          <div>
+            <label className="studio-label" htmlFor="source-url">
+              视频源 URL <span className="text-rose-400">*</span>
+            </label>
+            <input
+              id="source-url"
+              ref={urlInputRef}
+              value={form.sourceUrl}
+              onChange={(event) => patch({ sourceUrl: event.target.value })}
+              placeholder="https://www.youtube.com/watch?v=..."
+              className="studio-input font-mono text-xs"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <span className="studio-label">成片画幅</span>
+              <div className="flex gap-2">
+                {(
+                  [
+                    { value: "portrait_1080p", label: "竖屏 1080×1920" },
+                    { value: "landscape_1080p", label: "横屏 1920×1080" },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => patch({ outputPreset: option.value })}
+                    className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                      form.outputPreset === option.value
+                        ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
+                        : "border-zinc-700 bg-zinc-900/70 text-zinc-400 hover:border-zinc-600"
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <span className="studio-label">流水线选项</span>
+              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900/70 px-3 py-2">
+                <span className="text-xs text-zinc-300">
+                  auto_pipeline
+                  <span className="ml-1.5 text-[10px] text-zinc-500">全自动直出</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={form.autoPipeline}
+                  onChange={(event) => patch({ autoPipeline: event.target.checked })}
+                  className="h-4 w-4 accent-[#ffd400]"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900/70 px-3 py-2">
+                <span className="text-xs text-zinc-300">
+                  demucs_enabled
+                  <span className="ml-1.5 text-[10px] text-zinc-500">强噪人声分离</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={form.demucsEnabled}
+                  onChange={(event) => patch({ demucsEnabled: event.target.checked })}
+                  className="h-4 w-4 accent-[#ffd400]"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-1 flex items-center justify-between">
+              <span className="studio-label mb-0">专有名词表 glossary（韩文原词 → 中文译名）</span>
+              <button
+                type="button"
+                onClick={addGlossaryRow}
+                className="inline-flex items-center gap-1 text-xs text-brand-300 transition hover:text-brand-200"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                添加条目
+              </button>
+            </div>
+            {form.glossary.length === 0 ? (
+              <p className="rounded-lg border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-600">
+                可选。用于修正翻译阶段的专有名词，例如 <span className="font-mono">예능 → 综艺</span>
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {form.glossary.map((row) => (
+                  <div key={row.id} className="flex items-center gap-1.5">
+                    <input
+                      value={row.key}
+                      onChange={(event) => updateGlossaryRow(row.id, "key", event.target.value)}
+                      placeholder="韩文原词"
+                      className="studio-input flex-1 font-mono text-xs"
+                    />
+                    <span className="text-zinc-600">→</span>
+                    <input
+                      value={row.value}
+                      onChange={(event) => updateGlossaryRow(row.id, "value", event.target.value)}
+                      placeholder="中文译名"
+                      className="studio-input flex-1 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeGlossaryRow(row.id)}
+                      className="rounded p-1.5 text-zinc-600 transition hover:bg-rose-950/60 hover:text-rose-300"
+                      aria-label="删除条目"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="studio-label" htmlFor="cookies-path">
+              cookies.txt 绝对路径（可选）
+            </label>
+            <input
+              id="cookies-path"
+              value={form.cookiesPath}
+              onChange={(event) => patch({ cookiesPath: event.target.value })}
+              placeholder="/Users/you/cookies.txt"
+              className="studio-input font-mono text-xs"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+
+          {error ? (
+            <p className="rounded-lg border border-rose-800/70 bg-rose-950/50 px-3 py-2 text-xs text-rose-300">
+              {error}
+            </p>
+          ) : null}
+
+          <div className="flex justify-end gap-2 border-t border-zinc-800 pt-3.5">
+            <button type="button" onClick={onClose} className="studio-btn" disabled={submitting}>
+              取消
+            </button>
+            <button type="submit" className="studio-btn-primary" disabled={submitting}>
+              {submitting ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
+              {submitting ? "提交中" : "创建任务"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
