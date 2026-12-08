@@ -23,10 +23,21 @@ from .schemas import EventType, RemixRecipe, SubtitleItem, TaskResponse, TaskSta
 
 # 可 JSON 序列化、需要在编/解码时特殊处理的列。
 _JSON_LIST_FIELDS = ("subtitles", "completed_stages")
-_JSON_DICT_FIELDS = ("media_info",)
+_JSON_DICT_FIELDS = ("media_info", "glossary")
 _JSON_MODEL_FIELDS = ("recipe",)
 _DATETIME_FIELDS = ("created_at", "updated_at")
 _STATUS_FIELDS = ("status", "current_stage")
+_BOOL_FIELDS = ("auto_pipeline", "demucs_enabled")
+
+# 进程重启时需要被判定为“僵尸态”的运行中阶段（终态/排队/待审不在此列）。
+_INTERRUPTED_STATUSES: tuple[TaskStatus, ...] = (
+    TaskStatus.DOWNLOADING,
+    TaskStatus.AUDIO_PROCESSING,
+    TaskStatus.TRANSCRIBING,
+    TaskStatus.TRANSLATING,
+    TaskStatus.RENDERING,
+)
+_INTERRUPTED_ERROR = "服务重启中断，可点击重试从断点恢复"
 
 
 def default_db_path() -> Path:
@@ -82,10 +93,14 @@ class Database:
                 id               TEXT PRIMARY KEY,
                 source_url       TEXT NOT NULL,
                 cookies_path     TEXT,
+                title            TEXT,
                 status           TEXT NOT NULL,
                 progress         REAL NOT NULL DEFAULT 0,
                 current_stage    TEXT,
                 completed_stages TEXT NOT NULL DEFAULT '[]',
+                auto_pipeline    INTEGER NOT NULL DEFAULT 0,
+                demucs_enabled   INTEGER NOT NULL DEFAULT 0,
+                glossary         TEXT NOT NULL DEFAULT '{}',
                 workdir          TEXT,
                 source_path      TEXT,
                 proxy_path       TEXT,
@@ -113,7 +128,29 @@ class Database:
                 ON task_events(task_id, seq);
             """
         )
+        self._migrate_columns()
         self._conn.commit()
+
+    def _migrate_columns(self) -> None:
+        """对旧版本地 .db 平滑补列：PRAGMA 探测缺失列后逐条 ALTER TABLE。
+
+        SQLite 的 ADD COLUMN 支持 NOT NULL + DEFAULT，旧行自动取默认值，
+        因此 M1 时期已存在的数据库无需手工迁移即可继续使用。
+        """
+        assert self._conn is not None
+        existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(tasks)")}
+        additions = {
+            "title": "ALTER TABLE tasks ADD COLUMN title TEXT",
+            "auto_pipeline":
+                "ALTER TABLE tasks ADD COLUMN auto_pipeline INTEGER NOT NULL DEFAULT 0",
+            "demucs_enabled":
+                "ALTER TABLE tasks ADD COLUMN demucs_enabled INTEGER NOT NULL DEFAULT 0",
+            "glossary":
+                "ALTER TABLE tasks ADD COLUMN glossary TEXT NOT NULL DEFAULT '{}'",
+        }
+        for column, ddl in additions.items():
+            if column not in existing:
+                self._conn.execute(ddl)
 
     # ---- 任务 CRUD ------------------------------------------------------
 
@@ -123,25 +160,42 @@ class Database:
         source_url: str,
         workdir: str,
         cookies_path: str | None,
+        output_preset: str = "portrait_1080p",
+        auto_pipeline: bool = False,
+        demucs_enabled: bool = False,
+        glossary: dict[str, str] | None = None,
     ) -> TaskResponse:
         now = datetime.now(timezone.utc).isoformat()
+        # 创建即固化一份带全部安全默认值的强类型配方，后续模块只读/改这份结构。
+        recipe = RemixRecipe(output_preset=output_preset)
+        glossary = glossary or {}
 
         def _insert() -> None:
             assert self._conn is not None
             self._conn.execute(
                 """
                 INSERT INTO tasks (
-                    id, source_url, cookies_path, status, progress, current_stage,
-                    completed_stages, workdir, media_info, subtitles, recipe,
+                    id, source_url, cookies_path, title, status, progress, current_stage,
+                    completed_stages, auto_pipeline, demucs_enabled, glossary,
+                    workdir, media_info, subtitles, recipe,
                     error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 0, NULL, '[]', ?, '{}', '[]', NULL, NULL, ?, ?)
+                ) VALUES (
+                    ?, ?, ?, NULL, ?, 0, NULL,
+                    '[]', ?, ?, ?,
+                    ?, '{}', '[]', ?,
+                    NULL, ?, ?
+                )
                 """,
                 (
                     task_id,
                     source_url,
                     cookies_path,
                     TaskStatus.QUEUED.value,
+                    int(auto_pipeline),
+                    int(demucs_enabled),
+                    json.dumps(glossary, ensure_ascii=False),
                     workdir,
+                    recipe.model_dump_json(),
                     now,
                     now,
                 ),
@@ -219,6 +273,33 @@ class Database:
         async with self._lock:
             return await asyncio.to_thread(_select)
 
+    async def recover_interrupted_tasks(self) -> int:
+        """启动期僵尸态清理：把残留在运行中阶段的任务统一标记为 FAILED。
+
+        进程异常退出后，处于 DOWNLOADING/音频/转写/翻译/渲染的任务不可能自行
+        恢复；统一置 FAILED 并写入可重试提示，用户可走断点 retry 续跑。
+        返回受影响行数。QUEUED / AWAITING_REVIEW / 终态任务不受影响。
+        """
+        statuses = [s.value for s in _INTERRUPTED_STATUSES]
+        placeholders = ", ".join("?" for _ in statuses)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _update() -> int:
+            assert self._conn is not None
+            cur = self._conn.execute(
+                f"""
+                UPDATE tasks
+                   SET status = ?, error = ?, updated_at = ?
+                 WHERE status IN ({placeholders})
+                """,
+                (TaskStatus.FAILED.value, _INTERRUPTED_ERROR, now, *statuses),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+        async with self._lock:
+            return await asyncio.to_thread(_update)
+
     # ---- 事件总线持久化 -------------------------------------------------
 
     async def append_event(
@@ -228,14 +309,19 @@ class Database:
         message: str = "",
         data: dict | None = None,
     ) -> int:
-        """追加一条事件并返回其 seq。seq 在任务内单调递增、落盘原子。"""
+        """追加一条事件并返回其 seq。
+
+        seq 从 1 开始、任务内单调递增且落盘原子：COALESCE(MAX(seq), 0)+1 保证
+        首条事件 seq=1，默认 after_seq=0 建连 SSE 即可收到它（修复 seq=0 首帧
+        在去重/续传语义下易丢的隐患）。
+        """
         payload = data or {}
         now = datetime.now(timezone.utc).isoformat()
 
         def _insert() -> int:
             assert self._conn is not None
             row = self._conn.execute(
-                "SELECT COALESCE(MAX(seq), -1) AS m FROM task_events WHERE task_id = ?",
+                "SELECT COALESCE(MAX(seq), 0) AS m FROM task_events WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             seq = int(row["m"]) + 1
@@ -291,6 +377,8 @@ class Database:
             return json.dumps(value, default=_json_default)
         if key in _STATUS_FIELDS:
             return value.value if isinstance(value, TaskStatus) else str(value)
+        if key in _BOOL_FIELDS:
+            return 1 if value else 0
         if key in _DATETIME_FIELDS and isinstance(value, datetime):
             return value.isoformat()
         return value
@@ -306,10 +394,14 @@ class Database:
         return TaskResponse(
             id=row["id"],
             source_url=row["source_url"],
+            title=row["title"],
             status=TaskStatus(row["status"]),
             progress=row["progress"],
             current_stage=TaskStatus(current) if current else None,
             completed_stages=completed,
+            auto_pipeline=bool(row["auto_pipeline"]),
+            demucs_enabled=bool(row["demucs_enabled"]),
+            glossary=json.loads(row["glossary"] or "{}"),
             workdir=row["workdir"],
             source_path=row["source_path"],
             proxy_path=row["proxy_path"],

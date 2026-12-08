@@ -22,6 +22,7 @@ import importlib.util
 import json
 import logging
 import shutil
+import time
 import uuid
 from pathlib import Path
 
@@ -34,6 +35,12 @@ logger = logging.getLogger(__name__)
 # SSE 心跳间隔与订阅队列容量。
 _SSE_KEEPALIVE_SECONDS = 15
 _QUEUE_MAXSIZE = 1000
+
+# 进度回调防洪峰：百分比变化 >=1 个点且距上次推送 >=0.5s 才放行（100% 除外）。
+_PROGRESS_MIN_DELTA = 1.0
+_PROGRESS_MIN_INTERVAL = 0.5
+# 不落盘的实时进度帧在 SSE 流中的固定 seq（持久化事件 seq 从 1 起，永不冲突）。
+_EPHEMERAL_PROGRESS_SEQ = -1
 
 # 重计算阶段：这些阶段的执行必须持有全局重计算锁。下载不在其中。
 _HEAVY_STAGES: frozenset[TaskStatus] = frozenset(
@@ -107,11 +114,22 @@ class Orchestrator:
         self._running: set[str] = set()
         self._jobs: dict[str, asyncio.Task] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
+        # 每任务的进度节流状态：task_id -> (上次放行百分比, 上次放行单调时间)。
+        self._progress_state: dict[str, tuple[float, float]] = {}
+        # 进度纪元：每轮下载阶段递增，收尾后旧纪元的迟到回调（线程桥接协程可能
+        # 在阶段收尾写入 progress=100 之后才被调度）一律作废，防止终值被回退覆盖。
+        self._progress_epoch: dict[str, int] = {}
 
     # ---- 任务创建与调度 -------------------------------------------------
 
     async def create_task(
-        self, source_url: str, cookies_path: str | None
+        self,
+        source_url: str,
+        cookies_path: str | None,
+        output_preset: str = "portrait_1080p",
+        auto_pipeline: bool = False,
+        demucs_enabled: bool = False,
+        glossary: dict[str, str] | None = None,
     ) -> TaskResponse:
         task_id = uuid.uuid4().hex[:12]
         workdir = self.tasks_root / task_id
@@ -121,6 +139,10 @@ class Orchestrator:
             source_url=source_url,
             workdir=str(workdir),
             cookies_path=cookies_path,
+            output_preset=output_preset,
+            auto_pipeline=auto_pipeline,
+            demucs_enabled=demucs_enabled,
+            glossary=glossary,
         )
         await self._publish(task_id, EventType.LOG, "任务已创建，进入队列")
         return task
@@ -155,6 +177,8 @@ class Orchestrator:
             await self._fail(task_id, f"{type(exc).__name__}: {exc}")
         finally:
             self._running.discard(task_id)
+            self._progress_state.pop(task_id, None)
+            self._progress_epoch.pop(task_id, None)
 
     async def _advance(self, task_id: str, stage: TaskStatus) -> None:
         """从指定阶段开始顺序推进，直到 COMPLETED、FAILED 或撞上未实现阶段。"""
@@ -177,8 +201,9 @@ class Orchestrator:
                 async with self._heavy_lock:
                     raise StageNotImplementedError(current.value)
             elif current == TaskStatus.AWAITING_REVIEW:
-                async with self._heavy_lock:
-                    raise StageNotImplementedError(current.value)
+                # 人工等待阶段不占用重计算锁（M1 仍按未实现处理；M2/M3 接入后
+                # 改为落库挂起并退出协程，等待校对回调驱动后续渲染）。
+                raise StageNotImplementedError(current.value)
             elif current == TaskStatus.COMPLETED:
                 await self._complete(task_id)
                 return
@@ -188,6 +213,10 @@ class Orchestrator:
     async def _stage_download(self, task_id: str) -> None:
         task = await self._require_task(task_id)
         workdir = Path(task.workdir) if task.workdir else self.tasks_root / task_id
+        # 新一轮下载：重置节流基线并推进纪元，使上一轮残留的迟到回调全部作废。
+        self._progress_state.pop(task_id, None)
+        epoch = self._progress_epoch.get(task_id, 0) + 1
+        self._progress_epoch[task_id] = epoch
 
         # 断点：产物齐备则跳过实际下载，直接复用。
         if (
@@ -202,15 +231,16 @@ class Orchestrator:
             return
 
         cookies_path = await self.db.get_cookies_path(task_id)
-        on_progress = self._threadsafe_progress(task_id)
+        on_progress = self._threadsafe_progress(task_id, epoch)
 
         await self.db.update_task(task_id, status=TaskStatus.DOWNLOADING, progress=0.0)
-        source = await self.downloader.download(
+        outcome = await self.downloader.download(
             source_url=task.source_url,
             workdir=workdir,
             cookies_path=cookies_path,
             on_progress=on_progress,
         )
+        source = outcome.source_path
         media_info: MediaInfo = await self.downloader.probe(source)
         proxy_path = workdir / "proxy_480p.mp4"
         await self.downloader.make_proxy(
@@ -219,16 +249,21 @@ class Orchestrator:
             duration=media_info.duration,
             on_progress=on_progress,
         )
+        # 下载/转码回调生命周期到此结束；推进纪元，使线程桥接队列中尚未执行的
+        # 迟到回调全部作废，保证下面写入的 progress=100 是不可被回退的权威终值。
+        self._progress_epoch[task_id] = epoch + 1
 
         await self.db.update_task(
             task_id,
+            title=outcome.title,
             source_path=str(source),
             proxy_path=str(proxy_path),
             media_info=media_info.to_dict(),
             progress=100.0,
         )
-        await self._publish(
-            task_id, EventType.PROGRESS, "采集完成",
+        # 采集完成帧同样只走实时总线（PROGRESS 不落盘），100% 已在 DB 进度落库。
+        await self._publish_progress(
+            task_id, "采集完成",
             {"progress": 100.0, "media_info": media_info.to_dict()},
         )
 
@@ -277,7 +312,9 @@ class Orchestrator:
             raise TaskConflictError("任务工作目录缺失")
 
         workdir = Path(task.workdir).resolve()
-        if not str(workdir).startswith(str(self.tasks_root.resolve())):
+        # is_relative_to 按路径段判定，杜绝 tasks_root 兄弟目录同名前缀绕过
+        # （旧的 str.startswith 会把 tasks_root_evil 之类误判为子路径）。
+        if not workdir.is_relative_to(self.tasks_root.resolve()):
             raise TaskConflictError("工作目录越界，拒绝清理")
 
         removed: list[str] = []
@@ -334,9 +371,13 @@ class Orchestrator:
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
                     continue
-                if event["seq"] <= seen_seq:
-                    continue
-                seen_seq = event["seq"]
+                # 仅持久化事件（seq>0）参与序号去重；seq=-1 的实时 PROGRESS 帧
+                # 不落盘、不推进 seen_seq，因此既不会被历史序号误杀，也不会反过来
+                # 把后续真正的持久化事件顶掉。
+                if event["seq"] > 0:
+                    if event["seq"] <= seen_seq:
+                        continue
+                    seen_seq = event["seq"]
                 yield _sse_format(event)
                 if event["type"] in (EventType.COMPLETED, EventType.FAILED):
                     return
@@ -401,26 +442,76 @@ class Orchestrator:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
 
-    def _threadsafe_progress(self, task_id: str):
-        """把工作线程内的同步下载进度桥接回事件循环（非阻塞）。"""
+    def _threadsafe_progress(self, task_id: str, epoch: int):
+        """把工作线程内的同步下载进度桥接回事件循环（非阻塞）。
+
+        闭包捕获调用方的进度纪元；阶段收尾 bump 纪元后，线程桥接队列中迟到的
+        旧回调会在 _handle_download_progress 入口被识别并丢弃。
+        """
         loop = self._loop or asyncio.get_running_loop()
 
         def _hook(percent: float, message: str) -> None:
             asyncio.run_coroutine_threadsafe(
-                self._handle_download_progress(task_id, percent, message), loop
+                self._handle_download_progress(task_id, percent, message, epoch),
+                loop,
             )
 
         return _hook
 
     async def _handle_download_progress(
-        self, task_id: str, percent: float, message: str
+        self, task_id: str, percent: float, message: str, epoch: int
     ) -> None:
+        """桥接下载/转码进度：节流后更新 DB 进度并投递不落盘的实时 PROGRESS 帧。
+
+        防洪峰规则：百分比帧需同时满足变化量 >=1 个点且距上次放行 >=0.5s；
+        percent>=100 强制放行。总量未知（percent<0）的帧仅按 0.5s 时间窗限流。
+        PROGRESS 事件不写 task_events 表，seq 固定 -1，只更新 tasks.progress 并
+        走内存总线，避免 yt-dlp 高频回调灌爆 SQLite 与 SSE 队列。
+        """
+        # 旧纪元的迟到回调（阶段已收尾、终值 100 已落库）直接作废，防止回退。
+        if self._progress_epoch.get(task_id) != epoch:
+            return
+        now = time.monotonic()
+        last_percent, last_time = self._progress_state.get(task_id, (0.0, 0.0))
+
+        if percent >= 100.0:
+            allowed = True
+        elif percent >= 0.0:
+            allowed = (
+                abs(percent - last_percent) >= _PROGRESS_MIN_DELTA
+                and (now - last_time) >= _PROGRESS_MIN_INTERVAL
+            )
+        else:
+            # 总量未知：没有可比百分比，退化为纯时间窗限流。
+            allowed = (now - last_time) >= _PROGRESS_MIN_INTERVAL
+        if not allowed:
+            return
+
+        self._progress_state[task_id] = (
+            percent if percent >= 0 else last_percent,
+            now,
+        )
         if percent >= 0:
             await self.db.update_task(task_id, progress=round(percent, 2))
-        await self._publish(
-            task_id, EventType.PROGRESS, message,
+        await self._publish_progress(
+            task_id,
+            message,
             {"progress": percent} if percent >= 0 else {},
         )
+
+    async def _publish_progress(
+        self, task_id: str, message: str, data: dict
+    ) -> dict:
+        """发布不落盘的实时进度帧（seq 固定 -1，仅进内存 EventBus）。"""
+        event = {
+            "seq": _EPHEMERAL_PROGRESS_SEQ,
+            "task_id": task_id,
+            "type": EventType.PROGRESS,
+            "message": message,
+            "data": data,
+        }
+        self.bus.publish(task_id, event)
+        return event
 
     async def _mark_stage_done(self, task_id: str, stage: TaskStatus) -> None:
         task = await self._require_task(task_id)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -52,9 +53,18 @@ _orchestrator = Orchestrator(
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await _db.connect()
+    # 启动即清理上次进程异常退出残留的“运行中”僵尸任务，统一转 FAILED 待重试。
+    recovered = await _db.recover_interrupted_tasks()
+    if recovered:
+        logger.warning(
+            "启动恢复：%d 个中断任务已标记为 FAILED，可断点重试", recovered
+        )
     yield
     await _db.close()
 
@@ -70,6 +80,8 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://localhost:4173",
         "http://127.0.0.1:4173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -88,6 +100,10 @@ async def create_task(body: TaskCreate) -> TaskResponse:
     task = await _orchestrator.create_task(
         source_url=body.source_url,
         cookies_path=body.cookies_path,
+        output_preset=body.output_preset,
+        auto_pipeline=body.auto_pipeline,
+        demucs_enabled=body.demucs_enabled,
+        glossary=body.glossary,
     )
     # 后台跑流水线，请求立即返回，进度经 SSE 推送。
     _orchestrator.spawn_pipeline(task.id)

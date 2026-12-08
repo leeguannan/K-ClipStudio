@@ -59,6 +59,14 @@ class MediaInfo:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class DownloadOutcome:
+    """一次下载的产物：落盘源文件路径与 yt-dlp 提取的原视频标题。"""
+
+    source_path: Path
+    title: str | None
+
+
 class VideoDownloader:
     """封装 yt-dlp 下载、ffprobe 探测与代理片生成。"""
 
@@ -79,8 +87,8 @@ class VideoDownloader:
         workdir: Path,
         cookies_path: str | None = None,
         on_progress: ProgressHook | None = None,
-    ) -> Path:
-        """下载源视频到 workdir，返回落盘文件的绝对路径。"""
+    ) -> DownloadOutcome:
+        """下载源视频到 workdir，返回落盘文件路径与原视频标题。"""
         workdir = Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
         if cookies_path is not None and not Path(cookies_path).is_file():
@@ -88,7 +96,7 @@ class VideoDownloader:
 
         before = {p.name for p in workdir.iterdir()}
         try:
-            await asyncio.to_thread(
+            title = await asyncio.to_thread(
                 self._blocking_download, source_url, workdir, cookies_path, on_progress
             )
         except DownloaderError:
@@ -99,8 +107,8 @@ class VideoDownloader:
         source = self._locate_new_file(workdir, before)
         if source is None:
             raise DownloaderError("下载结束但未在工作目录发现新增的视频文件")
-        logger.info("下载完成: %s", source)
-        return source
+        logger.info("下载完成: %s (title=%s)", source, title)
+        return DownloadOutcome(source_path=source, title=title)
 
     async def probe(self, video_path: Path) -> MediaInfo:
         """用 ffprobe 读取宽高、FPS、时长与音视频编码。"""
@@ -175,7 +183,8 @@ class VideoDownloader:
         workdir: Path,
         cookies_path: str | None,
         on_progress: ProgressHook | None,
-    ) -> None:
+    ) -> str | None:
+        """阻塞下载（工作线程内执行），返回 yt-dlp 提取到的原视频标题。"""
         try:
             from yt_dlp import YoutubeDL
         except ImportError as exc:  # 显式安装指引，不暴露裸 ImportError
@@ -183,12 +192,20 @@ class VideoDownloader:
                 "未安装 yt_dlp，请先执行 pip install -r backend/requirements.txt"
             ) from exc
 
+        # 独立视频流+音频流会各自触发一次 finished；只让第一次上抛 100%，
+        # 第二次静默吞掉，避免前端看到无意义的 100% 闪跳。
+        finished_emitted = False
+
         def hook(data: dict) -> None:
+            nonlocal finished_emitted
             if on_progress is None:
                 return
             status = data.get("status")
             if status == "finished":
-                on_progress(100.0, "下载完成，等待合并/收尾")
+                if finished_emitted:
+                    return
+                finished_emitted = True
+                on_progress(100.0, "流下载完成，等待合并/收尾")
                 return
             if status != "downloading":
                 return
@@ -214,7 +231,12 @@ class VideoDownloader:
             ydl_opts["cookiefile"] = cookies_path
 
         with YoutubeDL(ydl_opts) as ydl:
-            ydl.download([source_url])
+            # download=True：一次调用同时完成元数据提取与下载，info 字典带 title。
+            info = ydl.extract_info(source_url, download=True)
+        if isinstance(info, dict):
+            title = info.get("title")
+            return str(title) if title else None
+        return None
 
     # ---- ffprobe 解析 ---------------------------------------------------
 

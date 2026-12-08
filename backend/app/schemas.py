@@ -88,32 +88,63 @@ class SubtitleItem(BaseModel):
         return v
 
 
-class RemixRecipe(BaseModel):
-    """重混配方：决定成片画幅、取景框、特效与字幕样式。
+class FrameConfig(BaseModel):
+    """取景框与画面装饰配置（M3 渲染模块消费，字段已冻结）。"""
 
-    仅 ``output_preset`` 在本模块收紧为字面量联合；``frame`` /
-    ``subtitle_style`` 与 ``effects`` 的内部结构留给后续渲染模块细化，
-    这里以开放字典/字符串数组承载，避免提前固化未明确的契约。
+    style: Literal["blur_bg", "solid_bg", "none"] = Field(
+        default="blur_bg", description="竖屏化时的背景填充方式"
+    )
+    bg_color: str = Field(default="#111111", description="solid_bg 时的背景色（十六进制）")
+    top_title_text: str = Field(default="", description="顶部标题文字，空串表示不渲染")
+    top_title_color: str = Field(default="#FFD400", description="顶部标题颜色（十六进制）")
+    watermark_text: str = Field(default="", description="水印文字，空串表示不渲染")
+
+
+class EffectsConfig(BaseModel):
+    """二创特效配置（镜像/变速/调色/进度条/BGM 音量）。"""
+
+    mirror: bool = Field(default=False, description="水平镜像翻转")
+    speed: float = Field(default=1.0, ge=0.8, le=1.5, description="变速倍率")
+    color_preset: Literal["none", "vivid", "warm"] = Field(
+        default="none", description="调色预设"
+    )
+    progress_bar: bool = Field(default=True, description="是否渲染底部进度条")
+    bgm_volume: float = Field(default=0.0, ge=0.0, le=1.0, description="BGM 音量 0-1")
+
+
+class SubtitleStyleConfig(BaseModel):
+    """字幕渲染样式（M3 渲染模块消费，字段已冻结）。"""
+
+    mode: Literal["bilingual_zh_ko", "zh_only"] = Field(
+        default="bilingual_zh_ko", description="双语对照或仅中文"
+    )
+    font_size: int = Field(default=52, ge=20, le=120, description="字号")
+    primary_color: str = Field(default="#FFFFFF", description="字幕主色（十六进制）")
+    outline_color: str = Field(default="#000000", description="字幕描边色（十六进制）")
+    margin_v: int = Field(default=160, ge=0, le=500, description="底部垂直边距（像素）")
+
+
+class RemixRecipe(BaseModel):
+    """重混配方：决定成片画幅、取景框、特效与字幕样式，全部为强类型嵌套模型。
+
+    所有子配置均带安全默认值，创建任务时仅需指定（或默认）``output_preset``，
+    后续模块只能消费这里冻结的字段，不得再传开放字典。
     """
 
     output_preset: Literal["portrait_1080p", "landscape_1080p"] = Field(
-        ..., description="成片画幅预设：竖屏 1080x1920 或横屏 1920x1080"
+        default="portrait_1080p",
+        description="成片画幅预设：竖屏 1080x1920 或横屏 1920x1080",
     )
-    frame: dict[str, Any] = Field(
-        default_factory=dict, description="取景框参数（裁剪/缩放/锚点等），渲染模块细化"
-    )
-    effects: list[str] = Field(
-        default_factory=list, description="启用的特效名称标识列表"
-    )
-    subtitle_style: dict[str, Any] = Field(
-        default_factory=dict, description="字幕样式（字体/字号/描边/位置等）"
-    )
+    frame: FrameConfig = Field(default_factory=FrameConfig)
+    effects: EffectsConfig = Field(default_factory=EffectsConfig)
+    subtitle_style: SubtitleStyleConfig = Field(default_factory=SubtitleStyleConfig)
 
 
 class TaskEvent(BaseModel):
     """事件总线上的单条事件，也是 SSE 推送给前端的载荷。"""
 
-    seq: int = Field(..., ge=0, description="任务内单调递增的事件序号")
+    # 持久化事件 seq 从 1 开始单调递增；不落盘的实时 PROGRESS 帧固定为 -1。
+    seq: int = Field(..., ge=-1, description="任务内单调递增的事件序号；-1 表示不落盘的进度帧")
     task_id: str
     type: EventType
     message: str = ""
@@ -122,11 +153,24 @@ class TaskEvent(BaseModel):
 
 
 class TaskCreate(BaseModel):
-    """创建任务的请求体。"""
+    """创建任务的请求体。除源 URL 外均带安全默认值，支持最小请求体创建。"""
 
     source_url: str = Field(..., min_length=1, description="视频源 URL（yt-dlp 可解析）")
     cookies_path: str | None = Field(
         default=None, description="可选 cookies.txt 的绝对路径，用于受限站点"
+    )
+    output_preset: Literal["portrait_1080p", "landscape_1080p"] = Field(
+        default="portrait_1080p", description="成片画幅预设，写入初始 RemixRecipe"
+    )
+    auto_pipeline: bool = Field(
+        default=False,
+        description="True 则翻译后自动直出；False 在 AWAITING_REVIEW 暂停等待人工校对",
+    )
+    demucs_enabled: bool = Field(
+        default=False, description="是否启用高噪环境下的 demucs 人声分离"
+    )
+    glossary: dict[str, str] = Field(
+        default_factory=dict, description="韩综专有名词映射表（韩文原词 → 中文译名）"
     )
 
 
@@ -139,10 +183,15 @@ class TaskResponse(BaseModel):
 
     id: str
     source_url: str
+    title: str | None = Field(default=None, description="采集后提取的原视频标题")
     status: TaskStatus
     progress: float = Field(default=0.0, ge=0.0, le=100.0)
     current_stage: TaskStatus | None = None
     completed_stages: list[TaskStatus] = Field(default_factory=list)
+
+    auto_pipeline: bool = False
+    demucs_enabled: bool = False
+    glossary: dict[str, str] = Field(default_factory=dict)
 
     workdir: str | None = None
     source_path: str | None = None
