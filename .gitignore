@@ -36,3 +36,6 @@ venv/
 *.log
 .tmp/
 tmp/
+
+# 运行时数据：SQLite 任务库与 tasks/ 素材工作区（默认位于仓库根 data/）
+data/
