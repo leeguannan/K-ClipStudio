@@ -500,6 +500,28 @@ class Orchestrator:
             subtitles=[item.model_dump() for item in translated],
             progress=100.0,
         )
+        # 静默失败防御：模型漏译时 translator 会回退韩文原文，字幕表面上
+        # "翻译完成"却仍是韩语。必须显式广播，避免用户误以为已译好。
+        # 精确口径用 translator.last_fallback_ids（真兜底）；另有启发式
+        # 「译文与原文恰好相同」（如专有名词 I）单独提示人工确认，不误报成未译。
+        fallback_ids = list(getattr(self.translator, "last_fallback_ids", []))
+        if fallback_ids:
+            await self._publish(
+                task_id, EventType.LOG,
+                f"警告：{len(fallback_ids)}/{len(translated)} 条字幕未获得中文译文，"
+                f"已保留韩文原文（ids={fallback_ids[:10]}）",
+            )
+        else:
+            same = [
+                item.id for item in translated
+                if item.zh.strip() == item.ko.strip() and item.ko.strip()
+            ]
+            if same:
+                await self._publish(
+                    task_id, EventType.LOG,
+                    f"提示：{len(same)} 条字幕译文与原文相同"
+                    f"（ids={same[:10]}），请人工确认是否需要改译",
+                )
         await self._publish_progress(
             task_id, f"翻译完成，共 {len(translated)} 条字幕",
             {"progress": 100.0, "stage": TaskStatus.TRANSLATING.value},

@@ -45,6 +45,32 @@ _JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
 # Ollama format="json" 偶尔把数组包在对象里（如 {"translations": [...]}），
 # 按下列优先级解包；都未命中时再退回“字典中第一个 list 值”。
 _WRAPPER_LIST_KEYS = ("items", "subtitles", "translations", "results", "data")
+# 单对象容错时用来识别「这是一条译文」的键名。
+_TRANSLATION_TEXT_KEYS = frozenset({"zh", "text", "translation"})
+
+# Ollama 的 JSON schema 约束：**必须**用它把输出形状钉死成数组。
+# 实测 qwen2.5:7b 在 ``format="json"`` 下只保证「是合法 JSON」，不保证「是数组」——
+# 模型会返回单对象 ``{"id": 1, "zh": "..."}``，导致整批解析失败、重试耗尽后
+# **静默回退韩文原文**（流水线仍显示「翻译完成」，字幕却还是韩语）。
+# 改用 schema 约束后模型稳定输出 ``{"translations": [{"id":..,"zh":..}, ...]}``，
+# 且 "translations" 已在 _WRAPPER_LIST_KEYS 中，既有解包逻辑直接命中。
+_TRANSLATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "translations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "zh": {"type": "string"},
+                },
+                "required": ["id", "zh"],
+            },
+        }
+    },
+    "required": ["translations"],
+}
 
 _SYSTEM_PROMPT = """你是资深韩综字幕翻译，为中国观众翻译韩语综艺字幕。
 
@@ -90,6 +116,9 @@ class SubtitleTranslator:
         self.request_timeout = request_timeout
         # 单批最大尝试轮数 = 首次 + max_retries 次重试。
         self.max_retries = max_retries
+        # 最近一次 translate() 中真正「没拿到译文」的条目 id（精确口径）。
+        # 与「译文与原文恰好相同」区分开：后者模型确实给了译文，只是内容相同。
+        self.last_fallback_ids: list[int] = []
 
     async def translate(
         self,
@@ -101,11 +130,14 @@ class SubtitleTranslator:
         if not items:
             return []
         glossary = glossary or {}
+        # 先清空，避免上一次调用的残留被当成本次结果。
+        self.last_fallback_ids = []
         # model_copy 隔离：审校阶段允许整体替换字幕列表，翻译阶段不就地改对象。
         results = [item.model_copy() for item in items]
         total = len(results)
 
         async with httpx.AsyncClient(timeout=self.request_timeout) as client:
+            fallback_ids: list[int] = []
             try:
                 for start in range(0, total, self.batch_size):
                     batch = results[start : start + self.batch_size]
@@ -118,7 +150,11 @@ class SubtitleTranslator:
                     for item in batch:
                         zh = mapping.get(item.id)
                         # 兜底：模型漏译/空串一律回退韩文原文，保证流程不崩。
-                        item.zh = self._sanitize(zh) if zh else item.ko
+                        if zh:
+                            item.zh = self._sanitize(zh)
+                        else:
+                            item.zh = item.ko
+                            fallback_ids.append(item.id)
                     done = min(start + len(batch), total)
                     if on_progress:
                         on_progress(
@@ -129,6 +165,14 @@ class SubtitleTranslator:
             finally:
                 # 铁律：无论成功、部分兜底还是异常，都尝试立即卸载模型释放内存。
                 await self.unload(client)
+        if fallback_ids:
+            # 静默兜底是本项目最忌讳的失败形态：字幕看起来"翻译完成"却仍是韩语。
+            # 必须留下显式痕迹，交由调用方广播到前端日志。
+            logger.warning(
+                "翻译兜底：%d/%d 条未获得中文译文，已保留韩文原文（ids=%s）",
+                len(fallback_ids), total, fallback_ids[:20],
+            )
+        self.last_fallback_ids = fallback_ids
         return results
 
     async def _translate_batch(
@@ -168,7 +212,17 @@ class SubtitleTranslator:
                     ) from exc
                 # 内容级错误（模型有响应但 JSON 缺条/格式偏差）：记录 hint 后重试，
                 # 重试耗尽则跳出循环，由调用方对该批逐条兜底保留韩文原文。
-                retry_hint = f"上一次请求失败（{type(exc).__name__}），请严格只输出 JSON 数组"
+                if self._is_repeat_limit_error(exc):
+                    # 重复熔断：换一条路走——要求逐条独立翻译，禁止复制韩文原文。
+                    retry_hint = (
+                        "上一次生成因重复内容被中止。请逐条独立翻译，"
+                        "不要原样复制或重复韩文原文，并严格只输出 JSON 数组"
+                    )
+                else:
+                    retry_hint = (
+                        f"上一次请求失败（{type(exc).__name__}），"
+                        "请严格只输出 JSON 数组"
+                    )
                 continue
 
             mapping: dict[int, str] = {}
@@ -235,16 +289,33 @@ class SubtitleTranslator:
     async def _call_chat(
         self, client: httpx.AsyncClient, messages: list[dict[str, str]]
     ) -> str:
-        """调用 Ollama /api/chat，返回 message.content 文本。"""
-        payload = {
+        """调用 Ollama /api/chat，返回 message.content 文本。
+
+        输出形状由 JSON schema 硬约束（见 :data:`_TRANSLATION_SCHEMA`）：
+        ``format="json"`` 只保证「是合法 JSON」，模型会把整批压成单对象
+        ``{"id": 1, "zh": "..."}``，导致整批解析失败并静默回退韩文原文。
+        老版本 Ollama 不支持 schema 约束时降级为 ``format="json"``，
+        此时依靠 :meth:`_coerce_json_array` 的单对象容错兜底。
+        """
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "stream": False,
-            # ollama 约束输出为合法 JSON（形状仍由 prompt 与本地校验保证）。
-            "format": "json",
-            "options": {"temperature": 0.3},
+            "format": _TRANSLATION_SCHEMA,
+            # repeat_penalty 提高可削弱「原样抄回韩文原文」的重复倾向——
+            # 韩综字幕里大量重复幻觉（"하하하하…"/"I can't I can't"）会把
+            # 模型拖进重复生成循环，触发 Ollama 的 token repeat limit 熔断
+            # （HTTP 500）。实测该熔断与 schema 无关，属内容级可重试偏差。
+            "options": {"temperature": 0.3, "repeat_penalty": 1.15},
         }
         resp = await client.post(f"{self.base_url}/api/chat", json=payload)
+        if resp.status_code == 400:
+            # 该 Ollama 版本不支持 JSON schema 约束，降级为普通 JSON 约束。
+            logger.warning(
+                "Ollama 不支持 JSON schema 约束（HTTP 400），降级为 format=json"
+            )
+            payload = {**payload, "format": "json"}
+            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
         resp.raise_for_status()
         body: dict[str, Any] = resp.json()
         content = body.get("message", {}).get("content", "")
@@ -279,12 +350,35 @@ class SubtitleTranslator:
           4xx/5xx，这类响应拿不到任何有效模型输出。
         两类都不应走韩文兜底，而应显式失败交回流水线。JSON 解析/校验类的
         ``ValueError`` / ``JSONDecodeError`` 不在此列，属于可兜底的内容偏差。
+
+        例外：Ollama 的 ``500 {"error":"prediction aborted, token repeat
+        limit reached"}`` 是采样陷入重复循环触发的熔断——模型与服务本身都
+        健康，属于**内容级可重试偏差**（韩综字幕里的重复幻觉最容易触发）。
+        必须走重试与逐条兜底，而不是让整条流水线 FAILED。
         """
         if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
             return True
         if isinstance(exc, httpx.HTTPStatusError):
-            return exc.response is not None and exc.response.status_code >= 400
+            resp = exc.response
+            if resp is None:
+                return False
+            if SubtitleTranslator._is_repeat_limit_error(exc):
+                return False
+            return resp.status_code >= 400
         return False
+
+    @staticmethod
+    def _is_repeat_limit_error(exc: BaseException) -> bool:
+        """识别 Ollama 的重复熔断错误（HTTP 500 + token repeat limit）。"""
+        if not isinstance(exc, httpx.HTTPStatusError):
+            return False
+        resp = exc.response
+        if resp is None:
+            return False
+        try:
+            return "token repeat limit" in resp.text
+        except Exception:  # pragma: no cover - 防御性
+            return False
 
     @staticmethod
     def _parse_json_array(content: str) -> list[dict[str, Any]]:
@@ -314,6 +408,11 @@ class SubtitleTranslator:
                 value = parsed.get(key)
                 if isinstance(value, list):
                     return value
+            # 单对象容错：模型可能把整批压成一条 {"id":.., "zh":..}（实测
+            # qwen2.5 在 format=json 下的常见行为），按单条译文处理，避免
+            # 整批判为解析失败后静默回退韩文原文。
+            if "id" in parsed and _TRANSLATION_TEXT_KEYS & set(parsed):
+                return [parsed]
             # 约定键都未命中：退回字典中第一个 list 类型的 value。
             for value in parsed.values():
                 if isinstance(value, list):
