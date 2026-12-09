@@ -22,6 +22,7 @@ import { useTaskMonitor } from "./hooks/useTaskMonitor";
 import { normalizeRecipe } from "./lib/recipe";
 import { formatBytes } from "./lib/format";
 import type {
+  NarrationSegment,
   RemixRecipe,
   SubtitleItem,
   TaskCreate,
@@ -84,17 +85,26 @@ export default function App() {
     });
   }, []);
 
-  // 配方 / 字幕草稿按 taskId 隔离，避免任务列表轮询覆盖用户未保存的编辑。
+  // 配方 / 字幕 / 解说草稿按 taskId 隔离，避免任务列表轮询覆盖用户未保存的编辑。
   const [recipeDrafts, setRecipeDrafts] = useState<Record<string, RemixRecipe>>({});
   const [subtitleDrafts, setSubtitleDrafts] = useState<Record<string, SubtitleItem[]>>({});
-  const dirtyRef = useRef<{ recipe: Set<string>; subtitles: Set<string> }>({
+  const [narrationDrafts, setNarrationDrafts] = useState<
+    Record<string, NarrationSegment[]>
+  >({});
+  const dirtyRef = useRef<{
+    recipe: Set<string>;
+    subtitles: Set<string>;
+    narration: Set<string>;
+  }>({
     recipe: new Set<string>(),
     subtitles: new Set<string>(),
+    narration: new Set<string>(),
   });
 
   const [retryPending, setRetryPending] = useState(false);
   const [recipeState, setRecipeState] = useState<ActionState>(IDLE_ACTION);
   const [subtitleState, setSubtitleState] = useState<ActionState>(IDLE_ACTION);
+  const [narrationState, setNarrationState] = useState<ActionState>(IDLE_ACTION);
   const [renderState, setRenderState] = useState<ActionState>(IDLE_ACTION);
   const [clearState, setClearState] = useState<ActionState>(IDLE_ACTION);
   const [trimState, setTrimState] = useState<ActionState>(IDLE_ACTION);
@@ -199,13 +209,25 @@ export default function App() {
     });
   }, []);
 
+  /** 丢弃某任务的解说草稿：删除草稿键并清掉 dirty 标记。 */
+  const discardNarrationDraft = useCallback((id: string) => {
+    dirtyRef.current.narration.delete(id);
+    setNarrationDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!selectedTask) return;
     const id = selectedTask.id;
     // 用户没动过这个任务 → 草稿键必须清掉，否则旧值（尤其是空数组）会永久占位。
     if (!dirtyRef.current.recipe.has(id)) discardRecipeDraft(id);
     if (!dirtyRef.current.subtitles.has(id)) discardSubtitleDraft(id);
-  }, [selectedTask, discardRecipeDraft, discardSubtitleDraft]);
+    if (!dirtyRef.current.narration.has(id)) discardNarrationDraft(id);
+  }, [selectedTask, discardRecipeDraft, discardSubtitleDraft, discardNarrationDraft]);
 
   const recipe = useMemo(() => {
     if (!selectedTask) return null;
@@ -216,6 +238,18 @@ export default function App() {
     if (!selectedTask) return [];
     return subtitleDrafts[selectedTask.id] ?? selectedTask.subtitles;
   }, [selectedTask, subtitleDrafts]);
+
+  const narrationSegments = useMemo(() => {
+    if (!selectedTask) return [];
+    return narrationDrafts[selectedTask.id] ?? selectedTask.narration_segments ?? [];
+  }, [selectedTask, narrationDrafts]);
+
+  /** 解说音色目录与百炼接入状态：后端 capabilities 直接下发，前端不写死音色表。 */
+  const ttsVoices = useMemo(
+    () => capabilities?.cloud_llm?.tts_voices ?? [],
+    [capabilities],
+  );
+  const ttsConfigured = capabilities?.cloud_llm?.configured === true;
 
   // ---- 编辑回调 ---------------------------------------------------------
 
@@ -233,6 +267,15 @@ export default function App() {
       if (!selectedTask) return;
       dirtyRef.current.subtitles.add(selectedTask.id);
       setSubtitleDrafts((prev) => ({ ...prev, [selectedTask.id]: next }));
+    },
+    [selectedTask],
+  );
+
+  const handleNarrationChange = useCallback(
+    (next: NarrationSegment[]) => {
+      if (!selectedTask) return;
+      dirtyRef.current.narration.add(selectedTask.id);
+      setNarrationDrafts((prev) => ({ ...prev, [selectedTask.id]: next }));
     },
     [selectedTask],
   );
@@ -299,6 +342,28 @@ export default function App() {
       );
     }
   }, [selectedTask, subtitles, applyTaskUpdate, discardSubtitleDraft]);
+
+  const handleSaveNarration = useCallback(async (ttsVoice: string) => {
+    if (!selectedTask) return;
+    setNarrationState(pendingAction("正在保存解说脚本…"));
+    try {
+      const updated = await api.updateNarration(selectedTask.id, {
+        segments: narrationSegments,
+        // 音色与分镜脚本一并落库：避免「在解说页换了音色但后端仍是旧音色」。
+        tts_voice: ttsVoice,
+      });
+      // 保存成功即丢弃草稿：读取侧回落到服务端真值，草稿与服务端不再分叉。
+      discardNarrationDraft(selectedTask.id);
+      applyTaskUpdate(updated);
+      setNarrationState(successAction("解说脚本已保存"));
+    } catch (cause) {
+      setNarrationState(
+        errorAction(
+          describeError(cause, "解说脚本保存失败（PUT /api/tasks/{id}/narration）"),
+        ),
+      );
+    }
+  }, [selectedTask, narrationSegments, applyTaskUpdate, discardNarrationDraft]);
 
   const handleRender = useCallback(async () => {
     if (!selectedTask) return;
@@ -372,6 +437,7 @@ export default function App() {
         setTasks((prev) => prev.filter((task) => task.id !== taskId));
         discardRecipeDraft(taskId);
         discardSubtitleDraft(taskId);
+        discardNarrationDraft(taskId);
         // 若删掉的正是当前选中任务，切到列表首个任务（SSE 随 taskId 变化重建）。
         setSelectedId((current) => (current === taskId ? null : current));
         setDeleteNotice({
@@ -391,7 +457,7 @@ export default function App() {
         throw new Error(message);
       }
     },
-    [discardRecipeDraft, discardSubtitleDraft, loadTasks],
+    [discardRecipeDraft, discardSubtitleDraft, discardNarrationDraft, loadTasks],
   );
 
   // ---- 渲染 -------------------------------------------------------------
@@ -462,6 +528,10 @@ export default function App() {
               onRecipeChange={handleRecipeChange}
               subtitles={subtitles}
               onSubtitlesChange={handleSubtitlesChange}
+              narrationSegments={narrationSegments}
+              onNarrationChange={handleNarrationChange}
+              voices={ttsVoices}
+              ttsConfigured={ttsConfigured}
               actions={{
                 retry: { run: () => void handleRetry(), pending: retryPending },
                 saveRecipe: {
@@ -473,6 +543,11 @@ export default function App() {
                   run: () => void handleSaveSubtitles(),
                   pending: subtitleState.status === "pending",
                   state: subtitleState,
+                },
+                saveNarration: {
+                  run: (ttsVoice: string) => void handleSaveNarration(ttsVoice),
+                  pending: narrationState.status === "pending",
+                  state: narrationState,
                 },
                 render: {
                   run: () => void handleRender(),
@@ -513,6 +588,8 @@ export default function App() {
         open={dialogOpen}
         onClose={() => setDialogOpen(false)}
         onSubmit={handleCreateTask}
+        voices={ttsVoices}
+        ttsConfigured={ttsConfigured}
       />
 
       <DeleteTaskDialog

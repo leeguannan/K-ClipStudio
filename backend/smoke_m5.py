@@ -442,10 +442,30 @@ with TestClient(app) as client:
         str(list(caps.keys()))[:200],
     )
     cloud = caps.get("cloud_llm") or {}
+    # v3.0-B 起在 cloud_llm 下补充 tts_model / tts_voices（前端直接拉取音色目录）。
     check(
-        "cloud_llm 字段为 configured/provider/model/text_model",
-        set(cloud.keys()) == {"configured", "provider", "model", "text_model"},
+        "cloud_llm 字段为 configured/provider/model/text_model + tts_model/tts_voices",
+        set(cloud.keys())
+        == {
+            "configured",
+            "provider",
+            "model",
+            "text_model",
+            "tts_model",
+            "tts_voices",
+        },
         str(cloud),
+    )
+    check(
+        "cloud_llm.tts_model 默认 qwen3-tts-flash",
+        cloud.get("tts_model") == "qwen3-tts-flash",
+        str(cloud.get("tts_model")),
+    )
+    check(
+        "cloud_llm.tts_voices 含内置音色目录（Vivian/Moon/Ethan/Momo/Cherry/Serena）",
+        [v.get("id") for v in (cloud.get("tts_voices") or [])]
+        == ["Vivian", "Moon", "Ethan", "Momo", "Cherry", "Serena"],
+        str([v.get("id") for v in (cloud.get("tts_voices") or [])]),
     )
     check(
         "capabilities 不再包含 ollama 字段",

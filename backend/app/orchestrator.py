@@ -46,6 +46,7 @@ from .db import Database
 from .schemas import (
     PIPELINE_STAGES,
     EventType,
+    NarrationSegment,
     RemixRecipe,
     SubtitleItem,
     TaskResponse,
@@ -56,7 +57,9 @@ from .workers.asr import DEFAULT_MODEL as DEFAULT_ASR_MODEL
 from .workers.asr import KoreanASR
 from .workers.ass_builder import build_ass_file
 from .workers.downloader import MediaInfo, VideoDownloader
+from .workers.narrator import NarrationAssembler, NarrationPlanner
 from .workers.renderer import VideoRenderer
+from .workers.tts import TTS_VOICES, BailianTTS
 from .workers.translator import SubtitleTranslator
 
 logger = logging.getLogger(__name__)
@@ -90,6 +93,10 @@ _KEEP_ON_CACHE_CLEAR = "out_1080p.mp4"
 _ASR_INPUT_WAV = "asr_input.wav"
 _ASS_FILE = "subs.ass"
 _OUTPUT_FILE = _KEEP_ON_CACHE_CLEAR
+
+# AI 解说混剪模式的中间产物（全部落在任务 workdir 内，渲染结束必须清理）。
+_NARRATED_SOURCE = "narrated_source.mp4"
+_TTS_TEMP_DIR = "_tts_tmp"
 
 # 人工剪裁关卡的落盘计划文件（workdir 内）。``applied`` 字段是**幂等护栏**：
 # 物理剪裁完成后置 true，后续任何环节失败点 retry 都不会重复剪裁第二次。
@@ -177,6 +184,9 @@ class Orchestrator:
         self._asr: KoreanASR | None = None
         self._translator: SubtitleTranslator | None = None
         self._renderer: VideoRenderer | None = None
+        self._planner: NarrationPlanner | None = None
+        self._assembler: NarrationAssembler | None = None
+        self._tts: BailianTTS | None = None
 
     # ---- 工作器（惰性装配） ---------------------------------------------
 
@@ -208,6 +218,27 @@ class Orchestrator:
             self._renderer = VideoRenderer()
         return self._renderer
 
+    @property
+    def planner(self) -> NarrationPlanner:
+        """AI 导演分镜规划器（惰性创建）。"""
+        if self._planner is None:
+            self._planner = NarrationPlanner()
+        return self._planner
+
+    @property
+    def assembler(self) -> NarrationAssembler:
+        """解说混剪执行器（惰性创建）。"""
+        if self._assembler is None:
+            self._assembler = NarrationAssembler()
+        return self._assembler
+
+    @property
+    def tts(self) -> BailianTTS:
+        """百炼 TTS 合成器（惰性创建）。"""
+        if self._tts is None:
+            self._tts = BailianTTS()
+        return self._tts
+
     # ---- 任务创建与调度 -------------------------------------------------
 
     async def create_task(
@@ -220,6 +251,8 @@ class Orchestrator:
         glossary: dict[str, str] | None = None,
         pause_for_trim: bool = True,
         source_language: str = "ko",
+        creation_mode: str = "subtitle",
+        tts_voice: str = "Vivian",
     ) -> TaskResponse:
         task_id = uuid.uuid4().hex[:12]
         workdir = self.tasks_root / task_id
@@ -235,6 +268,8 @@ class Orchestrator:
             glossary=glossary,
             pause_for_trim=pause_for_trim,
             source_language=source_language,
+            creation_mode=creation_mode,
+            tts_voice=tts_voice,
         )
         await self._publish(task_id, EventType.LOG, "任务已创建，进入队列")
         return task
@@ -805,6 +840,15 @@ class Orchestrator:
         # 断点：翻译阶段已完成则跳过（重复翻译会白烧一次云端算力）。
         if TaskStatus.TRANSLATING in task.completed_stages:
             await self._publish(task_id, EventType.LOG, "翻译已完成，断点跳过翻译阶段")
+            # 解说模式兜底：若上一轮没留下分镜脚本（例如翻译完成后才切的模式），
+            # 这里补一次规划，避免渲染阶段因分镜为空而失败。
+            if task.creation_mode == "narration" and not task.narration_segments:
+                await self._plan_narration(
+                    task_id=task_id,
+                    task=task,
+                    subtitles=task.subtitles,
+                    duration=float((task.media_info or {}).get("duration") or 0.0),
+                )
             return
         if not task.subtitles:
             raise TaskConflictError("尚无字幕可翻译")
@@ -865,6 +909,53 @@ class Orchestrator:
             {"progress": 100.0, "stage": TaskStatus.TRANSLATING.value},
         )
 
+        # AI 解说混剪模式：翻译完成后紧接着跑导演规划，产出分镜脚本。
+        # 复用 translator 本次 Pass 1 的剧情简报与画面台账（translator.last_visual_context），
+        # **避免重复抽关键帧多花一次视觉 API 费用**。
+        if task.creation_mode == "narration":
+            await self._plan_narration(
+                task_id=task_id,
+                task=task,
+                subtitles=translated,
+                duration=duration or 0.0,
+            )
+
+    async def _plan_narration(
+        self,
+        *,
+        task_id: str,
+        task: TaskResponse,
+        subtitles: list[SubtitleItem],
+        duration: float,
+    ) -> None:
+        """AI 导演规划解说分镜并落库（仅 narration 模式）。"""
+        context = dict(getattr(self.translator, "last_visual_context", {}) or {})
+        show_brief = str(context.get("show_brief") or "")
+        scene_notes = context.get("scene_notes") or []
+        await self._publish(
+            task_id, EventType.LOG, "AI 导演正在规划解说分镜脚本",
+            {"stage": "narration_plan"},
+        )
+        segments = await self.planner.plan(
+            subtitles=subtitles,
+            duration=duration,
+            show_brief=show_brief,
+            scene_notes=scene_notes,
+            source_language=task.source_language,
+        )
+        await self.db.update_task(
+            task_id,
+            narration_segments=[seg.model_dump() for seg in segments],
+        )
+        narration_count = sum(1 for s in segments if s.kind == "narration")
+        await self._publish(
+            task_id,
+            EventType.LOG,
+            f"解说脚本已生成：共 {len(segments)} 段（旁白 {narration_count} 段 / "
+            f"原声 {len(segments) - narration_count} 段）",
+            {"stage": "narration_plan", "segments": len(segments)},
+        )
+
     async def _stage_rendering(self, task_id: str) -> None:
         """成片渲染：重新读库拿审校后的字幕与配方，烧录字幕输出成片。"""
         # 铁律：渲染前重新读一次 DB，拿人工校对后的字幕与二创配方。
@@ -884,11 +975,26 @@ class Orchestrator:
         await self.db.update_task(task_id, status=TaskStatus.RENDERING, progress=0.0)
         on_progress = self._stage_progress(task_id, TaskStatus.RENDERING)
 
+        output_path = workdir / _OUTPUT_FILE
+
+        # 分流：解说混剪模式走「TTS 配音 → FFmpeg 混剪 → 统一渲染」三步；
+        # 字幕精翻模式保持既有行为，一行不改。
+        if task.creation_mode == "narration":
+            await self._render_narration(
+                task_id=task_id,
+                task=task,
+                workdir=workdir,
+                source=source,
+                recipe=recipe,
+                output_path=output_path,
+                on_progress=on_progress,
+            )
+            return
+
         ass_path = workdir / _ASS_FILE
         build_ass_file(
             task.subtitles, recipe.subtitle_style, recipe.output_preset, ass_path
         )
-        output_path = workdir / _OUTPUT_FILE
         await self.renderer.render(
             source_path=source,
             ass_path=ass_path,
@@ -897,6 +1003,101 @@ class Orchestrator:
             duration=duration,
             on_progress=on_progress,
         )
+        await self.db.update_task(
+            task_id, progress=100.0, output_path=str(output_path)
+        )
+        await self._publish_progress(
+            task_id, "渲染完成", {"progress": 100.0, "stage": TaskStatus.RENDERING.value},
+        )
+
+    async def _render_narration(
+        self,
+        *,
+        task_id: str,
+        task: TaskResponse,
+        workdir: Path,
+        source: Path,
+        recipe: RemixRecipe,
+        output_path: Path,
+        on_progress: Any,
+    ) -> None:
+        """AI 解说混剪渲染（方案 A：旁白压底原声 + 全程保留原片中文字幕）。
+
+        流程：TTS 合成旁白 → FFmpeg 混剪成中间视频流 → 统一走现有渲染器
+        应用二创配方输出 1080p 成片。临时产物在 finally 中无条件清理。
+        """
+        segments = list(task.narration_segments or [])
+        if not segments:
+            raise TaskConflictError("解说分镜为空，无法渲染，请先生成或补全解说脚本")
+
+        tts_dir = workdir / _TTS_TEMP_DIR
+        narrated_path = workdir / _NARRATED_SOURCE
+        try:
+            tts_dir.mkdir(parents=True, exist_ok=True)
+            voice = (task.tts_voice or "Vivian").strip() or "Vivian"
+
+            # 1) 为所有旁白段合成 TTS 音频。
+            tts_paths: dict[int, Path] = {}
+            narration_segments = [
+                seg
+                for seg in segments
+                if seg.kind == "narration" and seg.narration_text.strip()
+            ]
+            for index, seg in enumerate(narration_segments):
+                if on_progress:
+                    on_progress(
+                        2.0 + 8.0 * index / max(len(narration_segments), 1),
+                        f"正在合成解说配音 {index + 1}/{len(narration_segments)}",
+                    )
+                wav_path = tts_dir / f"tts_{seg.id:03d}.wav"
+                await self.tts.synthesize_to_wav(
+                    seg.narration_text.strip(), voice=voice, out_path=wav_path
+                )
+                tts_paths[seg.id] = wav_path
+
+            # 2) FFmpeg 混剪：旁白段压低原声到 15%，画面窗口与 TTS 时长严格对齐；
+            #    原声段保留 100% 原音。
+            if on_progress:
+                on_progress(12.0, "正在按解说脚本混剪画面与配音")
+            assemble_result = await self.assembler.assemble(
+                source_path=source,
+                segments=segments,
+                subtitles=task.subtitles,
+                output_path=narrated_path,
+                tts_paths=tts_paths,
+                temp_dir=workdir,
+                on_progress=lambda pct, msg: on_progress(
+                    12.0 + 60.0 * float(pct) / 100.0, msg
+                )
+                if on_progress
+                else None,
+            )
+
+            # 3) 用重映射后的字幕编译 ASS，走现有渲染器统一套用二创配方。
+            ass_path = workdir / _ASS_FILE
+            build_ass_file(
+                assemble_result.subtitles,
+                recipe.subtitle_style,
+                recipe.output_preset,
+                ass_path,
+            )
+            # 混剪模式强制 speed=1.0：此时 TTS 与画面的绝对等长关系已经对齐，
+            # 再整体加速会把刚对好的语速拉快、逼出变声。
+            narrate_recipe = recipe.model_copy(deep=True)
+            narrate_recipe.effects.speed = 1.0
+            await self.renderer.render(
+                source_path=assemble_result.video_path,
+                ass_path=ass_path,
+                output_path=output_path,
+                recipe=narrate_recipe,
+                duration=assemble_result.duration,
+                on_progress=on_progress,
+            )
+        finally:
+            # 无条件清理临时产物，不占 SSD。
+            shutil.rmtree(tts_dir, ignore_errors=True)
+            narrated_path.unlink(missing_ok=True)
+
         await self.db.update_task(
             task_id, progress=100.0, output_path=str(output_path)
         )
@@ -932,6 +1133,41 @@ class Orchestrator:
         )
         await self._publish(
             task_id, EventType.LOG, f"字幕已更新，共 {len(subtitles)} 条"
+        )
+        refreshed = await self.db.get_task(task_id)
+        assert refreshed is not None
+        return refreshed
+
+    async def update_narration(
+        self,
+        task_id: str,
+        segments: list[NarrationSegment],
+        tts_voice: str | None = None,
+    ) -> TaskResponse:
+        """保存人工调整后的解说分镜脚本。运行中的任务禁止修改。"""
+        task = await self._require_task(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，无法修改解说脚本")
+        if not segments:
+            raise TaskConflictError("解说分镜不能为空")
+        # id 连续化落库：前端可能删过段，前端传来的 id 会断档，这里统一重排。
+        ordered = sorted(segments, key=lambda seg: (seg.start, seg.end))
+        normalized: list[NarrationSegment] = []
+        for index, seg in enumerate(ordered):
+            dumped = seg.model_dump()
+            dumped["id"] = index
+            normalized.append(NarrationSegment(**dumped))
+        fields: dict[str, Any] = {
+            "narration_segments": [seg.model_dump() for seg in normalized]
+        }
+        voice = (tts_voice or "").strip()
+        if voice:
+            fields["tts_voice"] = voice
+        await self.db.update_task(task_id, **fields)
+        await self._publish(
+            task_id,
+            EventType.LOG,
+            f"解说脚本已更新，共 {len(normalized)} 段",
         )
         refreshed = await self.db.get_task(task_id)
         assert refreshed is not None
@@ -1283,6 +1519,11 @@ class Orchestrator:
             "provider": provider,
             "model": model,
             "text_model": text_model,
+            # TTS 能力与音色目录：前端可直接拉取，不用把音色表写死在前端。
+            "tts_model": (
+                os.environ.get("KCLIP_TTS_MODEL") or "qwen3-tts-flash"
+            ).strip(),
+            "tts_voices": list(TTS_VOICES),
         }
 
     def _disk_stats(self) -> dict:

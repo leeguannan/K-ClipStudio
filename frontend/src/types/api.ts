@@ -13,6 +13,9 @@
  * - TrimRequest                   → TrimRequest
  * - TaskEvent（seq=-1 为实时帧）   → TaskEvent
  * - SourceLanguage                → SourceLanguage
+ * - CreationMode                  → CreationMode
+ * - NarrationSegment              → NarrationSegment
+ * - TTSPreviewRequest（音色/台词） → TTSVoiceOption
  *
  * 本文件是前端唯一的后端契约入口，任何组件都不得自行声明同义结构。
  */
@@ -46,6 +49,33 @@ export type SubtitleMode = "zh_only";
 
 /** 原片语种：ko 韩语 / ja 日语 / auto 由 whisper 自动检测。 */
 export type SourceLanguage = "ko" | "ja" | "auto";
+
+/**
+ * 制作模式：subtitle 字幕精翻（默认）/ narration AI 解说混剪。
+ */
+export type CreationMode = "subtitle" | "narration";
+
+/** 单个解说分镜片段（与 schemas.NarrationSegment 一致）。 */
+export interface NarrationSegment {
+  id: number;
+  /** narration 旁白概括段 / original 原声高光段 */
+  kind: "narration" | "original";
+  /** 对应剪裁后源片的起点（秒） */
+  start: number;
+  /** 对应剪裁后源片的终点（秒） */
+  end: number;
+  /** kind=narration 时的中文解说词 */
+  narration_text: string;
+  /** AI 选段看点备注，仅供前端参考 */
+  reason: string;
+}
+
+/** 可选解说音色（后端 capabilities.tts_voices 下发）。 */
+export interface TTSVoiceOption {
+  id: string;
+  name: string;
+  style: string;
+}
 
 export interface SubtitleItem {
   id: number;
@@ -103,6 +133,10 @@ export interface TaskCreate {
   pause_for_trim: boolean;
   /** 原片语种：ko 韩语 / ja 日语 / auto 自动检测 */
   source_language?: SourceLanguage;
+  /** 制作模式：subtitle 字幕精翻 / narration AI 解说混剪 */
+  creation_mode?: CreationMode;
+  /** 百炼 qwen3-tts-flash 解说音色 */
+  tts_voice?: string;
 }
 
 /**
@@ -143,6 +177,12 @@ export interface TaskResponse {
   pause_for_trim: boolean;
   /** 原片语种：ko 韩语 / ja 日语 / auto 自动检测 */
   source_language?: SourceLanguage;
+  /** 制作模式：subtitle 字幕精翻 / narration AI 解说混剪 */
+  creation_mode?: CreationMode;
+  /** 百炼 qwen3-tts-flash 解说音色 */
+  tts_voice?: string;
+  /** AI 解说分镜脚本（仅 narration 模式） */
+  narration_segments?: NarrationSegment[];
   workdir: string | null;
   source_path: string | null;
   proxy_path: string | null;
@@ -175,6 +215,10 @@ export interface CloudLlmCapability {
   model: string;
   /** Pass 2 纯文本批译模型 */
   text_model: string;
+  /** TTS 合成模型（AI 解说配音） */
+  tts_model?: string;
+  /** 可选解说音色目录（前端直接拉取，不写死） */
+  tts_voices?: TTSVoiceOption[];
 }
 
 export interface DiskCapability {

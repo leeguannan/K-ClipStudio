@@ -4,15 +4,26 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { LoaderCircle, Plus, Trash2, X } from "lucide-react";
+import { LoaderCircle, Plus, Trash2, Volume2, VolumeX, X } from "lucide-react";
 
-import type { OutputPreset, SourceLanguage, TaskCreate } from "../types/api";
+import { api } from "../api/client";
+import type {
+  CreationMode,
+  OutputPreset,
+  SourceLanguage,
+  TaskCreate,
+  TTSVoiceOption,
+} from "../types/api";
 
 export interface NewTaskDialogProps {
   open: boolean;
   onClose: () => void;
   /** 提交任务；失败时抛出异常，错误信息由弹窗展示。 */
   onSubmit: (payload: TaskCreate) => Promise<void>;
+  /** 可选解说音色目录（后端 capabilities.tts_voices 下发）。 */
+  voices?: TTSVoiceOption[];
+  /** 百炼是否已配置 API Key（未配置时禁用试听）。 */
+  ttsConfigured?: boolean;
 }
 
 interface GlossaryRow {
@@ -29,6 +40,10 @@ const emptyForm = () => ({
   outputPreset: "portrait_1080p" as OutputPreset,
   // 原片语种：韩语默认；日语 / 自动检测交给 whisper 与百炼提示词分流。
   sourceLanguage: "ko" as SourceLanguage,
+  // 制作模式：字幕精翻（默认）/ AI 解说混剪。
+  creationMode: "subtitle" as CreationMode,
+  // 解说音色：百炼 qwen3-tts-flash 预置音色。
+  ttsVoice: "Vivian",
   autoPipeline: false,
   demucsEnabled: false,
   // 习惯 1：默认开启下载后暂停剪裁去广告；全自动流水线下由后端自动跳过。
@@ -36,10 +51,19 @@ const emptyForm = () => ({
   glossary: [] as GlossaryRow[],
 });
 
-export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
+export function NewTaskDialog({
+  open,
+  onClose,
+  onSubmit,
+  voices = [],
+  ttsConfigured = false,
+}: NewTaskDialogProps) {
   const [form, setForm] = useState(emptyForm);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** 音色试听状态：null=未播放；"loading"=合成中；"playing"=播放中。 */
+  const [previewState, setPreviewState] = useState<"loading" | "playing" | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
 
   // 每次打开都重置表单，避免上一次残留的源地址被误提交。
@@ -47,9 +71,18 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
     if (open) {
       setForm(emptyForm());
       setError(null);
+      setPreviewState(null);
       window.setTimeout(() => urlInputRef.current?.focus(), 30);
     }
   }, [open]);
+
+  // 卸载时释放试听音频的 objectURL，避免内存泄漏。
+  useEffect(() => {
+    return () => {
+      previewAudioRef.current?.pause();
+      previewAudioRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -84,6 +117,46 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
       glossary: prev.glossary.filter((row) => row.id !== id),
     }));
 
+  // ---- 音色试听 ---------------------------------------------------------
+
+  /** 停止当前试听播放（并释放 objectURL）。 */
+  const stopPreview = () => {
+    const audio = previewAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+      if (audio.src.startsWith("blob:")) {
+        URL.revokeObjectURL(audio.src);
+      }
+      audio.removeAttribute("src");
+      previewAudioRef.current = null;
+    }
+    setPreviewState(null);
+  };
+
+  /** 合成并播放一段试听；正在播放时再次点击则停止。 */
+  const handlePreviewVoice = async () => {
+    if (previewState === "playing") {
+      stopPreview();
+      return;
+    }
+    setPreviewState("loading");
+    setError(null);
+    try {
+      const blob = await api.previewTts(form.ttsVoice);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      previewAudioRef.current = audio;
+      audio.addEventListener("ended", () => stopPreview());
+      audio.addEventListener("error", () => stopPreview());
+      await audio.play();
+      setPreviewState("playing");
+    } catch (cause) {
+      stopPreview();
+      setError((cause as Error).message || "音色试听失败");
+    }
+  };
+
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     const sourceUrl = form.sourceUrl.trim();
@@ -108,6 +181,8 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
         cookies_path: form.cookiesPath.trim() || null,
         output_preset: form.outputPreset,
         source_language: form.sourceLanguage,
+        creation_mode: form.creationMode,
+        tts_voice: form.ttsVoice,
         auto_pipeline: form.autoPipeline,
         demucs_enabled: form.demucsEnabled,
         glossary,
@@ -221,6 +296,80 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
                   决定转写语种与翻译提示词语境；成片始终只烧录中文字幕。
                 </p>
               </div>
+
+              <div>
+                <span className="studio-label">制作模式（creation_mode）</span>
+                <div className="flex gap-2">
+                  {(
+                    [
+                      { value: "subtitle", label: "字幕精翻" },
+                      { value: "narration", label: "AI 解说混剪" },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => patch({ creationMode: option.value })}
+                      className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                        form.creationMode === option.value
+                          ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
+                          : "border-zinc-700 bg-zinc-900/70 text-zinc-400 hover:border-zinc-600"
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                  {form.creationMode === "narration"
+                    ? "AI 旁白概括配音 + 高光原声交替剪入，底部仍保留原片详细中文字幕。"
+                    : "保留全片原声，只烧录中文字幕。"}
+                </p>
+              </div>
+
+              {form.creationMode === "narration" ? (
+                <div>
+                  <span className="studio-label">解说音色（tts_voice）</span>
+                  <div className="flex gap-2">
+                    <select
+                      value={form.ttsVoice}
+                      onChange={(event) => patch({ ttsVoice: event.target.value })}
+                      className="studio-input flex-1 text-xs"
+                      aria-label="解说音色"
+                    >
+                      {(voices.length > 0
+                        ? voices
+                        : [{ id: "Vivian", name: "十三（女）", style: "拽萌吐槽、网感强" }]
+                      ).map((voice) => (
+                        <option key={voice.id} value={voice.id}>
+                          {voice.name}（{voice.id}）
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => void handlePreviewVoice()}
+                      disabled={!ttsConfigured || previewState === "loading"}
+                      className="studio-btn flex items-center gap-1 whitespace-nowrap text-xs"
+                      title={ttsConfigured ? "试听该音色" : "未配置百炼 API Key，暂不可试听"}
+                    >
+                      {previewState === "loading" ? (
+                        <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                      ) : previewState === "playing" ? (
+                        <VolumeX className="h-3.5 w-3.5" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5" />
+                      )}
+                      {previewState === "playing" ? "停止" : "试听音色"}
+                    </button>
+                  </div>
+                  <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                    {voices.find((voice) => voice.id === form.ttsVoice)?.style ??
+                      "拽萌吐槽、网感强，适合 SNL / 恋综吃瓜"}
+                    {ttsConfigured ? "" : "（未配置百炼 API Key，试听不可用）"}
+                  </p>
+                </div>
+              ) : null}
             </div>
 
             <div className="space-y-2">

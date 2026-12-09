@@ -149,6 +149,10 @@ class SubtitleTranslator:
         self.max_retries = max_retries
         # 最近一次 translate() 中真正「没拿到译文」的条目 id（精确口径）。
         self.last_fallback_ids: list[int] = []
+        # 最近一次 translate() 的 Pass 1 视觉上下文（剧情简报 + 画面台账）。
+        # AI 解说混剪模式紧接着就要用这两份产物做导演规划，**复用它们可以避免
+        # 重复抽关键帧、白白多花一次视觉 API 费用**。
+        self.last_visual_context: dict[str, Any] = {}
 
     # ---- 主流程 ---------------------------------------------------------
 
@@ -184,6 +188,7 @@ class SubtitleTranslator:
         user_glossary = dict(glossary or {})
         # 先清空，避免上一次调用的残留被当成本次结果。
         self.last_fallback_ids = []
+        self.last_visual_context = {}
         # model_copy 隔离：审校阶段允许整体替换字幕列表，翻译阶段不就地改对象。
         results = [item.model_copy() for item in items]
         total = len(results)
@@ -207,6 +212,13 @@ class SubtitleTranslator:
                 source_language=language,
             )
             merged_glossary = {**auto_glossary, **user_glossary}
+            # 缓存本次 Pass 1 产物：AI 解说混剪模式紧接着要用它做导演规划，
+            # 复用可避免重复抽关键帧多花一次视觉 API 费用。
+            self.last_visual_context = {
+                "show_brief": brief,
+                "auto_glossary": auto_glossary,
+                "scene_notes": scene_notes,
+            }
             if on_progress:
                 on_progress(PASS1_PROGRESS_END, "背景简报就绪，开始批量精译")
 

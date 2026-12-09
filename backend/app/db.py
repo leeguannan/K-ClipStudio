@@ -19,15 +19,27 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .schemas import EventType, RemixRecipe, SubtitleItem, TaskResponse, TaskStatus
+from .schemas import (
+    EventType,
+    NarrationSegment,
+    RemixRecipe,
+    SubtitleItem,
+    TaskResponse,
+    TaskStatus,
+)
 
 # 可 JSON 序列化、需要在编/解码时特殊处理的列。
-_JSON_LIST_FIELDS = ("subtitles", "completed_stages")
+_JSON_LIST_FIELDS = ("subtitles", "completed_stages", "narration_segments")
 _JSON_DICT_FIELDS = ("media_info", "glossary")
 _JSON_MODEL_FIELDS = ("recipe",)
 _DATETIME_FIELDS = ("created_at", "updated_at")
 _STATUS_FIELDS = ("status", "current_stage")
 _BOOL_FIELDS = ("auto_pipeline", "demucs_enabled", "pause_for_trim")
+
+# 制作模式白名单：只接受 subtitle / narration，其余一律回落到 subtitle。
+_CREATION_MODES = ("subtitle", "narration")
+_DEFAULT_CREATION_MODE = "subtitle"
+_DEFAULT_TTS_VOICE = "Vivian"
 
 # 进程重启时需要被判定为“僵尸态”的运行中阶段（终态/排队/待审不在此列）。
 _INTERRUPTED_STATUSES: tuple[TaskStatus, ...] = (
@@ -103,6 +115,9 @@ class Database:
                 pause_for_trim   INTEGER NOT NULL DEFAULT 1,
                 glossary         TEXT NOT NULL DEFAULT '{}',
                 source_language  TEXT NOT NULL DEFAULT 'ko',
+                creation_mode    TEXT NOT NULL DEFAULT 'subtitle',
+                tts_voice        TEXT NOT NULL DEFAULT 'Vivian',
+                narration_segments TEXT NOT NULL DEFAULT '[]',
                 workdir          TEXT,
                 source_path      TEXT,
                 proxy_path       TEXT,
@@ -155,6 +170,14 @@ class Database:
             # 与历史任务的韩语来源保持一致，无需手工迁移。
             "source_language":
                 "ALTER TABLE tasks ADD COLUMN source_language TEXT NOT NULL DEFAULT 'ko'",
+            # v3.0-B 新增制作模式 / 解说音色 / 解说脚本。旧库补列后取安全默认值，
+            # 历史任务一律仍按字幕精翻模式运行，行为零变化。
+            "creation_mode":
+                "ALTER TABLE tasks ADD COLUMN creation_mode TEXT NOT NULL DEFAULT 'subtitle'",
+            "tts_voice":
+                "ALTER TABLE tasks ADD COLUMN tts_voice TEXT NOT NULL DEFAULT 'Vivian'",
+            "narration_segments":
+                "ALTER TABLE tasks ADD COLUMN narration_segments TEXT NOT NULL DEFAULT '[]'",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -174,6 +197,8 @@ class Database:
         glossary: dict[str, str] | None = None,
         pause_for_trim: bool = True,
         source_language: str = "ko",
+        creation_mode: str = "subtitle",
+        tts_voice: str = "Vivian",
     ) -> TaskResponse:
         now = datetime.now(timezone.utc).isoformat()
         # 创建即固化一份带全部安全默认值的强类型配方，后续模块只读/改这份结构。
@@ -183,6 +208,12 @@ class Database:
         source_language = (
             source_language if source_language in ("ko", "ja", "auto") else "ko"
         )
+        # 制作模式白名单：只接受 subtitle / narration，其余一律回落到 subtitle。
+        creation_mode = (
+            creation_mode if creation_mode in _CREATION_MODES else _DEFAULT_CREATION_MODE
+        )
+        # 音色非空校验：空白一律回落到默认 Vivian。
+        tts_voice = (tts_voice or "").strip() or _DEFAULT_TTS_VOICE
 
         def _insert() -> None:
             assert self._conn is not None
@@ -191,13 +222,13 @@ class Database:
                 INSERT INTO tasks (
                     id, source_url, cookies_path, title, status, progress, current_stage,
                     completed_stages, auto_pipeline, demucs_enabled, pause_for_trim, glossary,
-                    source_language, workdir, media_info, subtitles, recipe,
-                    error, created_at, updated_at
+                    source_language, creation_mode, tts_voice, workdir, media_info, subtitles,
+                    recipe, narration_segments, error, created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, NULL, ?, 0, NULL,
                     '[]', ?, ?, ?, ?,
-                    ?, ?, '{}', '[]', ?,
-                    NULL, ?, ?
+                    ?, ?, ?, ?, '{}', '[]',
+                    ?, '[]', NULL, ?, ?
                 )
                 """,
                 (
@@ -210,6 +241,8 @@ class Database:
                     int(bool(pause_for_trim)),
                     json.dumps(glossary, ensure_ascii=False),
                     source_language,
+                    creation_mode,
+                    tts_voice,
                     workdir,
                     recipe.model_dump_json(),
                     now,
@@ -448,6 +481,17 @@ class Database:
                 if "source_language" in row.keys() and row["source_language"]
                 else "ko"
             ),
+            # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。
+            creation_mode=(
+                row["creation_mode"]
+                if "creation_mode" in row.keys() and row["creation_mode"]
+                else _DEFAULT_CREATION_MODE
+            ),
+            tts_voice=(
+                row["tts_voice"]
+                if "tts_voice" in row.keys() and row["tts_voice"]
+                else _DEFAULT_TTS_VOICE
+            ),
             workdir=row["workdir"],
             source_path=row["source_path"],
             proxy_path=row["proxy_path"],
@@ -455,6 +499,14 @@ class Database:
             media_info=json.loads(row["media_info"]),
             subtitles=subtitles,
             recipe=recipe,
+            narration_segments=[
+                NarrationSegment(**item)
+                for item in json.loads(
+                    row["narration_segments"]
+                    if "narration_segments" in row.keys()
+                    else "[]"
+                )
+            ],
             error=row["error"],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),

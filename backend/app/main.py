@@ -32,7 +32,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from .db import Database, default_db_path
 from .env import load_dotenv
@@ -42,13 +42,16 @@ from .orchestrator import (
     TaskNotFoundError,
 )
 from .schemas import (
+    NarrationPlanUpdate,
     RemixRecipe,
     SubtitlesUpdate,
     TaskCreate,
     TaskResponse,
     TrimRequest,
+    TTSPreviewRequest,
 )
 from .workers.downloader import VideoDownloader
+from .workers.tts import BailianTTS, TTSError
 
 # 启动装配前加载仓库根目录（及 backend/）的 .env：终端显式传入的环境变量
 # 优先级更高，.env 只作补充。**绝不打印任何 .env 的值**（可能含 API Key）。
@@ -71,6 +74,8 @@ _orchestrator = Orchestrator(
     downloader=_downloader,
     workspace_root=_workspace_root(),
 )
+# TTS 合成器独立装配：试听接口不需要任务上下文。
+_tts = BailianTTS()
 
 
 logger = logging.getLogger(__name__)
@@ -126,6 +131,8 @@ async def create_task(body: TaskCreate) -> TaskResponse:
         glossary=body.glossary,
         pause_for_trim=body.pause_for_trim,
         source_language=body.source_language,
+        creation_mode=body.creation_mode,
+        tts_voice=body.tts_voice,
     )
     # 后台跑流水线，请求立即返回，进度经 SSE 推送。
     _orchestrator.spawn_pipeline(task.id)
@@ -222,6 +229,39 @@ async def update_task_subtitles(
         raise _not_found(task_id) from None
     except TaskConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.put("/api/tasks/{task_id}/narration", response_model=TaskResponse)
+async def update_task_narration(
+    task_id: str, body: NarrationPlanUpdate
+) -> TaskResponse:
+    """保存人工调整后的解说分镜脚本；运行中的任务返回 409。"""
+    try:
+        return await _orchestrator.update_narration(
+            task_id, body.segments, body.tts_voice
+        )
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.post("/api/tts/preview")
+async def preview_tts(body: TTSPreviewRequest) -> Response:
+    """试听解说音色：返回一段标准 WAV 音频字节。"""
+    if not _tts.is_configured():
+        raise HTTPException(
+            status_code=400,
+            detail="未配置 DASHSCOPE_API_KEY，无法试听音色",
+        )
+    try:
+        wav_bytes = await _tts.synthesize_preview_bytes(
+            voice=body.voice, text=body.text
+        )
+    except TTSError as exc:
+        # 百炼侧的错误统一按 502 归类：本地配置没问题，是上游合成失败。
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    return Response(content=wav_bytes, media_type="audio/wav")
 
 
 @app.post("/api/tasks/{task_id}/trim", response_model=TaskResponse)

@@ -73,6 +73,13 @@ class EventType(str, Enum):
 SourceLanguage = Literal["ko", "ja", "auto"]
 
 
+# 制作模式：
+#   subtitle —— 字幕精翻模式（默认）。保留全片原声 + 纯中文字幕，行为与既有版本完全一致。
+#   narration —— AI 解说混剪模式。AI 规划「旁白概括段 / 原声高光段」交替的分镜脚本，
+#                旁白段用百炼 qwen3-tts-flash 配音、原声压底 15%，并保留原片中文字幕。
+CreationMode = Literal["subtitle", "narration"]
+
+
 class SubtitleItem(BaseModel):
     """单条字幕。
 
@@ -94,6 +101,50 @@ class SubtitleItem(BaseModel):
         if start is not None and v < start:
             raise ValueError(f"字幕 end({v}) 不得早于 start({start})")
         return v
+
+
+class NarrationSegment(BaseModel):
+    """AI 解说混剪模式下的单个分镜片段。
+
+    ``kind == "narration"`` 时由 TTS 合成中文旁白（``narration_text``），
+    原片背景声压低到 15%；``kind == "original"`` 时保留 100% 原声高光。
+    ``start`` / ``end`` 均以**剪裁后源片**的时间轴为准（秒）。
+    """
+
+    id: int = Field(..., ge=0, description="片段序号，从 0 开始")
+    kind: Literal["narration", "original"] = Field(
+        ..., description="narration 旁白概括段 / original 原声高光段"
+    )
+    start: float = Field(..., ge=0.0, description="对应剪裁后源片的起点（秒）")
+    end: float = Field(..., gt=0.0, description="对应剪裁后源片的终点（秒）")
+    narration_text: str = Field(default="", description="kind=narration 时的中文解说词")
+    reason: str = Field(default="", description="AI 选段看点备注，仅供前端参考")
+
+    @field_validator("end")
+    @classmethod
+    def _end_after_start(cls, v: float, info) -> float:
+        start = info.data.get("start")
+        if start is not None and v <= start:
+            raise ValueError(f"分镜 end({v}) 必须严格大于 start({start})")
+        return v
+
+
+class NarrationPlanUpdate(BaseModel):
+    """人工调整解说脚本的请求体（``PUT /api/tasks/{id}/narration``）。"""
+
+    segments: list[NarrationSegment] = Field(
+        ..., description="完整分镜列表（后端会重新连续化 id）"
+    )
+    tts_voice: str | None = Field(
+        default=None, description="可选：同时更新解说音色"
+    )
+
+
+class TTSPreviewRequest(BaseModel):
+    """音色试听请求体（``POST /api/tts/preview``）。"""
+
+    voice: str = Field(default="Vivian", description="百炼 qwen3-tts-flash 解说音色")
+    text: str | None = Field(default=None, description="可选自定义试听台词")
 
 
 class FrameConfig(BaseModel):
@@ -223,6 +274,12 @@ class TaskCreate(BaseModel):
     source_language: SourceLanguage = Field(
         default="ko", description="原片语种：ko 韩语 / ja 日语 / auto 自动检测"
     )
+    creation_mode: CreationMode = Field(
+        default="subtitle", description="制作模式：subtitle 字幕精翻 / narration AI 解说混剪"
+    )
+    tts_voice: str = Field(
+        default="Vivian", description="百炼 qwen3-tts-flash 解说音色"
+    )
 
 
 class TaskResponse(BaseModel):
@@ -247,6 +304,12 @@ class TaskResponse(BaseModel):
     source_language: SourceLanguage = Field(
         default="ko", description="原片语种：ko 韩语 / ja 日语 / auto 自动检测"
     )
+    creation_mode: CreationMode = Field(
+        default="subtitle", description="制作模式：subtitle 字幕精翻 / narration AI 解说混剪"
+    )
+    tts_voice: str = Field(
+        default="Vivian", description="百炼 qwen3-tts-flash 解说音色"
+    )
 
     workdir: str | None = None
     source_path: str | None = None
@@ -256,6 +319,9 @@ class TaskResponse(BaseModel):
 
     subtitles: list[SubtitleItem] = Field(default_factory=list)
     recipe: RemixRecipe | None = None
+    narration_segments: list[NarrationSegment] = Field(
+        default_factory=list, description="AI 解说混剪模式下的分镜脚本"
+    )
 
     error: str | None = None
     created_at: datetime = Field(default_factory=_utcnow)

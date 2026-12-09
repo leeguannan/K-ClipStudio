@@ -8,13 +8,15 @@
  *           PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
  *           POST /api/tasks/{id}/trim、POST /api/tasks/{id}/render、
  *           GET /api/tasks/{id}/media/proxy、
- *           GET /api/tasks/{id}/download、DELETE /api/tasks/{id}
+ *           GET /api/tasks/{id}/download、DELETE /api/tasks/{id}、
+ *           PUT /api/tasks/{id}/narration、POST /api/tts/preview
  * 调用方仍须据 ApiError.status 优雅降级（如任务运行中返回 409、产物缺失返回 404）。
  */
 
 import type {
   CacheClearResult,
   Capabilities,
+  NarrationSegment,
   RemixRecipe,
   SubtitleItem,
   TaskCreate,
@@ -133,6 +135,46 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ subtitles }),
     });
+  },
+
+  /**
+   * 保存人工调整后的解说分镜脚本。
+   *
+   * 后端会做 id 连续化落库；运行中的任务返回 409。
+   */
+  updateNarration(
+    taskId: string,
+    body: { segments: NarrationSegment[]; tts_voice?: string },
+  ): Promise<TaskResponse> {
+    return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/narration`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  },
+
+  /**
+   * 试听解说音色：返回一段 WAV 音频字节，供 `<audio>` 直接播放。
+   *
+   * 与其他端点不同，这里返回 Blob 而不是 JSON。
+   */
+  async previewTts(voice: string, text?: string): Promise<Blob> {
+    let response: Response;
+    try {
+      response = await fetch("/api/tts/preview", {
+        method: "POST",
+        headers: {
+          Accept: "audio/wav",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ voice, text }),
+      });
+    } catch (cause) {
+      throw new ApiError(0, `无法连接后端服务：${(cause as Error).message}`);
+    }
+    if (!response.ok) {
+      throw new ApiError(response.status, await extractDetail(response));
+    }
+    return await response.blob();
   },
 
   /**

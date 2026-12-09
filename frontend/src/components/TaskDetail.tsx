@@ -4,27 +4,36 @@
  * - 实时监控：阶段推进 + 进度条 + 终端日志（StageMonitor / LogConsole）
  * - 片头片尾剪裁：TrimEditor（人工关卡 AWAITING_TRIM，裁掉片头/片尾广告）
  * - 二创配方：RemixStudio（所见即所得预览 + 保存配方）
+ * - 解说脚本：NarrationEditor（仅 AI 解说混剪模式出现，位于字幕校对之前）
  * - 字幕校对：SubtitleEditor（原文对照 + 1080p 渲染触发）
  * - 成片导出：ExportPanel（在线预览 / 下载 MP4 / 清理缓存）
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Captions,
   Clapperboard,
   MonitorPlay,
   Rocket,
   Scissors,
+  Wand2,
 } from "lucide-react";
 
 import { ExportPanel } from "./ExportPanel";
 import { LogConsole } from "./LogConsole";
+import { NarrationEditor } from "./NarrationEditor";
 import { RemixStudio } from "./RemixStudio";
 import { StageMonitor } from "./StageMonitor";
 import { SubtitleEditor } from "./SubtitleEditor";
 import { TrimEditor } from "./TrimEditor";
 import type { TaskMonitor } from "../hooks/useTaskMonitor";
-import type { RemixRecipe, SubtitleItem, TaskResponse } from "../types/api";
+import type {
+  NarrationSegment,
+  RemixRecipe,
+  SubtitleItem,
+  TaskResponse,
+  TTSVoiceOption,
+} from "../types/api";
 import type { ActionState } from "../types/ui";
 
 export interface TaskDetailProps {
@@ -34,10 +43,22 @@ export interface TaskDetailProps {
   onRecipeChange: (next: RemixRecipe) => void;
   subtitles: SubtitleItem[];
   onSubtitlesChange: (next: SubtitleItem[]) => void;
+  /** 解说分镜草稿（仅 AI 解说混剪模式使用）。 */
+  narrationSegments: NarrationSegment[];
+  onNarrationChange: (next: NarrationSegment[]) => void;
+  /** 后端下发的解说音色目录。 */
+  voices: TTSVoiceOption[];
+  /** 百炼是否已配置 API Key。 */
+  ttsConfigured: boolean;
   actions: {
     retry: { run: () => void; pending: boolean };
     saveRecipe: { run: () => void; pending: boolean; state: ActionState };
     saveSubtitles: { run: () => void; pending: boolean; state: ActionState };
+    saveNarration: {
+      run: (ttsVoice: string) => void;
+      pending: boolean;
+      state: ActionState;
+    };
     render: { run: () => void; pending: boolean; state: ActionState };
     clearCache: { run: () => void; pending: boolean; state: ActionState };
     trim: {
@@ -48,12 +69,13 @@ export interface TaskDetailProps {
   };
 }
 
-type TabKey = "monitor" | "trim" | "recipe" | "subtitles" | "export";
+type TabKey = "monitor" | "trim" | "recipe" | "narration" | "subtitles" | "export";
 
 const TABS: { key: TabKey; label: string; icon: typeof MonitorPlay }[] = [
   { key: "monitor", label: "实时监控", icon: MonitorPlay },
   { key: "trim", label: "片头片尾剪裁", icon: Scissors },
   { key: "recipe", label: "二创配方", icon: Clapperboard },
+  { key: "narration", label: "解说脚本", icon: Wand2 },
   { key: "subtitles", label: "字幕校对", icon: Captions },
   { key: "export", label: "成片导出", icon: Rocket },
 ];
@@ -65,9 +87,21 @@ export function TaskDetail({
   onRecipeChange,
   subtitles,
   onSubtitlesChange,
+  narrationSegments,
+  onNarrationChange,
+  voices,
+  ttsConfigured,
   actions,
 }: TaskDetailProps) {
   const [tab, setTab] = useState<TabKey>("monitor");
+  /** 是否 AI 解说混剪模式：只有该模式才挂「解说脚本」页。 */
+  const isNarrationMode = task.creation_mode === "narration";
+
+  /** 当前可见的标签页：字幕精翻模式隐藏「解说脚本」。 */
+  const visibleTabs = useMemo(
+    () => TABS.filter((item) => item.key !== "narration" || isNarrationMode),
+    [isNarrationMode],
+  );
 
   // 切换任务时回到监控页；进入人工剪裁关卡时自动切到剪裁页。
   // 两个维度都要覆盖：任务 ID 切换（可能切到另一个待剪裁任务）与状态流转。
@@ -81,17 +115,22 @@ export function TaskDetail({
       setTab("trim");
       return;
     }
+    // 解说混剪任务进入人工复核关卡时，优先停在「解说脚本」页引导用户审稿。
+    if (task.status === "AWAITING_REVIEW" && isNarrationMode) {
+      setTab("narration");
+      return;
+    }
     // 提交剪裁（或跳过全片）后回到监控页，继续观看听译进度。
     if (wasTrimmingRef.current || taskChanged) {
       wasTrimmingRef.current = false;
       setTab("monitor");
     }
-  }, [task.id, task.status]);
+  }, [task.id, task.status, isNarrationMode]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <nav className="flex shrink-0 items-center gap-1 border-b border-zinc-800 px-4 py-2">
-        {TABS.map(({ key, label, icon: Icon }) => (
+        {visibleTabs.map(({ key, label, icon: Icon }) => (
           <button
             key={key}
             type="button"
@@ -144,6 +183,23 @@ export function TaskDetail({
             saving={actions.saveRecipe.pending}
             saveState={actions.saveRecipe.state}
             previewProgress={monitor.liveProgress ?? undefined}
+          />
+        ) : null}
+
+        {tab === "narration" && isNarrationMode ? (
+          <NarrationEditor
+            taskId={task.id}
+            task={task}
+            segments={narrationSegments}
+            onSegmentsChange={onNarrationChange}
+            onSave={actions.saveNarration.run}
+            saving={actions.saveNarration.pending}
+            saveState={actions.saveNarration.state}
+            onRender={actions.render.run}
+            rendering={actions.render.pending}
+            renderState={actions.render.state}
+            voices={voices}
+            ttsConfigured={ttsConfigured}
           />
         ) : null}
 
