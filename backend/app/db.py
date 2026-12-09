@@ -260,6 +260,24 @@ class Database:
         async with self._lock:
             await asyncio.to_thread(_update)
 
+    async def delete_task(self, task_id: str) -> bool:
+        """删除任务行及其全部事件行。
+
+        ``task_events`` 与 ``tasks`` 之间没有外键约束（事件表按 task_id 软关联，
+        便于进程重启后回放），因此删除任务时必须显式清理事件行，否则会留下
+        孤儿事件。返回 True 表示确实删掉了一条任务行。
+        """
+        def _delete() -> bool:
+            assert self._conn is not None
+            cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            deleted = cur.rowcount > 0
+            self._conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+            return deleted
+
+        async with self._lock:
+            return await asyncio.to_thread(_delete)
+
     async def get_cookies_path(self, task_id: str) -> str | None:
         """读取内部 cookies 路径（不对外暴露于 TaskResponse）。"""
         def _select() -> str | None:

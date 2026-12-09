@@ -11,6 +11,7 @@
     GET    /api/tasks/{task_id}/events     SSE 实时进度/日志（?after_seq=N）
     POST   /api/tasks/{task_id}/retry      断点重试（仅 FAILED）
     DELETE /api/tasks/{task_id}/cache      删原始大视频/音频缓存，仅留成片
+    DELETE /api/tasks/{task_id}            彻底删除任务（记录+事件+工作目录）
     GET    /api/system/capabilities        工具链与磁盘能力探测
 
 模块 5 补齐的端点（对齐前端 api/client.ts）：
@@ -163,6 +164,20 @@ async def retry_task(task_id: str) -> TaskResponse:
 async def clear_task_cache(task_id: str) -> dict:
     try:
         return await _orchestrator.clear_cache(task_id)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.delete("/api/tasks/{task_id}")
+async def delete_task(task_id: str) -> dict:
+    """彻底删除任务：数据库记录 + 事件历史 + 整个工作目录（含成片）。
+
+    不可逆操作，前端需二次确认。运行中的任务返回 409。
+    """
+    try:
+        return await _orchestrator.delete_task(task_id)
     except TaskNotFoundError:
         raise _not_found(task_id) from None
     except TaskConflictError as exc:

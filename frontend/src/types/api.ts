@@ -176,6 +176,17 @@ export interface CacheClearResult {
   kept: string;
 }
 
+/** DELETE /api/tasks/{id} 返回结构（彻底删除任务）。 */
+export interface TaskDeleteResult {
+  task_id: string;
+  /** 已删除的工作目录文件（相对路径） */
+  removed: string[];
+  /** 释放的磁盘字节数 */
+  freed_bytes: number;
+  /** 记录是否命中删除（false 表示任务本来就不存在） */
+  deleted: boolean;
+}
+
 /** 流水线规范推进顺序（与 schemas.PIPELINE_STAGES 一致，下载是首阶段）。 */
 export const PIPELINE_STAGES: readonly TaskStatus[] = [
   "DOWNLOADING",

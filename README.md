@@ -82,6 +82,19 @@ pnpm dev
 - **失败即真失败**：任一阶段异常都会把任务置 `FAILED` 并保留 `current_stage`，
   绝不伪造产物、绝不自动跳过。可用「重试」从失败阶段断点续跑。
 
+### 清理：清缓存 vs 删任务
+
+两个动作都不可静默，必须在界面上明确点出来：
+
+| 操作 | 入口 | 删什么 | 留什么 |
+| --- | --- | --- | --- |
+| 清缓存 | 成片导出面板「清理缓存」 | 原始大视频、音频等中间产物 | **保留成片** `out_1080p.mp4` |
+| 删任务 | 任务列表卡片右上角垃圾桶 → 二次确认 | 任务记录、全部事件历史、**整个工作目录（含成片）** | 什么都不留 |
+
+- 删任务走 `DELETE /api/tasks/{task_id}`，**连已渲染的成片一起删**，不可撤销。
+- 运行中的任务拒绝删除（`409`），避免与正在写入的 ffmpeg 抢文件。
+- 后端会校验工作目录必须落在 `data/tasks/` 之内，越界直接拒绝（防路径穿越）。
+
 ---
 
 ## 四、环境变量
@@ -129,6 +142,13 @@ backend/.venv/bin/python -m compileall -q backend/app
 
 # 前端类型检查 + 构建零错误
 cd frontend && pnpm run build
+
+# 后端冒烟（全部走临时目录，不污染 data/）
+cd backend
+.venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities
+.venv/bin/python smoke_pipeline.py  # 七阶段状态机 + 成片渲染
+.venv/bin/python smoke_translator.py # 翻译熔断与降级
+.venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
 ```
 
 ---

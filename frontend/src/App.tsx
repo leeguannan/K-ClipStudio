@@ -9,9 +9,10 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CircleAlert, Film } from "lucide-react";
+import { CircleAlert, CircleCheck, Film } from "lucide-react";
 
 import { ApiError, api } from "./api/client";
+import { DeleteTaskDialog } from "./components/DeleteTaskDialog";
 import { NewTaskDialog } from "./components/NewTaskDialog";
 import { TaskDetail } from "./components/TaskDetail";
 import { TaskSidebar } from "./components/TaskSidebar";
@@ -19,6 +20,7 @@ import { TopBar } from "./components/TopBar";
 import { useCapabilities } from "./hooks/useCapabilities";
 import { useTaskMonitor } from "./hooks/useTaskMonitor";
 import { normalizeRecipe } from "./lib/recipe";
+import { formatBytes } from "./lib/format";
 import type {
   RemixRecipe,
   SubtitleItem,
@@ -53,6 +55,8 @@ export default function App() {
   const [tasksError, setTasksError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  /** 待删除任务（非 null 时弹出二次确认弹窗）。 */
+  const [deleteTarget, setDeleteTarget] = useState<TaskResponse | null>(null);
 
   // 配方 / 字幕草稿按 taskId 隔离，避免任务列表轮询覆盖用户未保存的编辑。
   const [recipeDrafts, setRecipeDrafts] = useState<Record<string, RemixRecipe>>({});
@@ -67,6 +71,11 @@ export default function App() {
   const [subtitleState, setSubtitleState] = useState<ActionState>(IDLE_ACTION);
   const [renderState, setRenderState] = useState<ActionState>(IDLE_ACTION);
   const [clearState, setClearState] = useState<ActionState>(IDLE_ACTION);
+  /** 删除任务的结果提示（成功或失败）。 */
+  const [deleteNotice, setDeleteNotice] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
 
   const {
     capabilities,
@@ -288,7 +297,7 @@ export default function App() {
       applyTaskUpdate({ ...selectedTask, source_path: null, proxy_path: null });
       setClearState(
         successAction(
-          `已释放 ${(result.freed_bytes / 1024 ** 3).toFixed(2)} GB，保留 ${result.kept}`,
+          `已释放 ${formatBytes(result.freed_bytes)}，保留 ${result.kept}`,
         ),
       );
       void loadTasks(true);
@@ -298,6 +307,43 @@ export default function App() {
       );
     }
   }, [selectedTask, applyTaskUpdate, loadTasks]);
+
+  // ---- 删除任务 ---------------------------------------------------------
+
+  const handleRequestDelete = useCallback((task: TaskResponse) => {
+    setDeleteNotice(null);
+    setDeleteTarget(task);
+  }, []);
+
+  const handleDeleteTask = useCallback(
+    async (taskId: string) => {
+      try {
+        const result = await api.deleteTask(taskId);
+        // 立即从列表移除并清理草稿，避免等下一次轮询才看到列表变化。
+        setTasks((prev) => prev.filter((task) => task.id !== taskId));
+        discardRecipeDraft(taskId);
+        discardSubtitleDraft(taskId);
+        // 若删掉的正是当前选中任务，切到列表首个任务（SSE 随 taskId 变化重建）。
+        setSelectedId((current) => (current === taskId ? null : current));
+        setDeleteNotice({
+          kind: "success",
+          text: `已删除任务，清理 ${result.removed.length} 个文件，释放 ${formatBytes(
+            result.freed_bytes,
+          )}`,
+        });
+        void loadTasks(true);
+      } catch (cause) {
+        // 409 = 任务正在运行；404 = 任务已被删除。两者都原样透出后端说明。
+        const message =
+          cause instanceof ApiError && cause.status === 409
+            ? cause.detail
+            : describeError(cause, "任务删除失败（DELETE /api/tasks/{id}）");
+        setDeleteNotice({ kind: "error", text: message });
+        throw new Error(message);
+      }
+    },
+    [discardRecipeDraft, discardSubtitleDraft, loadTasks],
+  );
 
   // ---- 渲染 -------------------------------------------------------------
 
@@ -321,12 +367,38 @@ export default function App() {
         </div>
       ) : null}
 
+      {deleteNotice ? (
+        <div
+          className={`flex items-center gap-2 border-b px-4 py-2 text-xs ${
+            deleteNotice.kind === "success"
+              ? "border-emerald-800/60 bg-emerald-950/30 text-emerald-300"
+              : "border-rose-900/60 bg-rose-950/40 text-rose-300"
+          }`}
+          role="status"
+        >
+          {deleteNotice.kind === "success" ? (
+            <CircleCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span className="min-w-0 flex-1 truncate">{deleteNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setDeleteNotice(null)}
+            className="studio-btn px-2 py-1 text-xs"
+          >
+            知道了
+          </button>
+        </div>
+      ) : null}
+
       <div className="flex min-h-0 flex-1">
         <TaskSidebar
           tasks={tasks}
           selectedId={selectedId}
           onSelect={setSelectedId}
           onRefresh={() => void loadTasks()}
+          onRequestDelete={handleRequestDelete}
           loading={tasksLoading || capabilityLoading}
         />
 
@@ -385,6 +457,12 @@ export default function App() {
         open={dialogOpen}
         onClose={() => setDialogOpen(false)}
         onSubmit={handleCreateTask}
+      />
+
+      <DeleteTaskDialog
+        task={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={handleDeleteTask}
       />
     </div>
   );

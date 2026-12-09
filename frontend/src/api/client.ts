@@ -7,7 +7,7 @@
  *           GET /api/system/capabilities、
  *           PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
  *           POST /api/tasks/{id}/render、GET /api/tasks/{id}/media/proxy、
- *           GET /api/tasks/{id}/download
+ *           GET /api/tasks/{id}/download、DELETE /api/tasks/{id}
  * 调用方仍须据 ApiError.status 优雅降级（如任务运行中返回 409、产物缺失返回 404）。
  */
 
@@ -17,6 +17,7 @@ import type {
   RemixRecipe,
   SubtitleItem,
   TaskCreate,
+  TaskDeleteResult,
   TaskResponse,
 } from "../types/api";
 
@@ -99,6 +100,13 @@ export const api = {
 
   clearCache(taskId: string): Promise<CacheClearResult> {
     return request<CacheClearResult>(`/tasks/${encodeURIComponent(taskId)}/cache`, {
+      method: "DELETE",
+    });
+  },
+
+  /** 彻底删除任务：记录 + 事件 + 整个工作目录（含成片，不可恢复）。 */
+  deleteTask(taskId: string): Promise<TaskDeleteResult> {
+    return request<TaskDeleteResult>(`/tasks/${encodeURIComponent(taskId)}`, {
       method: "DELETE",
     });
   },

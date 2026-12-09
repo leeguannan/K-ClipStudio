@@ -704,6 +704,79 @@ class Orchestrator:
             "kept": _KEEP_ON_CACHE_CLEAR,
         }
 
+    # ---- 任务销毁 -------------------------------------------------------
+
+    async def delete_task(self, task_id: str) -> dict:
+        """彻底删除一个任务：数据库记录 + 事件历史 + 整个工作目录。
+
+        与 ``clear_cache`` 的区别是**连成片一起删**（成片不再保留），因此这是
+        不可逆操作，前端必须二次确认。
+
+        保护措施：
+        - 任务不存在 → TaskNotFoundError（404）；
+        - 流水线仍在跑（含排队中未启动的 job）→ TaskConflictError（409），
+          否则删目录会与正在写入的 ffmpeg 抢文件；
+        - 工作目录必须落在 ``tasks_root`` 之内，杜绝路径穿越删到仓库别处。
+        """
+        task = await self.db.get_task(task_id)
+        if task is None:
+            raise TaskNotFoundError(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，不能删除")
+        job = self._jobs.get(task_id)
+        if job is not None and not job.done():
+            raise TaskConflictError("任务正在运行，不能删除")
+
+        removed: list[str] = []
+        freed_bytes = 0
+        if task.workdir:
+            workdir = Path(task.workdir).resolve()
+            # 与 clear_cache 同款判定：按路径段判定，杜绝同名前缀目录绕过。
+            if not workdir.is_relative_to(self.tasks_root.resolve()):
+                raise TaskConflictError("工作目录越界，拒绝删除")
+            if workdir.is_dir():
+                for path in workdir.rglob("*"):
+                    if not path.is_file():
+                        continue
+                    try:
+                        freed_bytes += path.stat().st_size
+                    except OSError:  # 断链/权限异常：跳过计费但仍要删目录
+                        pass
+                    removed.append(str(path.relative_to(workdir)))
+                # 整个目录树一起删（含 out_1080p.mp4 成片与所有中间产物）。
+                shutil.rmtree(workdir, ignore_errors=True)
+
+        deleted = await self.db.delete_task(task_id)
+
+        # 通知仍在订阅该任务的 SSE 连接：任务已不存在，直接投递一个内存终止帧
+        # （不落库，seq=0 跳过去重），让 stream_events 及时收尾释放订阅队列。
+        self.bus.publish(
+            task_id,
+            {
+                "seq": 0,
+                "task_id": task_id,
+                "type": EventType.FAILED,
+                "message": "任务已删除",
+                "data": {"deleted": True},
+            },
+        )
+
+        # 清理该任务的运行态：进度节流、进度纪元与阶段进度。
+        self._progress_state.pop(task_id, None)
+        self._progress_epoch.pop(task_id, None)
+        for key in [k for k in self._stage_progress_state if k.startswith(f"{task_id}:")]:
+            self._stage_progress_state.pop(key, None)
+
+        logger.info(
+            "任务 %s 已删除：%d 个文件，释放 %d 字节", task_id, len(removed), freed_bytes
+        )
+        return {
+            "task_id": task_id,
+            "removed": removed,
+            "freed_bytes": freed_bytes,
+            "deleted": deleted,
+        }
+
     # ---- SSE 事件流 -----------------------------------------------------
 
     async def stream_events(self, task_id: str, after_seq: int = 0):
