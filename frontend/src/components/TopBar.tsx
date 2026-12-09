@@ -1,8 +1,9 @@
 /**
  * 顶部系统能力状态栏。
  *
- * 展示 GET /api/system/capabilities 的实时轮询结果：ffmpeg / h264_videotoolbox
- * 硬件加速 / mlx_whisper / ollama 在线状态与可选模型 / 剩余磁盘空间（GB）。
+ * 展示 GET /api/system/capabilities 的实时轮询结果：ffmpeg / 字幕滤镜
+ * （drawtext + ass）/ h264_videotoolbox 硬件加速 / mlx_whisper / ollama 在线状态
+ * 与可选模型 / 剩余磁盘空间（GB）。
  */
 
 import {
@@ -13,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Type as TypeIcon,
 } from "lucide-react";
 
 import { formatGB } from "../lib/format";
@@ -88,8 +90,26 @@ export function TopBar({
             <Chip
               label="ffmpeg"
               ok={Boolean(capabilities?.ffmpeg.available)}
-              detail={capabilities?.ffmpeg.path ?? "未检测到 ffmpeg"}
+              detail={
+                capabilities?.ffmpeg_error
+                  ? `ffmpeg 探测失败：${capabilities.ffmpeg_error}`
+                  : (capabilities?.ffmpeg.path ?? "未检测到 ffmpeg")
+              }
               icon={<Cpu className="h-3.5 w-3.5" />}
+            />
+            <Chip
+              label="字幕滤镜"
+              ok={Boolean(
+                capabilities?.ffmpeg_filters.drawtext && capabilities.ffmpeg_filters.ass,
+              )}
+              detail={
+                capabilities
+                  ? `drawtext=${capabilities.ffmpeg_filters.drawtext ? "✓" : "✗"} / ass=${
+                      capabilities.ffmpeg_filters.ass ? "✓" : "✗"
+                    }（缺任一项则成片烧不上字，需 ffmpeg-full）`
+                  : "未检测到 ffmpeg 滤镜"
+              }
+              icon={<TypeIcon className="h-3.5 w-3.5" />}
             />
             <Chip
               label="h264_videotoolbox"

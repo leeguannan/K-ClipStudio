@@ -11,8 +11,17 @@
 - 同时持久化到 SQLite，SSE 建连时先按 seq 回放历史再订阅实时，靠 seq 去重，
   做到不漏不重、断线可续。
 
-模块 1 仅落地 DOWNLOADING；后续重计算阶段进入状态机后抛
-``StageNotImplementedError`` 并将任务置 FAILED，绝不伪造产物或自动跳过。
+阶段流水线（模块 5 起全链路落地）::
+
+    DOWNLOADING → AUDIO_PROCESSING → TRANSCRIBING → TRANSLATING
+                 → AWAITING_REVIEW → RENDERING → COMPLETED
+
+- ``AWAITING_REVIEW`` 是**人工关卡**：不占用重计算锁，落库后退出协程，
+  等前端提交校对结果再由 ``/api/tasks/{id}/render`` 驱动 ``RENDERING``；
+  任务本身开了 ``auto_pipeline`` 时则跳过人工等待直接进渲染；
+- 重计算阶段（音频/转写/翻译/渲染）一律持 ``_heavy_lock`` 串行执行；
+- 任一阶段抛错即置 FAILED 并保留 ``current_stage`` 供断点重试，
+  绝不伪造产物或自动跳过。
 """
 
 from __future__ import annotations
@@ -21,14 +30,27 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 import shutil
 import time
 import uuid
 from pathlib import Path
 
 from .db import Database
-from .schemas import PIPELINE_STAGES, EventType, TaskResponse, TaskStatus
+from .schemas import (
+    PIPELINE_STAGES,
+    EventType,
+    RemixRecipe,
+    SubtitleItem,
+    TaskResponse,
+    TaskStatus,
+)
+from .workers.asr import DEFAULT_MODEL as DEFAULT_ASR_MODEL
+from .workers.asr import KoreanASR
+from .workers.ass_builder import build_ass_file
 from .workers.downloader import MediaInfo, VideoDownloader
+from .workers.renderer import VideoRenderer
+from .workers.translator import SubtitleTranslator
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +76,13 @@ _HEAVY_STAGES: frozenset[TaskStatus] = frozenset(
 
 # cache 清理时唯一保留的成片文件名（规范硬性要求）。
 _KEEP_ON_CACHE_CLEAR = "out_1080p.mp4"
+
+# 阶段产物文件名（都落在任务 workdir 内）。
+# _ASR_INPUT_WAV 是转写输入的**标准化**文件名：音频处理阶段把提取结果
+# （或 demucs 人声轨）统一改名到它，转写阶段只认这一个名字。
+_ASR_INPUT_WAV = "asr_input.wav"
+_ASS_FILE = "subs.ass"
+_OUTPUT_FILE = _KEEP_ON_CACHE_CLEAR
 
 
 class StageNotImplementedError(RuntimeError):
@@ -119,6 +148,38 @@ class Orchestrator:
         # 进度纪元：每轮下载阶段递增，收尾后旧纪元的迟到回调（线程桥接协程可能
         # 在阶段收尾写入 progress=100 之后才被调度）一律作废，防止终值被回退覆盖。
         self._progress_epoch: dict[str, int] = {}
+        # 阶段内进度的节流状态：f"{task_id}:{stage}" -> (上次百分比, 上次单调时间)。
+        self._stage_progress_state: dict[str, tuple[float, float]] = {}
+        # 各阶段工作器：惰性创建。能力探测与纯下载任务不该被迫加载
+        # mlx/ollama 相关依赖，构造失败也不应拖垮整个服务启动。
+        self._asr: KoreanASR | None = None
+        self._translator: SubtitleTranslator | None = None
+        self._renderer: VideoRenderer | None = None
+
+    # ---- 工作器（惰性装配） ---------------------------------------------
+
+    @property
+    def asr(self) -> KoreanASR:
+        """韩语转写工作器（惰性创建）。"""
+        if self._asr is None:
+            self._asr = KoreanASR(
+                model_name=os.environ.get("KCLIP_ASR_MODEL") or DEFAULT_ASR_MODEL,
+            )
+        return self._asr
+
+    @property
+    def translator(self) -> SubtitleTranslator:
+        """字幕翻译工作器（惰性创建；模型与地址由环境变量 KCLIP_OLLAMA_* 控制）。"""
+        if self._translator is None:
+            self._translator = SubtitleTranslator()
+        return self._translator
+
+    @property
+    def renderer(self) -> VideoRenderer:
+        """成片渲染工作器（惰性创建）。"""
+        if self._renderer is None:
+            self._renderer = VideoRenderer()
+        return self._renderer
 
     # ---- 任务创建与调度 -------------------------------------------------
 
@@ -179,15 +240,48 @@ class Orchestrator:
             self._running.discard(task_id)
             self._progress_state.pop(task_id, None)
             self._progress_epoch.pop(task_id, None)
+            for key in [
+                k for k in self._stage_progress_state if k.startswith(f"{task_id}:")
+            ]:
+                self._stage_progress_state.pop(key, None)
 
     async def _advance(self, task_id: str, stage: TaskStatus) -> None:
-        """从指定阶段开始顺序推进，直到 COMPLETED、FAILED 或撞上未实现阶段。"""
+        """从指定阶段开始顺序推进，直到 COMPLETED、人工关卡或异常中断。
+
+        ``AWAITING_REVIEW`` 的人工关卡语义：落库 → 广播 → 视 ``auto_pipeline``
+        决定是直接进入渲染，还是退出协程等待前端提交校对结果。
+        """
         ordered = list(PIPELINE_STAGES)
         if stage not in ordered:
             raise StageNotImplementedError(stage.value)
         start_index = ordered.index(stage)
 
         for current in ordered[start_index:]:
+            if current == TaskStatus.AWAITING_REVIEW:
+                # 人工关卡：严禁持 _heavy_lock（等人校对时不该占着全局串行锁）。
+                # 顺序铁律——先落库再广播：前端收到 SSE 后会立刻拉任务详情，
+                # 若广播早于落库，详情接口会读到旧 status，造成状态倒退。
+                await self.db.update_task(
+                    task_id,
+                    status=TaskStatus.AWAITING_REVIEW,
+                    current_stage=TaskStatus.AWAITING_REVIEW,
+                    progress=100.0,
+                )
+                await self._publish(
+                    task_id, EventType.STAGE_CHANGE,
+                    f"进入阶段 {current.value}", {"stage": current.value},
+                )
+                task = await self._require_task(task_id)
+                if task.auto_pipeline:
+                    # 自动流水线：人工关卡直接放行，继续进入 RENDERING。
+                    await self._mark_stage_done(task_id, current)
+                    continue
+                await self._publish(
+                    task_id, EventType.LOG,
+                    "等待人工校对字幕与二创配方：提交后点击渲染即可继续",
+                )
+                return
+
             await self.db.update_task(task_id, current_stage=current)
             await self._publish(
                 task_id, EventType.STAGE_CHANGE,
@@ -199,11 +293,7 @@ class Orchestrator:
             elif current in _HEAVY_STAGES:
                 # 重计算阶段全局串行：同一时刻只有一个能持有该锁。
                 async with self._heavy_lock:
-                    raise StageNotImplementedError(current.value)
-            elif current == TaskStatus.AWAITING_REVIEW:
-                # 人工等待阶段不占用重计算锁（M1 仍按未实现处理；M2/M3 接入后
-                # 改为落库挂起并退出协程，等待校对回调驱动后续渲染）。
-                raise StageNotImplementedError(current.value)
+                    await self._stage_heavy(task_id, current)
             elif current == TaskStatus.COMPLETED:
                 await self._complete(task_id)
                 return
@@ -266,6 +356,253 @@ class Orchestrator:
             task_id, "采集完成",
             {"progress": 100.0, "media_info": media_info.to_dict()},
         )
+
+    # ---- 重计算阶段实现 -------------------------------------------------
+
+    def _workdir_of(self, task_id: str, task: TaskResponse) -> Path:
+        return Path(task.workdir) if task.workdir else self.tasks_root / task_id
+
+    async def _stage_heavy(self, task_id: str, stage: TaskStatus) -> None:
+        """执行一个重计算阶段（调用方已持 ``_heavy_lock``）。"""
+        if stage == TaskStatus.AUDIO_PROCESSING:
+            await self._stage_audio_processing(task_id)
+        elif stage == TaskStatus.TRANSCRIBING:
+            await self._stage_transcribing(task_id)
+        elif stage == TaskStatus.TRANSLATING:
+            await self._stage_translating(task_id)
+        elif stage == TaskStatus.RENDERING:
+            await self._stage_rendering(task_id)
+        else:  # pragma: no cover - 防御性分支
+            raise StageNotImplementedError(stage.value)
+
+    async def _stage_audio_processing(self, task_id: str) -> None:
+        """提取 16kHz 标准音频（可选 demucs 人声分离），产出 ``asr_input.wav``。"""
+        task = await self._require_task(task_id)
+        workdir = self._workdir_of(task_id, task)
+        asr_input = workdir / _ASR_INPUT_WAV
+
+        # 断点复用：阶段已完成且标准化音频仍在盘，直接复用，不重跑 ffmpeg。
+        if TaskStatus.AUDIO_PROCESSING in task.completed_stages and asr_input.is_file():
+            await self._publish(
+                task_id, EventType.LOG,
+                "标准音频已就绪，断点跳过音频处理阶段",
+            )
+            return
+
+        await self.db.update_task(
+            task_id, status=TaskStatus.AUDIO_PROCESSING, progress=0.0
+        )
+        await self._prepare_audio_input(task_id, task, workdir)
+        await self.db.update_task(task_id, progress=100.0)
+        await self._publish_progress(
+            task_id, "标准音频就绪", {"progress": 100.0, "stage": TaskStatus.AUDIO_PROCESSING.value},
+        )
+
+    async def _prepare_audio_input(
+        self, task_id: str, task: TaskResponse, workdir: Path
+    ) -> Path:
+        """产出标准化转写输入 ``asr_input.wav``，返回其路径。
+
+        流程：ffmpeg 提取 16kHz 单声道 → 需要时 demucs 分离人声 → 统一改名到
+        ``asr_input.wav`` 并删除多余中间音频（只保留一份转写输入）。
+        """
+        source = Path(task.source_path) if task.source_path else None
+        if source is None or not source.is_file():
+            raise TaskConflictError("源视频不存在，无法提取音频")
+
+        asr_input = workdir / _ASR_INPUT_WAV
+        on_progress = self._stage_progress(task_id, TaskStatus.AUDIO_PROCESSING)
+
+        wav = await self.asr.audio.extract_wav(
+            source, workdir, self._milestone_hook(on_progress, 0.0, 60.0)
+        )
+        if wav.resolve() != asr_input.resolve():
+            wav.replace(asr_input)
+
+        if task.demucs_enabled:
+            vocals = await self.asr.audio.separate_vocals(
+                asr_input, workdir, self._milestone_hook(on_progress, 60.0, 95.0)
+            )
+            if vocals.resolve() != asr_input.resolve():
+                vocals.replace(asr_input)
+            # 铁律：人声轨就位后立刻删掉伴奏中间 WAV，只保留一份转写输入。
+            (workdir / "audio_16k.wav").unlink(missing_ok=True)
+        else:
+            self._stage_progress(task_id, TaskStatus.AUDIO_PROCESSING)(
+                95.0, "音频规格归一完成"
+            )
+        return asr_input
+
+    async def _stage_transcribing(self, task_id: str) -> None:
+        """韩语转写（隔离子进程跑 mlx-whisper），产出字幕列表并落库。"""
+        task = await self._require_task(task_id)
+        workdir = self._workdir_of(task_id, task)
+        asr_input = workdir / _ASR_INPUT_WAV
+
+        # 断点：阶段已完成且字幕已落库则跳过。
+        if TaskStatus.TRANSCRIBING in task.completed_stages and task.subtitles:
+            await self._publish(task_id, EventType.LOG, "字幕已存在，断点跳过转写阶段")
+            return
+
+        await self.db.update_task(
+            task_id, status=TaskStatus.TRANSCRIBING, progress=0.0
+        )
+        on_progress = self._stage_progress(task_id, TaskStatus.TRANSCRIBING)
+        try:
+            # 自愈：标准音频缺失（上一轮转写后已按铁律删除）时重新提取一次。
+            if not asr_input.is_file():
+                await self._publish(
+                    task_id, EventType.LOG, "标准音频缺失，重新提取以继续转写"
+                )
+                await self._prepare_audio_input(task_id, task, workdir)
+            items = await self.asr.transcribe_audio(
+                asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0)
+            )
+        finally:
+            # 铁律：转写结束（成功或失败）立即删除临时 WAV，释放 512GB SSD 空间。
+            asr_input.unlink(missing_ok=True)
+
+        if not items:
+            raise TaskConflictError("转写结果为空，未生成任何字幕")
+
+        await self.db.update_task(
+            task_id,
+            subtitles=[item.model_dump() for item in items],
+            progress=100.0,
+        )
+        await self._publish_progress(
+            task_id, f"字幕生成完成，共 {len(items)} 条",
+            {"progress": 100.0, "stage": TaskStatus.TRANSCRIBING.value},
+        )
+
+    async def _stage_translating(self, task_id: str) -> None:
+        """字幕翻译（本地 Ollama 批译），落库带中文字幕。"""
+        task = await self._require_task(task_id)
+
+        # 断点：翻译阶段已完成则跳过（模型用完即卸载，重复翻译会白烧一次算力）。
+        if TaskStatus.TRANSLATING in task.completed_stages:
+            await self._publish(task_id, EventType.LOG, "翻译已完成，断点跳过翻译阶段")
+            return
+        if not task.subtitles:
+            raise TaskConflictError("尚无字幕可翻译")
+
+        await self.db.update_task(
+            task_id, status=TaskStatus.TRANSLATING, progress=0.0
+        )
+        on_progress = self._stage_progress(task_id, TaskStatus.TRANSLATING)
+        # translate 内部在 finally 里发送 keep_alive=0 卸载模型（约 5GB 内存）。
+        translated = await self.translator.translate(
+            task.subtitles, glossary=task.glossary, on_progress=on_progress
+        )
+
+        await self.db.update_task(
+            task_id,
+            subtitles=[item.model_dump() for item in translated],
+            progress=100.0,
+        )
+        await self._publish_progress(
+            task_id, f"翻译完成，共 {len(translated)} 条字幕",
+            {"progress": 100.0, "stage": TaskStatus.TRANSLATING.value},
+        )
+
+    async def _stage_rendering(self, task_id: str) -> None:
+        """成片渲染：重新读库拿审校后的字幕与配方，烧录字幕输出成片。"""
+        # 铁律：渲染前重新读一次 DB，拿人工校对后的字幕与二创配方。
+        task = await self._require_task(task_id)
+        workdir = self._workdir_of(task_id, task)
+
+        source = Path(task.source_path) if task.source_path else None
+        if source is None or not source.is_file():
+            raise TaskConflictError("源视频不存在（可能已被清理缓存），无法渲染")
+        if not task.subtitles:
+            raise TaskConflictError("字幕为空，无法渲染")
+        recipe = task.recipe or RemixRecipe()
+        duration = float((task.media_info or {}).get("duration") or 0.0)
+        if duration <= 0:
+            raise TaskConflictError("缺少源视频时长信息，无法渲染")
+
+        await self.db.update_task(task_id, status=TaskStatus.RENDERING, progress=0.0)
+        on_progress = self._stage_progress(task_id, TaskStatus.RENDERING)
+
+        ass_path = workdir / _ASS_FILE
+        build_ass_file(
+            task.subtitles, recipe.subtitle_style, recipe.output_preset, ass_path
+        )
+        output_path = workdir / _OUTPUT_FILE
+        await self.renderer.render(
+            source_path=source,
+            ass_path=ass_path,
+            output_path=output_path,
+            recipe=recipe,
+            duration=duration,
+            on_progress=on_progress,
+        )
+        await self.db.update_task(
+            task_id, progress=100.0, output_path=str(output_path)
+        )
+        await self._publish_progress(
+            task_id, "渲染完成", {"progress": 100.0, "stage": TaskStatus.RENDERING.value},
+        )
+
+    # ---- 人工校对与渲染触发 ---------------------------------------------
+
+    async def update_recipe(self, task_id: str, recipe: RemixRecipe) -> TaskResponse:
+        """更新二创配方（人工校对阶段）。运行中的任务禁止修改。"""
+        task = await self._require_task(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，无法修改二创配方")
+        await self.db.update_task(task_id, recipe=recipe)
+        await self._publish(
+            task_id, EventType.LOG,
+            f"二创配方已更新（{recipe.output_preset}）",
+        )
+        refreshed = await self.db.get_task(task_id)
+        assert refreshed is not None
+        return refreshed
+
+    async def update_subtitles(
+        self, task_id: str, subtitles: list[SubtitleItem]
+    ) -> TaskResponse:
+        """整体替换字幕（人工校对阶段）。运行中的任务禁止修改。"""
+        task = await self._require_task(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，无法修改字幕")
+        await self.db.update_task(
+            task_id, subtitles=[item.model_dump() for item in subtitles]
+        )
+        await self._publish(
+            task_id, EventType.LOG, f"字幕已更新，共 {len(subtitles)} 条"
+        )
+        refreshed = await self.db.get_task(task_id)
+        assert refreshed is not None
+        return refreshed
+
+    async def trigger_render(self, task_id: str) -> TaskResponse:
+        """人工校对后触发渲染：清错误标记并从 RENDERING 阶段重启流水线。"""
+        task = await self._require_task(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，无法重复触发渲染")
+        if not task.source_path or not Path(task.source_path).is_file():
+            raise TaskConflictError("源视频已被清理，无法渲染，请重新下载后再试")
+        if not task.subtitles:
+            raise TaskConflictError("字幕尚未生成，无法渲染")
+        if task.recipe is None:
+            raise TaskConflictError("二创配方缺失，无法渲染")
+
+        # 人工关卡已完成：标记 AWAITING_REVIEW，避免下次重跑时重复等待。
+        await self._mark_stage_done(task_id, TaskStatus.AWAITING_REVIEW)
+        await self.db.update_task(
+            task_id,
+            status=TaskStatus.QUEUED,
+            error=None,
+            current_stage=TaskStatus.RENDERING,
+            progress=0.0,
+        )
+        await self._publish(task_id, EventType.LOG, "已触发渲染")
+        self.spawn_pipeline(task_id)
+        refreshed = await self.db.get_task(task_id)
+        assert refreshed is not None
+        return refreshed
 
     # ---- 断点重试 -------------------------------------------------------
 
@@ -387,26 +724,20 @@ class Orchestrator:
     # ---- 系统能力探测 ---------------------------------------------------
 
     async def detect_capabilities(self) -> dict:
-        """检测 ffmpeg / videotoolbox / mlx_whisper / ollama / 磁盘空间。"""
-        ffmpeg_path = shutil.which("ffmpeg")
-        ffprobe_path = shutil.which("ffprobe")
-        videotoolbox = False
-        if ffmpeg_path:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    ffmpeg_path, "-hide_banner", "-encoders",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                out, _ = await proc.communicate()
-                videotoolbox = b"h264_videotoolbox" in out
-            except OSError:
-                videotoolbox = False
+        """检测 ffmpeg / 硬件编码 / 字幕滤镜 / mlx_whisper / ollama / 磁盘空间。
 
+        ffmpeg 的探测**完全复用渲染器**（``renderer.probe_capabilities``）：
+        同一套候选路径（ffmpeg-full 优先、再回退 PATH）、同一套滤镜与编码器
+        判定，保证状态栏显示的能力与真正执行渲染的能力是同一份事实。
+        """
+        caps = await self.renderer.probe_capabilities()
+        ffprobe_path = caps.get("ffprobe_path")
         return {
-            "ffmpeg": {"available": ffmpeg_path is not None, "path": ffmpeg_path},
+            "ffmpeg": {"available": caps["available"], "path": caps["path"]},
             "ffprobe": {"available": ffprobe_path is not None, "path": ffprobe_path},
-            "h264_videotoolbox": videotoolbox,
+            "h264_videotoolbox": caps["h264_videotoolbox"],
+            "ffmpeg_filters": caps["filters"],
+            "ffmpeg_error": caps["error"],
             "yt_dlp": importlib.util.find_spec("yt_dlp") is not None,
             "mlx_whisper": importlib.util.find_spec("mlx_whisper") is not None,
             "ollama": await self._probe_ollama(),
@@ -457,6 +788,62 @@ class Orchestrator:
             )
 
         return _hook
+
+    def _stage_progress(self, task_id: str, stage: TaskStatus):
+        """返回阶段内进度回调（同步函数，可在工作线程内调用）。
+
+        内部把写库协程调度回事件循环执行，保证 SQLite 写入与 SSE 投递都
+        发生在 loop 内（与下载阶段的线程桥接同一思路）。
+        """
+        loop = self._loop or asyncio.get_running_loop()
+
+        def _hook(percent: float, message: str) -> None:
+            asyncio.run_coroutine_threadsafe(
+                self._handle_stage_progress(task_id, stage, percent, message), loop
+            )
+
+        return _hook
+
+    @staticmethod
+    def _milestone_hook(hook, start: float, end: float):
+        """把 worker 的粗粒度回调压成阶段内的里程碑进度。
+
+        ffmpeg 提取与 whisper 转写都只给「开始/完成」两档百分比，没有细粒度
+        进度；本包装把它们映射成阶段内的起止里程碑，避免进度条长时间不动。
+        """
+
+        def _inner(percent: float, message: str) -> None:
+            if percent < 0:
+                hook(start, message)
+            else:
+                hook(end, message)
+
+        return _inner
+
+    async def _handle_stage_progress(
+        self, task_id: str, stage: TaskStatus, percent: float, message: str
+    ) -> None:
+        """阶段内进度：节流后更新 DB 进度并投递实时 PROGRESS 帧。
+
+        进度语义为**当前阶段相对进度**（0-100），与前端 StageMonitor 的
+        「进度为当前阶段的相对进度」文案一致；每个阶段各自从 0 起算。
+        """
+        if percent is None or percent < 0:
+            return
+        key = f"{task_id}:{stage.value}"
+        now = time.monotonic()
+        last_percent, last_time = self._stage_progress_state.get(key, (0.0, 0.0))
+        if percent < 100.0:
+            if (
+                abs(percent - last_percent) < _PROGRESS_MIN_DELTA
+                and (now - last_time) < _PROGRESS_MIN_INTERVAL
+            ):
+                return
+        self._stage_progress_state[key] = (percent, now)
+        await self.db.update_task(task_id, progress=round(min(percent, 100.0), 2))
+        await self._publish_progress(
+            task_id, message, {"progress": percent, "stage": stage.value}
+        )
 
     async def _handle_download_progress(
         self, task_id: str, percent: float, message: str, epoch: int

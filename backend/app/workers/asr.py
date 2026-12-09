@@ -118,26 +118,36 @@ class AudioProcessor:
     def _resolve_ffmpeg(self) -> str:
         """解析可用的 ffmpeg 可执行路径，PATH 未命中时回退 macOS 候选绝对路径。
 
-        顺序：先 ``shutil.which(self.ffmpeg_bin)``（尊重显式传入与 PATH）；
-        为空再依次探测 :data:`_FFMPEG_CANDIDATE_PATHS`（ffmpeg-full 优先），
+        顺序：显式传入的绝对路径优先；否则依次探测 :data:`_FFMPEG_CANDIDATE_PATHS`
+        （**ffmpeg-full 优先**），最后才回退 ``shutil.which("ffmpeg")``。
         返回第一个存在且可执行的候选；全部不可达时抛带修复指引的
         :class:`ASRError`。提取与人声归一两个调用点共用，保证行为一致。
+
+        与 ``renderer.py`` 的候选顺序严格一致：同一台机器上音频提取与
+        成片渲染必须落在同一个 ffmpeg 二进制上，否则状态栏显示的能力与
+        实际执行的能力会各说各话。
         """
         if self._resolved_ffmpeg is not None:
             return self._resolved_ffmpeg
 
         checked = [self.ffmpeg_bin]
-        resolved = shutil.which(self.ffmpeg_bin)
-        if resolved:
-            self._resolved_ffmpeg = resolved
-            return resolved
+        # 显式传入绝对路径时优先尊重它（调用方已明确指定）。
+        if os.path.isabs(self.ffmpeg_bin):
+            if Path(self.ffmpeg_bin).is_file() and os.access(self.ffmpeg_bin, os.X_OK):
+                self._resolved_ffmpeg = self.ffmpeg_bin
+                return self._resolved_ffmpeg
 
         for candidate in _FFMPEG_CANDIDATE_PATHS:
             checked.append(candidate)
             if Path(candidate).is_file() and os.access(candidate, os.X_OK):
                 self._resolved_ffmpeg = candidate
-                logger.info("PATH 未找到 ffmpeg，回退候选路径: %s", candidate)
+                logger.info("使用候选 ffmpeg 路径: %s", candidate)
                 return candidate
+
+        resolved = shutil.which(self.ffmpeg_bin)
+        if resolved:
+            self._resolved_ffmpeg = resolved
+            return resolved
 
         raise ASRError(
             "未找到 ffmpeg 可执行文件，已检查: "
@@ -342,6 +352,40 @@ class KoreanASR:
             # 子进程此刻已退出，其占用的统一内存已由 macOS 回收。
             for path in temp_files:
                 path.unlink(missing_ok=True)
+            if raw_json is not None:
+                raw_json.unlink(missing_ok=True)
+
+    async def transcribe_audio(
+        self,
+        wav_path: Path,
+        workdir: Path,
+        on_progress: ProgressHook | None = None,
+    ) -> list[SubtitleItem]:
+        """对**已准备好的** 16kHz WAV 直接转写，返回 ``zh=""`` 的韩语字幕。
+
+        与 :meth:`transcribe` 的差别只有一处：不再自行提取音频、也不删除
+        输入 WAV——音频的生命周期由调用方（编排层）掌管。这样 AUDIO_PROCESSING
+        阶段产出的标准音频可以被 TRANSCRIBING 阶段直接复用，避免同一份视频
+        跑两遍 ffmpeg 音频提取。
+
+        原始 whisper JSON 仍在 finally 中无条件删除。
+        """
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        wav_path = Path(wav_path)
+        if not wav_path.is_file():
+            raise ASRError(f"待转写的音频不存在: {wav_path}")
+
+        raw_json: Path | None = None
+        try:
+            raw_json = workdir / f".whisper_raw_{uuid.uuid4().hex}.json"
+            raw = await self._run_whisper_subprocess(wav_path, raw_json, on_progress)
+            items = build_subtitles(raw)
+            if on_progress:
+                on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
+            logger.info("韩语转写完成: %d 条字幕", len(items))
+            return items
+        finally:
             if raw_json is not None:
                 raw_json.unlink(missing_ok=True)
 

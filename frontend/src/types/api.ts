@@ -147,10 +147,21 @@ export interface DiskCapability {
   free_bytes: number;
 }
 
+export interface FfmpegFilterCapability {
+  /** drawtext：烧录标题/水印所需滤镜 */
+  drawtext: boolean;
+  /** ass：烧录字幕所需滤镜 */
+  ass: boolean;
+}
+
 export interface Capabilities {
   ffmpeg: ToolCapability;
   ffprobe: ToolCapability;
   h264_videotoolbox: boolean;
+  /** 字幕/标题烧录所需滤镜是否齐备（缺任一项则成片烧不上字） */
+  ffmpeg_filters: FfmpegFilterCapability;
+  /** ffmpeg 探测失败时的原因；正常时为 null */
+  ffmpeg_error: string | null;
   yt_dlp: boolean;
   mlx_whisper: boolean;
   ollama: OllamaCapability;

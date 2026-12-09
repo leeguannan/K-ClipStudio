@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -102,6 +103,9 @@ _TITLE_TOP_RATIO = 0.055
 
 # ffmpeg stderr 只保留尾部若干字符用于异常信息，避免日志被长输出淹没。
 _STDERR_TAIL = 1200
+
+# 能力探测结果的缓存时长（秒）：前端每 5s 轮询一次，过期后重探。
+_CAPABILITIES_TTL_SECONDS = 30.0
 
 
 class RendererError(RuntimeError):
@@ -226,6 +230,10 @@ class VideoRenderer:
         self._resolved_ffprobe: str | None = None
         self._filter_names: frozenset[str] | None = None
         self._encoder: str | None = None
+        # 能力探测结果缓存：前端每 5s 轮询一次 capabilities，没必要每次都
+        # 起 ffmpeg 子进程重探滤镜与编码器；缓存 30s 足够灵敏又足够省电。
+        self._capabilities_cache: dict | None = None
+        self._capabilities_cached_at: float = 0.0
 
     # ---- 公开入口 -------------------------------------------------------
 
@@ -317,6 +325,76 @@ class VideoRenderer:
             total,
         )
         return output_path
+
+    async def probe_capabilities(self) -> dict:
+        """探测本机渲染能力：ffmpeg 路径、必需滤镜与硬件编码器。
+
+        与 :meth:`render` 共用同一套解析逻辑（``_require_ffmpeg`` /
+        ``_probe_filters`` / ``_select_encoder`` / ``_resolve_ffprobe``），保证
+        状态栏显示的 ffmpeg 与真正执行渲染的是同一个二进制。
+
+        没有「带 drawtext+ass」的 ffmpeg 时**不抛错**，只如实上报可用性与缺口
+        （``error``），便于前端在开工前就提示 ``brew install ffmpeg-full``。
+        结果缓存 30s：前端每 5s 轮询一次，不必每次都起 ffmpeg 子进程。
+        """
+        now = time.monotonic()
+        if (
+            self._capabilities_cache is not None
+            and now - self._capabilities_cached_at < _CAPABILITIES_TTL_SECONDS
+        ):
+            return dict(self._capabilities_cache)
+
+        report: dict = {
+            "available": False,
+            "path": None,
+            "ffprobe_path": None,
+            "filters": {"drawtext": False, "ass": False},
+            "encoder": None,
+            "h264_videotoolbox": False,
+            "error": None,
+        }
+
+        ffmpeg: str | None = None
+        filters: frozenset[str] = frozenset()
+        try:
+            ffmpeg = await self._require_ffmpeg()
+            filters = self._filter_names or frozenset()
+        except RendererError as exc:
+            # 没有「带 drawtext+ass」的 ffmpeg：退化为「存在即可用」的粗探测，
+            # 让状态栏能区分「没装 ffmpeg」与「装了但缺字幕滤镜」。
+            report["error"] = str(exc)
+            ffmpeg = self._first_existing_ffmpeg()
+            if ffmpeg is None:
+                self._capabilities_cache = report
+                self._capabilities_cached_at = now
+                return report
+            try:
+                filters = await self._probe_filters(ffmpeg)
+            except RendererError:
+                filters = frozenset()
+
+        encoder = await self._select_encoder(ffmpeg)
+        try:
+            ffprobe: str | None = self._resolve_ffprobe(ffmpeg)
+        except RendererError:
+            ffprobe = None
+
+        report.update(
+            {
+                "available": True,
+                "path": ffmpeg,
+                "ffprobe_path": ffprobe,
+                "filters": {
+                    "drawtext": "drawtext" in filters,
+                    "ass": "ass" in filters,
+                },
+                "encoder": encoder,
+                "h264_videotoolbox": encoder == "h264_videotoolbox",
+            }
+        )
+        self._capabilities_cache = report
+        self._capabilities_cached_at = now
+        return report
 
     # ---- 滤镜图 ---------------------------------------------------------
 
@@ -611,7 +689,7 @@ class VideoRenderer:
             f":h={_PROGRESS_BAR_HEIGHT}:color=0x000000@0.45:thickness=fill[track]"
         )
         parts.append(
-            f"[track]{bar_source}overlay=x='-W+W*t/{total:.6f}':y={height - _PROGRESS_BAR_HEIGHT}"
+            f"[track]{bar_source}overlay=x='-W+W*t/{total:.6f}':y={height - _PROGRESS_BAR_HEIGHT}:shortest=1"
             "[progress]"
         )
         return "[progress]"
@@ -824,6 +902,17 @@ class VideoRenderer:
         )
 
     # ---- 能力探测 -------------------------------------------------------
+
+    def _first_existing_ffmpeg(self) -> str | None:
+        """粗探测：返回任一可执行的 ffmpeg（不校验滤镜能力）。
+
+        候选顺序与 :meth:`_require_ffmpeg` 一致（ffmpeg-full 优先），保证
+        「状态栏显示的路径」与「真正渲染用的路径」指向同一个二进制。
+        """
+        for candidate in _FFMPEG_CANDIDATE_PATHS:
+            if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        return shutil.which("ffmpeg")
 
     async def _require_ffmpeg(self) -> str:
         """返回一个具备 ``drawtext`` + ``ass`` 能力的 ffmpeg 路径。

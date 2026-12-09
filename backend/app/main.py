@@ -12,6 +12,13 @@
     POST   /api/tasks/{task_id}/retry      断点重试（仅 FAILED）
     DELETE /api/tasks/{task_id}/cache      删原始大视频/音频缓存，仅留成片
     GET    /api/system/capabilities        工具链与磁盘能力探测
+
+模块 5 补齐的端点（对齐前端 api/client.ts）：
+    PUT    /api/tasks/{task_id}/recipe     保存二创配方（人工校对）
+    PUT    /api/tasks/{task_id}/subtitles  整体替换字幕（人工校对）
+    POST   /api/tasks/{task_id}/render     触发渲染（从 RENDERING 阶段续跑）
+    GET    /api/tasks/{task_id}/media/proxy 480p 代理视频（内联预览，支持 Range）
+    GET    /api/tasks/{task_id}/download   1080p 成片（内联预览 + 另存）
 """
 
 from __future__ import annotations
@@ -23,7 +30,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from .db import Database, default_db_path
 from .orchestrator import (
@@ -31,7 +38,7 @@ from .orchestrator import (
     TaskConflictError,
     TaskNotFoundError,
 )
-from .schemas import TaskCreate, TaskResponse
+from .schemas import RemixRecipe, SubtitlesUpdate, TaskCreate, TaskResponse
 from .workers.downloader import VideoDownloader
 
 
@@ -160,6 +167,75 @@ async def clear_task_cache(task_id: str) -> dict:
         raise _not_found(task_id) from None
     except TaskConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+# ---- 人工校对与渲染 -------------------------------------------------------
+
+@app.put("/api/tasks/{task_id}/recipe", response_model=TaskResponse)
+async def update_task_recipe(task_id: str, body: RemixRecipe) -> TaskResponse:
+    """保存二创配方（人工校对阶段）；运行中的任务返回 409。"""
+    try:
+        return await _orchestrator.update_recipe(task_id, body)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.put("/api/tasks/{task_id}/subtitles", response_model=TaskResponse)
+async def update_task_subtitles(
+    task_id: str, body: SubtitlesUpdate
+) -> TaskResponse:
+    """整体替换字幕（人工校对阶段）；请求体形状为 {"subtitles": [...]}。"""
+    try:
+        return await _orchestrator.update_subtitles(task_id, body.subtitles)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.post("/api/tasks/{task_id}/render", response_model=TaskResponse)
+async def render_task(task_id: str) -> TaskResponse:
+    """触发渲染：清错误标记并从 RENDERING 阶段重启流水线。"""
+    try:
+        return await _orchestrator.trigger_render(task_id)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+# ---- 媒体输出 -------------------------------------------------------------
+
+@app.get("/api/tasks/{task_id}/media/proxy")
+async def task_media_proxy(task_id: str) -> FileResponse:
+    """480p 代理视频：供前端 <video> 内联预览与拖拽定位（支持 Range 请求）。"""
+    task = await _db.get_task(task_id)
+    if task is None:
+        raise _not_found(task_id)
+    if not task.proxy_path:
+        raise HTTPException(status_code=404, detail="代理视频尚未生成")
+    path = Path(task.proxy_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="代理视频已被清理")
+    return FileResponse(path, media_type="video/mp4")
+
+
+@app.get("/api/tasks/{task_id}/download")
+async def download_task(task_id: str) -> FileResponse:
+    """1080p 成片：既供 <video> 内联预览，也供 <a download> 另存。"""
+    task = await _db.get_task(task_id)
+    if task is None:
+        raise _not_found(task_id)
+    if not task.output_path:
+        raise HTTPException(status_code=404, detail="成片尚未生成")
+    path = Path(task.output_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="成片已被清理")
+    # 不写死 Content-Disposition: attachment —— 前端 <video> 需要内联播放，
+    # 下载文件名由 <a download="..."> 属性决定。
+    return FileResponse(path, media_type="video/mp4")
 
 
 # ---- 系统能力 -----------------------------------------------------------

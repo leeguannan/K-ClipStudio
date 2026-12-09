@@ -140,6 +140,19 @@ class RemixRecipe(BaseModel):
     subtitle_style: SubtitleStyleConfig = Field(default_factory=SubtitleStyleConfig)
 
 
+class SubtitlesUpdate(BaseModel):
+    """字幕整体替换请求体（人工校对阶段提交）。
+
+    请求体形状固定为 ``{"subtitles": [...]}``，与前端
+    ``api.saveSubtitles`` 的 ``JSON.stringify({ subtitles })`` 严格对齐。
+    审校允许整体替换列表，故不做逐条 diff 合并。
+    """
+
+    subtitles: list[SubtitleItem] = Field(
+        default_factory=list, description="校对后的完整字幕列表（整体替换）"
+    )
+
+
 class TaskEvent(BaseModel):
     """事件总线上的单条事件，也是 SSE 推送给前端的载荷。"""
 

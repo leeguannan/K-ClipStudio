@@ -1,14 +1,14 @@
 /**
  * 后端 API 客户端。所有请求走 Vite 代理的同源 `/api` 前缀。
  *
- * 端点归属（backend/app/main.py 已实现 vs 提示词预留）：
+ * 端点归属（backend/app/main.py 已实现）：
  *   已实现：GET/POST /api/tasks、GET /api/tasks/{id}、GET /api/tasks/{id}/events、
  *           POST /api/tasks/{id}/retry、DELETE /api/tasks/{id}/cache、
- *           GET /api/system/capabilities
- *   预留：PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
- *         POST /api/tasks/{id}/render、GET /api/tasks/{id}/media/proxy、
- *         GET /api/tasks/{id}/download
- * 预留端点在后端模块落地前会返回 404，调用方须据 ApiError.status 优雅降级。
+ *           GET /api/system/capabilities、
+ *           PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
+ *           POST /api/tasks/{id}/render、GET /api/tasks/{id}/media/proxy、
+ *           GET /api/tasks/{id}/download
+ * 调用方仍须据 ApiError.status 优雅降级（如任务运行中返回 409、产物缺失返回 404）。
  */
 
 import type {

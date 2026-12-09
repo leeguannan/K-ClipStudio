@@ -1,9 +1,9 @@
 /**
  * 成片导出与缓存治理面板。
  *
- * 后端现状（预留接入）：`GET /api/tasks/{id}/download` 尚未落地，
- * 因此在线预览直接交给浏览器请求，失败由 `onError` 捕获并显示降级提示；
- * `DELETE /api/tasks/{id}/cache` 已实现，清缓存只调用父组件回调。
+ * 后端现状：`GET /api/tasks/{id}/download` 已落地（内联返回 1080p 成片，
+ * 支持 Range 拖拽），在线预览直接交给浏览器请求，失败由 `onError` 捕获并
+ * 显示降级提示；`DELETE /api/tasks/{id}/cache` 已实现，清缓存只调用父组件回调。
  */
 
 import { useEffect, useState } from "react";
