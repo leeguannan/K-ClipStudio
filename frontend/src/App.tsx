@@ -113,10 +113,16 @@ export default function App() {
     );
   }, []);
 
-  // SSE 终态事件到达后立即刷新任务列表，避免等待下一次轮询。
+  // SSE 阶段切换与终态事件到达后立即刷新任务列表，避免等待下一次轮询。
+  // stage_change 必须即时刷新：进入 AWAITING_REVIEW 的那一刻后端才写入字幕与
+  // proxy_path，若只等 3s 轮询，字幕面板会白等一轮，甚至错过首次数据。
   const handleMonitorEvent = useCallback(
     (event: TaskEvent) => {
-      if (event.type === "completed" || event.type === "failed") {
+      if (
+        event.type === "stage_change" ||
+        event.type === "completed" ||
+        event.type === "failed"
+      ) {
         void loadTasks(true);
       }
     },
@@ -125,29 +131,45 @@ export default function App() {
 
   const monitor = useTaskMonitor(selectedId, handleMonitorEvent);
 
-  // ---- 草稿同步（仅在用户未编辑时跟随服务端）---------------------------
+  // ---- 草稿同步（仅用户编辑过才保留草稿，否则一律以服务端为准）-----------
+  //
+  // 初版在「未编辑」时也会写入 recipeDrafts / subtitleDrafts，读取侧再用
+  // `prev[id] ? prev : ...` 判断草稿是否已存在。空数组 [] 与任意对象都是 truthy，
+  // 任务刚创建时落下的 [] 会永久占住草稿位：后端翻译完成返回的新字幕再也进不来
+  // （recipeDrafts 同理，服务端更新配方也永远看不见）。
+  // 现改为：草稿只在 handleRecipeChange / handleSubtitlesChange 里产生；
+  // 未编辑时删除草稿键，读取侧回落到 selectedTask.subtitles / normalizeRecipe(
+  // selectedTask.recipe) 这两个服务端真值；保存成功后同样丢弃草稿并清 dirty 标记。
+
+  /** 丢弃某任务的配方草稿：删除草稿键并清掉 dirty 标记。 */
+  const discardRecipeDraft = useCallback((id: string) => {
+    dirtyRef.current.recipe.delete(id);
+    setRecipeDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  /** 丢弃某任务的字幕草稿：删除草稿键并清掉 dirty 标记。 */
+  const discardSubtitleDraft = useCallback((id: string) => {
+    dirtyRef.current.subtitles.delete(id);
+    setSubtitleDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (!selectedTask) return;
     const id = selectedTask.id;
-    if (!dirtyRef.current.recipe.has(id)) {
-      setRecipeDrafts((prev) =>
-        prev[id]
-          ? prev
-          : { ...prev, [id]: normalizeRecipe(selectedTask.recipe) },
-      );
-    }
-    if (!dirtyRef.current.subtitles.has(id)) {
-      setSubtitleDrafts((prev) =>
-        prev[id]
-          ? prev
-          : {
-              ...prev,
-              [id]: selectedTask.subtitles.map((item) => ({ ...item })),
-            },
-      );
-    }
-  }, [selectedTask]);
+    // 用户没动过这个任务 → 草稿键必须清掉，否则旧值（尤其是空数组）会永久占位。
+    if (!dirtyRef.current.recipe.has(id)) discardRecipeDraft(id);
+    if (!dirtyRef.current.subtitles.has(id)) discardSubtitleDraft(id);
+  }, [selectedTask, discardRecipeDraft, discardSubtitleDraft]);
 
   const recipe = useMemo(() => {
     if (!selectedTask) return null;
@@ -215,7 +237,8 @@ export default function App() {
     setRecipeState(pendingAction("正在保存配方…"));
     try {
       const updated = await api.saveRecipe(selectedTask.id, recipe);
-      dirtyRef.current.recipe.delete(selectedTask.id);
+      // 保存成功即丢弃草稿：读取侧回落到服务端真值，草稿与服务端不再分叉。
+      discardRecipeDraft(selectedTask.id);
       applyTaskUpdate(updated);
       setRecipeState(successAction("配方已保存"));
     } catch (cause) {
@@ -223,14 +246,15 @@ export default function App() {
         errorAction(describeError(cause, "配方保存失败（PUT /api/tasks/{id}/recipe）")),
       );
     }
-  }, [selectedTask, recipe, applyTaskUpdate]);
+  }, [selectedTask, recipe, applyTaskUpdate, discardRecipeDraft]);
 
   const handleSaveSubtitles = useCallback(async () => {
     if (!selectedTask) return;
     setSubtitleState(pendingAction("正在保存字幕…"));
     try {
       const updated = await api.saveSubtitles(selectedTask.id, subtitles);
-      dirtyRef.current.subtitles.delete(selectedTask.id);
+      // 保存成功即丢弃草稿：读取侧回落到服务端真值，草稿与服务端不再分叉。
+      discardSubtitleDraft(selectedTask.id);
       applyTaskUpdate(updated);
       setSubtitleState(successAction("字幕已保存"));
     } catch (cause) {
@@ -238,7 +262,7 @@ export default function App() {
         errorAction(describeError(cause, "字幕保存失败（PUT /api/tasks/{id}/subtitles）")),
       );
     }
-  }, [selectedTask, subtitles, applyTaskUpdate]);
+  }, [selectedTask, subtitles, applyTaskUpdate, discardSubtitleDraft]);
 
   const handleRender = useCallback(async () => {
     if (!selectedTask) return;
@@ -259,7 +283,9 @@ export default function App() {
     setClearState(pendingAction("正在清理缓存…"));
     try {
       const result = await api.clearCache(selectedTask.id);
-      applyTaskUpdate({ ...selectedTask, workdir: selectedTask.workdir });
+      // 后端 clear_cache 已把 source_path / proxy_path 置空（原始大视频与代理流
+      // 文件已被删除），这里同步乐观更新，避免面板继续指向不存在的缓存文件。
+      applyTaskUpdate({ ...selectedTask, source_path: null, proxy_path: null });
       setClearState(
         successAction(
           `已释放 ${(result.freed_bytes / 1024 ** 3).toFixed(2)} GB，保留 ${result.kept}`,
