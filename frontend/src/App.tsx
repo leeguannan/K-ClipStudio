@@ -49,6 +49,18 @@ function describeError(error: unknown, fallback: string): string {
   return (error as Error)?.message ?? fallback;
 }
 
+/** 侧栏折叠状态的 localStorage 键。 */
+const SIDEBAR_COLLAPSED_KEY = "kclip.sidebarCollapsed";
+
+/** 读取侧栏折叠偏好；localStorage 不可用（隐私模式 / 配额满）时回退为展开态。 */
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [tasks, setTasks] = useState<TaskResponse[]>([]);
   const [tasksLoading, setTasksLoading] = useState(true);
@@ -57,6 +69,20 @@ export default function App() {
   const [dialogOpen, setDialogOpen] = useState(false);
   /** 待删除任务（非 null 时弹出二次确认弹窗）。 */
   const [deleteTarget, setDeleteTarget] = useState<TaskResponse | null>(null);
+  /** 左侧任务列表是否收起（窄条态），偏好写入 localStorage 跨刷新保持。 */
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+      } catch {
+        // 隐私模式等场景写不进去：折叠本身仍可用，只是不持久化。
+      }
+      return next;
+    });
+  }, []);
 
   // 配方 / 字幕草稿按 taskId 隔离，避免任务列表轮询覆盖用户未保存的编辑。
   const [recipeDrafts, setRecipeDrafts] = useState<Record<string, RemixRecipe>>({});
@@ -423,6 +449,8 @@ export default function App() {
           onRefresh={() => void loadTasks()}
           onRequestDelete={handleRequestDelete}
           loading={tasksLoading || capabilityLoading}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={toggleSidebarCollapsed}
         />
 
         <main className="min-w-0 flex-1 bg-zinc-950">

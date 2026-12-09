@@ -2,9 +2,11 @@
  * 左侧任务列表（GET /api/tasks）。
  * 每条展示标题（或源 URL 摘要）、状态徽章、进度百分比与横/竖屏标签。
  * 卡片右上角提供删除入口（DELETE /api/tasks/{id}，不可撤销，需二次确认）。
+ * 侧栏可一键收起为 44px 窄条（只留展开按钮与任务数徽章），把横向空间让给
+ * 右侧的字幕校对 / 剪裁工作区；折叠状态由 App 层持久化到 localStorage。
  */
 
-import { ListVideo, RefreshCw, Trash2 } from "lucide-react";
+import { ListVideo, PanelLeftClose, PanelLeftOpen, RefreshCw, Trash2 } from "lucide-react";
 
 import { presetShortLabel, relativeTime, statusBadgeClass, statusLabel } from "../lib/format";
 import type { TaskResponse } from "../types/api";
@@ -17,6 +19,10 @@ export interface TaskSidebarProps {
   /** 请求删除某条任务（由 App 层弹出二次确认弹窗）。 */
   onRequestDelete: (task: TaskResponse) => void;
   loading: boolean;
+  /** 收起态：侧栏压缩为窄条，仅显示展开按钮与任务数。 */
+  collapsed?: boolean;
+  /** 切换收起/展开。 */
+  onToggleCollapse?: () => void;
 }
 
 export function TaskSidebar({
@@ -26,9 +32,35 @@ export function TaskSidebar({
   onRefresh,
   onRequestDelete,
   loading,
+  collapsed = false,
+  onToggleCollapse,
 }: TaskSidebarProps) {
+  if (collapsed) {
+    return (
+      <aside className="flex w-11 shrink-0 flex-col items-center gap-2 border-r border-zinc-800 bg-zinc-900/40 transition-[width] duration-200">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          title="展开任务列表"
+          aria-label="展开任务列表"
+          aria-expanded={false}
+          className="mt-2 rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+        >
+          <PanelLeftOpen className="h-4 w-4" />
+        </button>
+        <span
+          className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+          title={`共 ${tasks.length} 个任务`}
+        >
+          {tasks.length}
+        </span>
+        <ListVideo className="h-4 w-4 text-zinc-600" aria-hidden="true" />
+      </aside>
+    );
+  }
+
   return (
-    <aside className="flex w-72 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/40">
+    <aside className="flex w-72 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/40 transition-[width] duration-200">
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800 px-3">
         <div className="flex items-center gap-2">
           <ListVideo className="h-4 w-4 text-zinc-500" />
@@ -39,14 +71,26 @@ export function TaskSidebar({
             {tasks.length}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          title="刷新任务列表"
-          className="rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onRefresh}
+            title="刷新任务列表"
+            className="rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            title="收起任务列表"
+            aria-label="收起任务列表"
+            aria-expanded={true}
+            className="rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+          >
+            <PanelLeftClose className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-2">

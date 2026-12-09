@@ -675,10 +675,25 @@ class SubtitleTranslator:
                 # 「model_not_found」最常见——Key 所属业务空间没有开通该模型
                 # （专属空间 sk-ws- 尤其容易踩），此时换模型而不是换 Key。
                 if status == 404 and "model_not_found" in text.lower():
+                    # 视觉模型（Pass 1）与批译模型（Pass 2）可能不同：
+                    # 报错模型是 text_model 时要指向 KCLIP_LLM_TEXT_MODEL，
+                    # 否则指向 KCLIP_LLM_MODEL——两条链路分开提示，避免改错变量。
+                    if (
+                        self.text_model != self.model
+                        and model_name == self.text_model
+                    ):
+                        raise TranslatorError(
+                            f"阿里云百炼返回 HTTP 404：当前业务空间未开通批译模型 "
+                            f"{model_name!r}。请在仓库根 .env 里检查 "
+                            f"KCLIP_LLM_TEXT_MODEL（Pass 2 纯文本批译模型），"
+                            f"改成该空间已开通的纯文本模型（如 qwen-plus / qwen3-max），"
+                            f"或先把它留空以复用视觉模型 {self.model!r}。"
+                        )
                     raise TranslatorError(
                         f"阿里云百炼返回 HTTP 404：当前业务空间未开通模型 "
                         f"{model_name!r}。请在仓库根 .env 里用 KCLIP_LLM_MODEL "
-                        f"切换到该空间已开通的模型（如 qwen3-vl-plus / qwen-flash），"
+                        f"切换到该空间已开通的模型（如 qwen3-vl-flash / "
+                        f"qwen3-vl-plus / qwen-plus），"
                         f"或确认 DASHSCOPE_BASE_URL 指向正确地域。"
                     )
                 raise TranslatorError(
@@ -827,7 +842,7 @@ _VISUAL_SYSTEM_PROMPT = """你是韩综内容策划与字幕译者助理，负�
 
 请输出**一个 JSON 对象**，只包含以下三个字段：
 {
-  "show_brief": "150~250 字的整集背景说明：节目类型、人物关系、说话人身份、笑点与语气基调",
+  "show_brief": "150~250 字的整集背景说明：节目类型、主要人物关系与称呼/语气（例如谁对谁用敬语或平语、喜剧角色反差人设）、说话人身份、笑点与语气基调",
   "auto_glossary": {"韩文原词": "中文译名"},
   "scene_notes": [{"start": 0.0, "end": 60.0, "note": "该时间段的画面场景、人物动作，以及画面上出现的韩文花字或人名条"}]
 }
@@ -845,7 +860,13 @@ _BATCH_SYSTEM_PROMPT = """你是资深韩综字幕翻译，为中国观众翻译
 2. 译文长度贴合原句节奏，适合屏幕字幕快速阅读，不要自行扩写或加戏；
 3. 敬语、语气词按中文口语习惯自然转化，不要逐字硬翻；
 4. 结合全片背景简报与画面提示理解说话人、花字与反转语境；
-5. 输出严格的 JSON 对象，形如 {"translations": [{"id": 整数, "zh": "中文译文"}]}，
+5. 跨行连句自然分配：相邻两条韩文原文若明显是同一句话被时间轴拆成两行，
+   请结合前后窗口语境，按中文自然阅读断句把意思顺畅分配到对应两行，
+   避免每行硬凑成割裂的短句；
+6. 容忍并纠偏语音听写同音误差：韩文原文可能存在少量本地语音转写造成的
+   同音/近音错别字，请结合全片背景简报、术语表与画面花字理解真实语义后意译，
+   切勿按错字字面意思硬翻；
+7. 输出严格的 JSON 对象，形如 {"translations": [{"id": 整数, "zh": "中文译文"}]}，
    只翻译本批字幕，不要输出上文、后文、解释、注释或 markdown 代码块。
 __BRIEF_BLOCK__
 __GLOSSARY_BLOCK__""".strip()

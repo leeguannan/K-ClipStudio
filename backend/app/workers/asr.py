@@ -26,6 +26,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import unicodedata
@@ -49,12 +50,37 @@ DEFAULT_LANGUAGE = "ko"
 
 # 单条字幕目标上限（规范硬性要求“尽量不超过 3.5 秒”）。
 MAX_SEGMENT_SECONDS = 3.5
+# 弹性上限：句子尚未结束且语流连贯时，允许突破 3.5 秒继续吸收，
+# 直到遇到句末标点或触到该上限为止，避免把句尾最后一个短词
+# （例如 0.3s 的“없어요?”）单独劈成一条碎片字幕。
+SOFT_MAX_SEGMENT_SECONDS = 4.4
 # 词间停顿达到该阈值视为自然句读，优先在此断句。
 PAUSE_GAP_SECONDS = 0.5
 # 短于该时长的片段在合并 pass 中尝试与邻接片段合并。
 MIN_SEGMENT_SECONDS = 0.7
 # 时间戳保留精度，与 media_info 的三位小数风格一致。
 _TIME_ROUND = 3
+
+# ---- Whisper 幻觉过滤阈值 ------------------------------------------------
+
+# no_speech_prob 超过该值，说明这一段大概率是 BGM / 掌声 / 纯静音被模型
+# “听”出了不存在的台词。配合“短片段或不含韩文”条件才丢弃，避免误伤长句。
+NO_SPEECH_PROB_THRESHOLD = 0.65
+# avg_logprob 低于该值，说明模型对该段的置信度极低（典型的幻觉段）。
+AVG_LOGPROB_THRESHOLD = -1.2
+# 段级文本在去除空白与标点后的字符数超过该值就不按“短片段”处理。
+SHORT_SEGMENT_MAX_CHARS = 24
+# 判定“孤立非韩文幻觉词”的时长与字符数上限（如片头的 Truck / MBC）。
+ISOLATED_HALLUCINATION_MAX_SECONDS = 0.8
+ISOLATED_HALLUCINATION_MAX_CHARS = 20
+# 韩文字符（音节 / 谚文字母 / 兼容字母）——只要含其一就视为“含韩文”。
+_HANGUL_RE = re.compile(r"[가-힣ᄀ-ᇿ㄰-㆏]")
+# 句末标点，用于判断词是否给句子收了尾。
+_SENTENCE_END_CHARS = ".?!…。？！"
+# 判断语流是否连贯的词间间隔上限（秒）。
+_COHERENT_GAP_SECONDS = 0.25
+# 过短片段向前贴靠时允许的最大词间间隔（秒）。
+_TAIL_ATTACH_GAP_SECONDS = 0.35
 
 # 提取 WAV 的固定文件名与 demucs 工作目录名（都在任务 workdir 内）。
 _WAV_NAME = "audio_16k.wav"
@@ -462,8 +488,9 @@ class KoreanASR:
 def build_subtitles(raw: dict[str, Any]) -> list[SubtitleItem]:
     """把 mlx-whisper 原始结果切分/合并为规范字幕条目。
 
-    处理顺序：展开词级时间戳 → 清洗无意义 token 与连续重复幻觉 → 按自然停顿
-    与 3.5 秒上限切句 → 过短片段邻接合并 → 构造 id 从 0 递增的 SubtitleItem。
+    处理顺序：展开词级时间戳（跳过高静音概率/低置信度的幻觉段）→ 清洗无意义
+    token 与连续重复幻觉 → 按自然停顿与 3.5 秒上限弹性断句 → 过短片段邻接
+    合并 → 丢弃孤立的非韩文幻觉词 → 构造 id 从 0 递增的 SubtitleItem。
     """
     words = _extract_words(raw)
     cleaned = _dedupe_tokens(words)
@@ -471,7 +498,7 @@ def build_subtitles(raw: dict[str, Any]) -> list[SubtitleItem]:
     segments = _merge_short_segments(segments)
 
     items: list[SubtitleItem] = []
-    for idx, seg in enumerate(segments):
+    for seg in segments:
         text = _compose_text(seg)
         if not text:
             continue
@@ -480,14 +507,32 @@ def build_subtitles(raw: dict[str, Any]) -> list[SubtitleItem]:
         # 防御：极端情况下词级 end==start，补 50ms 满足 SubtitleItem 校验。
         if end <= start:
             end = round(start + 0.05, _TIME_ROUND)
-        items.append(SubtitleItem(id=idx, start=start, end=end, ko=text, zh=""))
+        # 片头 BGM / 掌声常被 whisper 听成孤立的外文词（Truck / MBC / Subtitles），
+        # 含韩文的片段（含中韩英混杂）一律保留。
+        if _is_non_korean_hallucination(text, end - start):
+            continue
+        # id 用 len(items) 而非循环下标：过滤掉空段/幻觉段后编号依然严格连续。
+        items.append(SubtitleItem(id=len(items), start=start, end=end, ko=text, zh=""))
     return items
 
 
 def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
-    """从 segments 展开词级时间戳；缺失 words 时回退到段级文本。"""
+    """从 segments 展开词级时间戳；缺失 words 时回退到段级文本。
+
+    段级幻觉过滤：``no_speech_prob >= 0.65``（大概率是静音/BGM）或
+    ``avg_logprob <= -1.2``（模型对该段几乎没有把握）的片段，若同时属于
+    “短片段或不含韩文”，整段丢弃，不展开进词流。字段缺失时保持兼容，
+    不会误删旧测试数据。
+    """
     words: list[dict[str, float | str]] = []
     for segment in raw.get("segments", []) or []:
+        if _is_hallucination_segment(segment):
+            continue
+        # 孤立的非韩文幻觉词（如片头 BGM 幻听出的 "Truck"）必须在进入词流
+        # 之前丢弃：否则它会被"过短片段并入相邻片段"的合并规则粘到下一条
+        # 韩语句子上，最终条目含韩文反而逃过后置过滤。
+        if _is_isolated_non_korean_segment(segment):
+            continue
         seg_words = segment.get("words")
         if seg_words:
             for w in seg_words:
@@ -513,6 +558,77 @@ def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
     return words
 
 
+def _is_hallucination_segment(segment: dict[str, Any]) -> bool:
+    """判断整段是否为 whisper 幻觉（静音/BGM 幻听），用于段级丢弃。
+
+    仅当“短片段或不含韩文”与“置信度异常”两个条件同时成立才丢弃：
+    长句即使 no_speech_prob 偏高也可能是真实台词的一部分。
+    """
+    text = str(segment.get("text") or "")
+    if not text:
+        return False
+
+    has_hangul = bool(_HANGUL_RE.search(text))
+    compact = "".join(
+        ch
+        for ch in text
+        if not ch.isspace() and not unicodedata.category(ch).startswith("P")
+    )
+    if len(compact) > SHORT_SEGMENT_MAX_CHARS and has_hangul:
+        # 既不短又含韩文 —— 按真实台词处理。
+        return False
+
+    no_speech_prob = segment.get("no_speech_prob")
+    if no_speech_prob is not None:
+        value = _to_optional_float(no_speech_prob)
+        if value is not None and value >= NO_SPEECH_PROB_THRESHOLD:
+            return True
+
+    avg_logprob = segment.get("avg_logprob")
+    if avg_logprob is not None:
+        value = _to_optional_float(avg_logprob)
+        if value is not None and value <= AVG_LOGPROB_THRESHOLD:
+            return True
+
+    return False
+
+
+def _is_non_korean_hallucination(text: str, duration: float) -> bool:
+    """判断整条字幕是否为孤立的非韩文幻觉词。
+
+    典型场景：片头 BGM 被 whisper 听成 ``Truck`` / ``MBC`` / ``Subtitles``
+    这类 0~0.4 秒的外文碎片。只要片段含韩文（哪怕中韩英混杂）就一律保留。
+    """
+    if not text:
+        return False
+    if _HANGUL_RE.search(text):
+        return False
+    compact = "".join(text.split())
+    if not compact:
+        return False
+    return (
+        duration <= ISOLATED_HALLUCINATION_MAX_SECONDS
+        and len(compact) <= ISOLATED_HALLUCINATION_MAX_CHARS
+    )
+
+
+def _is_isolated_non_korean_segment(segment: dict[str, Any]) -> bool:
+    """判断整段是否为孤立的非韩文碎片（片头 BGM / 掌声幻听）。
+
+    与 :func:`_is_non_korean_hallucination` 同源，但作用在 **词流展开之前**：
+    若等到最终条目才过滤，孤立外文碎片会先被“过短片段并入相邻片段”的
+    合并规则粘到下一条韩语句子上，条目含韩文反而逃过过滤。
+
+    只要段落里出现韩文（哪怕中韩英混杂）就一律保留。
+    """
+    text = str(segment.get("text") or "")
+    if not text:
+        return False
+    start = _to_float(segment.get("start"))
+    end = _to_float(segment.get("end"))
+    return _is_non_korean_hallucination(text, max(0.0, end - start))
+
+
 def _dedupe_tokens(
     words: list[dict[str, float | str]],
 ) -> list[dict[str, float | str]]:
@@ -534,7 +650,16 @@ def _dedupe_tokens(
 def _split_segments(
     words: list[dict[str, float | str]],
 ) -> list[list[dict[str, float | str]]]:
-    """按自然停顿与 3.5 秒上限把词流切成候选片段。"""
+    """按自然停顿与 3.5 秒上限把词流切成候选片段。
+
+    断句规则：
+    - 词间停顿达到 :data:`PAUSE_GAP_SECONDS`：正常断句；
+    - 累计时长达到 :data:`MAX_SEGMENT_SECONDS`（3.5s）：若当前词与上一词
+      仍属同一连贯语流（gap < 0.25s）且上一词没有收尾，允许弹性延长，
+      直到遇到句末标点或累计时长触到 :data:`SOFT_MAX_SEGMENT_SECONDS`
+      （4.4s）为止——避免把句尾最后一个短词（如 0.3s 的“없어요?”）
+      单独劈成一条碎片字幕。
+    """
     if not words:
         return []
 
@@ -544,14 +669,27 @@ def _split_segments(
     for w in words[1:]:
         seg_start = float(current[0]["start"])
         gap = float(w["start"]) - float(current[-1]["end"])
-        # 优先在自然句读停顿处断句；累计时长触顶也在词边界强制断句。
-        if gap >= PAUSE_GAP_SECONDS or (
-            float(w["end"]) - seg_start >= MAX_SEGMENT_SECONDS
-        ):
+        projected = float(w["end"]) - seg_start
+
+        if gap >= PAUSE_GAP_SECONDS:
+            # 自然句读停顿：优先在此断句。
             segments.append(current)
             current = [w]
-        else:
-            current.append(w)
+            continue
+
+        if projected >= MAX_SEGMENT_SECONDS:
+            # 常规上限已到：句子还没收尾且语流连贯时，弹性延长到软上限。
+            coherent = gap < _COHERENT_GAP_SECONDS
+            unfinished = not _ends_sentence(str(current[-1]["word"]))
+            if coherent and unfinished and projected <= SOFT_MAX_SEGMENT_SECONDS:
+                current.append(w)
+                continue
+            segments.append(current)
+            current = [w]
+            continue
+
+        current.append(w)
+
     segments.append(current)
     return segments
 
@@ -559,7 +697,13 @@ def _split_segments(
 def _merge_short_segments(
     segments: list[list[dict[str, float | str]]],
 ) -> list[list[dict[str, float | str]]]:
-    """合并过短片段：与邻接片段合并后不超过 3.5 秒即吸收，避免碎片字幕。"""
+    """合并过短片段，避免 0.2~0.5 秒的碎片字幕。
+
+    两轮合并：
+    1. 短片段吸收下一段（合并后不超过 3.5s）——与既有行为一致；
+    2. 兜底向前贴靠：仍过短的片段（多出现在句尾）与前一段间隔 < 0.35s
+       且合并后不超过弹性上限 4.4s 时，并入前一段。
+    """
     if len(segments) <= 1:
         return segments
 
@@ -572,7 +716,32 @@ def _merge_short_segments(
             merged[-1] = prev + seg
         else:
             merged.append(seg)
-    return merged
+
+    # 第二轮：仍过短的片段向前贴靠，消灭句尾碎片。
+    result: list[list[dict[str, float | str]]] = []
+    for seg in merged:
+        seg_dur = float(seg[-1]["end"]) - float(seg[0]["start"])
+        if result and seg_dur < MIN_SEGMENT_SECONDS:
+            prev = result[-1]
+            gap = float(seg[0]["start"]) - float(prev[-1]["end"])
+            combined_dur = float(seg[-1]["end"]) - float(prev[0]["start"])
+            if gap < _TAIL_ATTACH_GAP_SECONDS and combined_dur <= SOFT_MAX_SEGMENT_SECONDS:
+                result[-1] = prev + seg
+                continue
+        result.append(seg)
+    return result
+
+
+def _ends_sentence(text: str) -> bool:
+    """判断一个词是否为句末（带句末标点）。
+
+    用于弹性断句：句子还没收尾时允许突破 3.5 秒上限继续吸收，
+    收到句末标点才在下一个词边界断开。
+    """
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return stripped[-1] in _SENTENCE_END_CHARS
 
 
 def _compose_text(seg: list[dict[str, float | str]]) -> str:
@@ -612,3 +781,17 @@ def _to_float(value: object) -> float:
         return max(0.0, float(value))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return 0.0
+
+
+def _to_optional_float(value: object) -> float | None:
+    """宽松浮点解析，字段缺失或非法时返回 None（与 0 区分开）。
+
+    whisper 的 no_speech_prob / avg_logprob 缺失时必须与“值为 0”区分：
+    缺失表示模型没给这个信息，不能据此判定幻觉。
+    """
+    if value is None:
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None

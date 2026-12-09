@@ -212,7 +212,7 @@ function TimeAdjustRow({
           const applied = onSetNow();
           if (applied !== null) setDraft(formatSeconds(applied));
         }}
-        className="h-5 w-5 shrink-0 rounded border border-zinc-700/80 bg-zinc-950/60 text-zinc-400 transition hover:border-brand-400 hover:text-brand-200"
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-zinc-700/80 bg-zinc-950/60 text-zinc-400 transition hover:border-brand-400 hover:text-brand-200"
       >
         <LocateFixed className="h-3 w-3" aria-hidden="true" />
       </button>

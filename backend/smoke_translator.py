@@ -798,6 +798,117 @@ async def check_model_not_found() -> None:
     )
 
 
+async def check_text_model_not_found() -> None:
+    """Pass 2 批译模型（KCLIP_LLM_TEXT_MODEL）单独 404 时，提示必须指向该变量。
+
+    Pass 1 视觉模型与 Pass 2 批译模型可能配置成两个不同模型；报错发生在
+    批译模型上时，去改 KCLIP_LLM_MODEL 是改错地方，提示要分流。
+    """
+    translator = SubtitleTranslator(
+        api_key=FAKE_KEY,
+        base_url=FAKE_BASE_URL,
+        max_retries=3,
+        model="qwen3-vl-flash",
+        text_model="qwen-plus",
+    )
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        return _FakeResponse(
+            404,
+            json.dumps(
+                {
+                    "error": {
+                        "message": "Model not exist.",
+                        "type": "invalid_request_error",
+                        "code": "model_not_found",
+                    }
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        try:
+            await translator.translate(_make_items(1))
+            check("Pass 2 批译模型 404 报错", False, "未抛出异常")
+        except TranslatorError as exc:
+            msg = str(exc)
+            check(
+                "Pass 2 批译模型 404 提示指向 KCLIP_LLM_TEXT_MODEL",
+                "404" in msg and "KCLIP_LLM_TEXT_MODEL" in msg,
+                msg[:220],
+            )
+            check(
+                "Pass 2 批译模型 404 提示不复用 KCLIP_LLM_MODEL 变量名",
+                "用 KCLIP_LLM_MODEL" not in msg,
+                msg[:220],
+            )
+            check(
+                "Pass 2 批译模型 404 错误文本不含明文 Key",
+                FAKE_KEY not in msg,
+                msg[:120],
+            )
+        except Exception as exc:  # noqa: BLE001
+            check("Pass 2 批译模型 404 报错", False, f"{type(exc).__name__}: {exc}")
+    pass2_models = {c["payload"].get("model") for c in mock.by_stage("pass2")}
+    check(
+        "Pass 2 确实使用独立的批译模型 qwen-plus",
+        pass2_models == {"qwen-plus"},
+        str(pass2_models),
+    )
+
+
+async def check_prompt_contracts() -> None:
+    """提示词契约：Pass 1 人物关系/称呼语气，Pass 2 跨行连句与同音错字容错。"""
+    translator = SubtitleTranslator(
+        api_key=FAKE_KEY,
+        base_url=FAKE_BASE_URL,
+        batch_size=2,
+        context_size=2,
+        lookahead_size=1,
+    )
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "你好"}]}, ensure_ascii=False))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        await translator.translate(_make_items(2))
+
+    pass1 = mock.by_stage("pass1")
+    check("Pass 1 至少发起一次视觉请求", len(pass1) >= 1, str(len(pass1)))
+    if pass1:
+        system = mock.system_text(pass1[0])
+        check(
+            "Pass 1 提示词要求补充人物关系与称呼/语气",
+            "人物关系" in system and ("称呼" in system or "敬语" in system),
+            system[:200],
+        )
+
+    pass2 = mock.by_stage("pass2")
+    check("Pass 2 至少发起一次批译请求", len(pass2) >= 1, str(len(pass2)))
+    if pass2:
+        system = mock.system_text(pass2[0])
+        check(
+            "Pass 2 提示词含跨行连句自然分配规则",
+            "跨行连句" in system and "自然" in system,
+            system[:240],
+        )
+        check(
+            "Pass 2 提示词含同音/近音错字容错规则",
+            ("同音" in system or "近音" in system) and "意译" in system,
+            system[:240],
+        )
+        check(
+            "Pass 2 保留 JSON 契约与禁止扩写约束",
+            '"translations"' in system and "不要自行扩写" in system,
+            system[:240],
+        )
+
+
 async def main() -> int:
     await check_missing_api_key()
     await check_no_key_leak()
@@ -810,6 +921,8 @@ async def main() -> int:
     await check_field_alias_and_partial_success()
     await check_error_classification()
     await check_model_not_found()
+    await check_text_model_not_found()
+    await check_prompt_contracts()
     await check_orchestrator_broadcast()
     if "--live" in sys.argv:
         await check_live()
