@@ -745,6 +745,59 @@ async def check_live() -> None:
         print(f"      {o.ko}  ->  {o.zh}")
 
 
+async def check_model_not_found() -> None:
+    """404 + ``model_not_found``：提示「业务空间未开通该模型」，而不是笼统的 Key/地域检查。
+
+    真实踩坑：``sk-ws-`` 专属业务空间没开通 ``qwen3-vl-flash`` 时，百炼返回
+    404 ``model_not_found``，此时该换模型而不是换 Key，提示必须说清这一点。
+    """
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, max_retries=3)
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        return _FakeResponse(
+            404,
+            json.dumps(
+                {
+                    "error": {
+                        "message": "Model not exist.",
+                        "type": "invalid_request_error",
+                        "code": "model_not_found",
+                    }
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        try:
+            await translator.translate(_make_items(1))
+            check("HTTP 404 model_not_found 报错", False, "未抛出异常")
+        except TranslatorError as exc:
+            msg = str(exc)
+            check(
+                "HTTP 404 model_not_found 提示「未开通模型」并给出切换指引",
+                "404" in msg and "未开通模型" in msg and "KCLIP_LLM_MODEL" in msg,
+                msg[:200],
+            )
+            check(
+                "HTTP 404 model_not_found 错误文本不含明文 Key",
+                FAKE_KEY not in msg,
+                msg[:120],
+            )
+        except Exception as exc:  # noqa: BLE001
+            check("HTTP 404 model_not_found 报错", False, f"{type(exc).__name__}: {exc}")
+    per_stage: dict[str, int] = {}
+    for call in mock.calls:
+        stage = mock.stage_of(call)
+        per_stage[stage] = per_stage.get(stage, 0) + 1
+    check(
+        "HTTP 404 model_not_found 不重试（每阶段仅 1 次请求）",
+        per_stage.get("pass1") == 1 and per_stage.get("pass2") == 1,
+        str(per_stage),
+    )
+
+
 async def main() -> int:
     await check_missing_api_key()
     await check_no_key_leak()
@@ -756,6 +809,7 @@ async def main() -> int:
     await check_sliding_window_and_scene_notes()
     await check_field_alias_and_partial_success()
     await check_error_classification()
+    await check_model_not_found()
     await check_orchestrator_broadcast()
     if "--live" in sys.argv:
         await check_live()

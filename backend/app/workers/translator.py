@@ -670,10 +670,21 @@ class SubtitleTranslator:
                 return self._extract_content(text)
 
             if status in (401, 403, 404):
+                model_name = body.get("model")
+                # 404 的两种成因要分开说清：模型未开通 vs 端点/地域不对。
+                # 「model_not_found」最常见——Key 所属业务空间没有开通该模型
+                # （专属空间 sk-ws- 尤其容易踩），此时换模型而不是换 Key。
+                if status == 404 and "model_not_found" in text.lower():
+                    raise TranslatorError(
+                        f"阿里云百炼返回 HTTP 404：当前业务空间未开通模型 "
+                        f"{model_name!r}。请在仓库根 .env 里用 KCLIP_LLM_MODEL "
+                        f"切换到该空间已开通的模型（如 qwen3-vl-plus / qwen-flash），"
+                        f"或确认 DASHSCOPE_BASE_URL 指向正确地域。"
+                    )
                 raise TranslatorError(
                     f"阿里云百炼返回 HTTP {status}：请检查 DASHSCOPE_API_KEY 是否有效、"
                     f"DASHSCOPE_BASE_URL 地域是否匹配（当前 {self.base_url}）、"
-                    f"以及模型名 {body.get('model')!r} 是否可用。"
+                    f"以及模型名 {model_name!r} 是否可用。"
                 )
 
             if status == 400:

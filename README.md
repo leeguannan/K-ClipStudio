@@ -190,6 +190,10 @@ cd backend
 - 翻译依赖**云端百炼**：需要有效 API Key 与出网；`qwen3-vl-flash` 看片摘要阶段
   按抽帧数计费，5~8 分钟视频约 1 分钱。模型不支持图片输入时会自动降级为纯文本
   摘要，不会卡死流水线。
+- **模型必须在你的业务空间已开通**：未开通时百炼返回 `HTTP 404 model_not_found`，
+  流水线会明确提示「当前业务空间未开通模型 X」，请改 `.env` 的
+  `KCLIP_LLM_MODEL`（可试 `qwen3-vl-flash` / `qwen3-vl-plus` / `qwen-flash`），
+  而不是去换 Key。
 - 关键帧临时目录 `workdir/_keyframes` 在翻译结束（或异常）后必定清理，不残留磁盘。
 - `yarn/pnpm install` 之外的产物（`node_modules/`、`dist/`、`data/`）不入库。
 - `.env` 含真实密钥，**已在 `.gitignore` 中**，切勿手动 `git add`。
