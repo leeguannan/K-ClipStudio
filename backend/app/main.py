@@ -34,6 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
 from .db import Database, default_db_path
+from .env import load_dotenv
 from .orchestrator import (
     Orchestrator,
     TaskConflictError,
@@ -41,6 +42,10 @@ from .orchestrator import (
 )
 from .schemas import RemixRecipe, SubtitlesUpdate, TaskCreate, TaskResponse
 from .workers.downloader import VideoDownloader
+
+# 启动装配前加载仓库根目录（及 backend/）的 .env：终端显式传入的环境变量
+# 优先级更高，.env 只作补充。**绝不打印任何 .env 的值**（可能含 API Key）。
+load_dotenv()
 
 
 def _workspace_root() -> Path:

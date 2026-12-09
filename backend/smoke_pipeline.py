@@ -1,8 +1,8 @@
 """M5 状态机冒烟：真实 ffmpeg 抽音频 + 真实 ASS 烧录渲染，只替换两个模型调用。
 
 被替换的只有两处「必须加载模型」的调用：
-  - ASR（需要 mlx_whisper，本机 Python 3.14 未装）→ 用桩返回固定韩语字幕
-  - 翻译（需要 Ollama 里的 qwen2.5:7b，本机只有 qwen2.5vl:7b）→ 用桩按术语表回填
+  - ASR（需要 mlx_whisper）→ 用桩返回固定韩语字幕
+  - 翻译（需要阿里云百炼 API Key 与出网）→ 用桩按术语表回填
 
 其余全部走真实代码：编排状态机、ffmpeg 音频抽取、ASS 编译、ffmpeg 1080p 渲染、
 SQLite 落库、SSE 事件落库顺序。
@@ -47,9 +47,14 @@ class StubASR:
 
     def __init__(self) -> None:
         self.audio = AudioProcessor(ffmpeg_bin=FFMPEG)
+        self.last_initial_prompt: str | None = None
 
-    async def transcribe_audio(self, wav_path, workdir, on_progress=None):
+    async def transcribe_audio(
+        self, wav_path, workdir, on_progress=None, initial_prompt: str | None = None
+    ):
         assert Path(wav_path).is_file(), f"转写输入 WAV 不存在：{wav_path}"
+        # 编排层会注入 initial_prompt（标题/频道/术语表拼装，长度上限 160）。
+        self.last_initial_prompt = initial_prompt
         if on_progress:
             on_progress(50.0, "转写中")
         return [
@@ -59,7 +64,9 @@ class StubASR:
 
 
 class StubTranslator:
-    async def translate(self, items, glossary=None, on_progress=None):
+    async def translate(self, items, glossary=None, on_progress=None, **kwargs):
+        # **kwargs：真实翻译器新增 video_path/workdir/duration/video_meta 等
+        # 看图精翻入参，桩必须原样吞掉，否则编排层一改签名冒烟就红。
         glossary = glossary or {}
         out = []
         for item in items:

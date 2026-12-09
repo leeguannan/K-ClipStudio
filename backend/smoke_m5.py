@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -222,6 +223,36 @@ with TestClient(app) as client:
     print("     ffmpeg:", caps.get("ffmpeg"))
     print("     filters:", caps.get("ffmpeg_filters"), "err:", caps.get("ffmpeg_error"))
     print("     h264_videotoolbox:", caps.get("h264_videotoolbox"))
+
+    # --- capabilities：百炼接入状态（v2.0 去 Ollama 化）---
+    check(
+        "GET /api/system/capabilities 含 cloud_llm",
+        ok and "cloud_llm" in caps,
+        str(list(caps.keys()))[:200],
+    )
+    cloud = caps.get("cloud_llm") or {}
+    check(
+        "cloud_llm 字段为 configured/provider/model/text_model",
+        set(cloud.keys()) == {"configured", "provider", "model", "text_model"},
+        str(cloud),
+    )
+    check(
+        "capabilities 不再包含 ollama 字段",
+        "ollama" not in caps,
+        str(list(caps.keys()))[:200],
+    )
+    dump = json.dumps(caps, ensure_ascii=False)
+    check(
+        "capabilities 不泄露任何密钥字段",
+        "api_key" not in dump.lower() and "sk-" not in dump,
+        dump[:200],
+    )
+    check(
+        "capabilities 不再暴露 Ollama 端口 11434",
+        "11434" not in dump,
+        dump[:200],
+    )
+    print("     cloud_llm:", cloud)
 
 print()
 if FAILED:

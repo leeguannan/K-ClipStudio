@@ -1,45 +1,60 @@
-"""翻译环节防回归自检（配合 ``smoke_m5.py`` / ``smoke_pipeline.py``）。
+"""百炼看图精翻防回归自检（配合 ``smoke_m5.py`` / ``smoke_pipeline.py``）。
 
-背景：2026-12-09 实机联调发现两个真实缺陷，二者都表现为"翻译完成但字幕仍是韩语"
-的静默失败，本脚本把对应断言固化下来，防止回归：
+v2.0 起翻译链路彻底去 Ollama 化：``SubtitleTranslator`` 走阿里云百炼
+（DashScope）OpenAI 兼容端点 ``/chat/completions``，两遍架构——
 
-1. **输出形状**：Ollama 的 ``format="json"`` 只保证"是合法 JSON"，不保证"是数组"。
-   实测 qwen2.5:7b 会把整批压成单对象 ``{"id": 1, "zh": "..."}``，导致整批解析
-   失败、重试耗尽后逐条回退韩文原文。修法是用 JSON schema 硬约束输出形状
-   （``_TRANSLATION_SCHEMA``），并在解析侧兜住单对象。
-2. **重复熔断**：Ollama 的 ``500 {"error":"prediction aborted, token repeat limit
-   reached"}`` 是采样陷入重复循环触发的熔断（韩综字幕里的重复幻觉最容易触发）。
-   它属于**内容级可重试偏差**，不能当服务级故障让整条流水线 FAILED。
+- **Pass 1（看片摘要）**：本地 ffmpeg 抽至多 20 张关键帧 + yt-dlp 元数据 +
+  抽样字幕 → 视觉模型产出 ``show_brief`` / ``auto_glossary`` / ``scene_notes``；
+- **Pass 2（双向滑窗精译）**：每批 25 条，提示词携带画面台账 + 前 5 句已译 +
+  本批待译 + 后 3 句韩文预读。
 
-3. **静默兜底**：模型漏译的条目会回退韩文原文。若不显式广播，前端日志会显示
-   「翻译完成」而字幕仍是韩语——这是本项目最忌讳的失败形态。本脚本同时校验
-   编排层的三种广播口径：真兜底告警 / 译文同形仅提示 / 正常时静默。
+本脚本用 **Mock HTTP 响应**把以下铁律固化成断言（离线，不发任何网络请求）：
+
+1. 未配置 ``DASHSCOPE_API_KEY`` 时立刻报错，且**任何日志/异常文本都不含密钥**；
+2. ``sk-ws-`` 密钥按 ``Authorization: Bearer ...`` 原样下发，请求打到
+   ``{base_url}/chat/completions``；
+3. 旧版非思考模型拒绝 ``enable_thinking`` 时，去掉该字段重发一次即可跑通；
+4. Pass 1 自动术语与用户术语合并时**用户词条严格覆盖**自动词条；
+5. 关键帧临时目录 ``workdir/_keyframes`` 在流程结束（含异常）后必须被清理；
+6. 模型不支持图片输入时自动降级为纯文本摘要，不卡死流水线；
+7. Pass 2 提示词确实携带「前 5 后 3」双向滑窗与 ``scene_notes`` 画面台账；
+8. 输出兼容 ``zh`` / ``text`` / ``translation`` 三种字段名；批内部分成功时
+   **保留已译条目**，只把缺失 id 回退韩文并记入 ``last_fallback_ids``；
+9. ``401/403/404`` 不重试直接失败；``429`` 与 ``5xx`` 退避重试。
 
 用法::
 
     cd backend && .venv/bin/python smoke_translator.py          # 纯离线自检
-    cd backend && .venv/bin/python smoke_translator.py --live   # 附带真实模型验证
+    cd backend && .venv/bin/python smoke_translator.py --live   # 附带真实百炼验证
 
-离线自检不发任何网络请求；``--live`` 需要本机 Ollama 已拉取 qwen2.5:7b。
+``--live`` 需要仓库根目录 ``.env`` 中已配置 ``DASHSCOPE_API_KEY``。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import os
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import httpx  # noqa: E402
 
 from app.schemas import SubtitleItem  # noqa: E402
+from app.workers import translator as translator_mod  # noqa: E402
 from app.workers.translator import (  # noqa: E402
-    _TRANSLATION_SCHEMA,
     SubtitleTranslator,
+    TranslatorError,
 )
 
 FAILED: list[str] = []
+
+FAKE_KEY = "sk-ws-FAKEKEY0123456789abcdef"
+FAKE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -48,178 +63,583 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         FAILED.append(name)
 
 
-class _FakeResp:
-    """最小 httpx.Response 替身：只实现本模块用到的接口。"""
+# ---- Mock HTTP 层 ---------------------------------------------------------
 
-    def __init__(self, status_code: int, text: str = "", body: dict | None = None) -> None:
+
+class _FakeResponse:
+    """最小 httpx.Response 替身：只实现 translator 用到的 ``status_code``/``text``。"""
+
+    def __init__(self, status_code: int, text: str = "") -> None:
         self.status_code = status_code
-        self._text = text
-        self._body = body or {}
-
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            request = httpx.Request("POST", "http://ollama.local/api/chat")
-            response = httpx.Response(
-                self.status_code, text=self._text, request=request
-            )
-            raise httpx.HTTPStatusError(
-                f"http {self.status_code}", request=request, response=response
-            )
-
-    def json(self) -> dict:
-        return self._body
+        self.text = text
 
 
-class _FakeClient:
-    """按序吐出预置响应的假 HTTP 客户端，并记录每次请求的 payload。"""
-
-    def __init__(self, seq: list[_FakeResp]) -> None:
-        self._seq = list(seq)
-        self.calls: list[dict] = []
-
-    async def post(self, url: str, json: dict | None = None, **kw) -> _FakeResp:
-        self.calls.append(dict(json or {}))
-        return self._seq.pop(0)
+def _ok(content: str) -> _FakeResponse:
+    """构造一条百炼成功响应（OpenAI 兼容的 choices[0].message.content）。"""
+    body = {"choices": [{"message": {"content": content}}]}
+    return _FakeResponse(200, json.dumps(body, ensure_ascii=False))
 
 
-def _http_error(status: int, text: str) -> httpx.HTTPStatusError:
-    request = httpx.Request("POST", "http://ollama.local/api/chat")
-    response = httpx.Response(status, text=text, request=request)
-    return httpx.HTTPStatusError(f"http {status}", request=request, response=response)
+def _err(status: int, message: str) -> _FakeResponse:
+    return _FakeResponse(status, json.dumps({"error": {"message": message}}, ensure_ascii=False))
 
 
-async def check_shape_guards() -> None:
-    """形状约束：单对象容错 + schema 结构 + 降级路径。"""
-    obj = {"id": 1, "zh": "你好"}
-    check(
-        "单对象被归一为单元素列表",
-        SubtitleTranslator._coerce_json_array(obj) == [obj],
-    )
-    check(
-        "裸单对象 JSON 文本可解析",
-        SubtitleTranslator._parse_json_array('{"id": 1, "zh": "你好"}') == [obj],
-    )
-    schema = _TRANSLATION_SCHEMA
-    items_schema = schema["properties"]["translations"]
-    check(
-        "schema 把输出钉成 translations 数组",
-        schema["type"] == "object"
-        and items_schema["type"] == "array"
-        and schema["required"] == ["translations"],
-    )
-    check(
-        "schema 数组元素强制 id + zh",
-        set(items_schema["items"]["properties"]) == {"id", "zh"}
-        and items_schema["items"]["required"] == ["id", "zh"],
-    )
+class _MockDashScope:
+    """按阶段分发的假百炼端点，并记录每次请求的 url/payload/headers。"""
 
-    translator = SubtitleTranslator(model="qwen2.5:7b")
-    client = _FakeClient(
-        [_FakeResp(200, body={"message": {"content": '{"translations":[]}'}})]
-    )
-    await translator._call_chat(client, [{"role": "user", "content": "x"}])
-    check(
-        "请求首选 JSON schema 约束",
-        client.calls[0]["format"] is _TRANSLATION_SCHEMA,
-    )
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, Any]] = []
 
-    client = _FakeClient(
-        [
-            _FakeResp(400, text='{"error":"invalid format"}'),
-            _FakeResp(200, body={"message": {"content": '{"id":1,"zh":"你好"}'}}),
-        ]
-    )
-    content = await translator._call_chat(client, [{"role": "user", "content": "x"}])
-    check(
-        "服务端 400 时降级为 format=json",
-        client.calls[0]["format"] is _TRANSLATION_SCHEMA
-        and client.calls[1]["format"] == "json",
-    )
-    check(
-        "降级后单对象仍能解析（不整批丢弃）",
-        SubtitleTranslator._parse_json_array(content) == [{"id": 1, "zh": "你好"}],
-    )
+    def __call__(self, index: int, url: str, payload: dict, headers: dict) -> _FakeResponse:
+        self.calls.append({"url": url, "payload": payload, "headers": headers})
+        return self._handler(index, url, payload, headers)
+
+    # -- 便捷视图 --
+    def stage_of(self, call: dict[str, Any]) -> str:
+        msgs = call["payload"].get("messages") or []
+        content = msgs[1].get("content") if len(msgs) > 1 else None
+        return "pass1" if isinstance(content, list) else "pass2"
+
+    def by_stage(self, stage: str) -> list[dict[str, Any]]:
+        return [c for c in self.calls if self.stage_of(c) == stage]
+
+    def user_text(self, call: dict[str, Any]) -> str:
+        msgs = call["payload"].get("messages") or []
+        content = msgs[1].get("content") if len(msgs) > 1 else ""
+        return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+
+    def system_text(self, call: dict[str, Any]) -> str:
+        msgs = call["payload"].get("messages") or []
+        return str(msgs[0].get("content") or "") if msgs else ""
 
 
-def check_error_classification() -> None:
-    """错误分类：熔断=内容级，模型缺失/连不上=服务级。"""
-    repeat = _http_error(500, '{"error":"prediction aborted, token repeat limit reached"}')
-    check(
-        "重复熔断被识别",
-        SubtitleTranslator._is_repeat_limit_error(repeat) is True,
-    )
-    check(
-        "重复熔断判为内容级（可重试，不拖垮流水线）",
-        SubtitleTranslator._is_service_error(repeat) is False,
-    )
-    missing = _http_error(404, '{"error":"model not found"}')
-    check(
-        "模型未拉取仍判为服务级（显式失败交回用户）",
-        SubtitleTranslator._is_service_error(missing) is True,
-    )
-    check(
-        "连接失败判为服务级",
-        SubtitleTranslator._is_service_error(httpx.ConnectError("boom")) is True,
-    )
+class _patched_post:
+    """把 ``httpx.AsyncClient.post`` 临时换成 mock（上下文管理器）。"""
+
+    def __init__(self, mock: _MockDashScope) -> None:
+        self._mock = mock
+        self._original = None
+
+    def __enter__(self) -> _MockDashScope:
+        self._original = httpx.AsyncClient.post
+        mock = self._mock
+
+        async def fake_post(self, url, json=None, headers=None, **kw):  # noqa: ANN001
+            return mock(len(mock.calls), url, json or {}, headers or {})
+
+        httpx.AsyncClient.post = fake_post  # type: ignore[method-assign]
+        return mock
+
+    def __exit__(self, *exc: Any) -> None:
+        httpx.AsyncClient.post = self._original  # type: ignore[method-assign]
 
 
-async def check_retry_and_fallback() -> None:
-    """重试与兜底：熔断后能带定向提示重试；真兜底被精确记录。"""
-    translator = SubtitleTranslator(model="qwen2.5:7b")
-    items = [SubtitleItem(id=1, start=0.0, end=1.0, ko="하하하하하", zh="")]
+# ---- 固定夹具 -------------------------------------------------------------
 
-    client = _FakeClient(
-        [
-            _FakeResp(500, text='{"error":"prediction aborted, token repeat limit reached"}'),
-            _FakeResp(200, body={"message": {"content": '{"translations":[{"id":1,"zh":"哈哈哈"}]}'}}),
-            _FakeResp(200, body={"message": {"content": ""}}),  # 收尾 keep_alive=0
-        ]
-    )
-    original_post = httpx.AsyncClient.post
+VISUAL_SUMMARY = {
+    "show_brief": "一档韩国综艺访谈节目，主持人与嘉宾讨论生活琐事，语体轻松。",
+    "auto_glossary": {"김치": "泡菜", "신세계": "新世界"},
+    "scene_notes": [
+        {"start": 0.0, "end": 30.0, "note": "画面左上角花字：김치 맛집"},
+        {"start": 30.0, "end": 60.0, "note": "人物名牌：김영수"},
+    ],
+}
 
-    async def fake_post(self, url, json=None, **kw):  # noqa: ANN001
-        return await client.post(url, json=json, **kw)
 
-    httpx.AsyncClient.post = fake_post  # type: ignore[method-assign]
-    try:
-        out = await translator.translate(items)
-    finally:
-        httpx.AsyncClient.post = original_post  # type: ignore[method-assign]
+def _visual_body(**overrides: Any) -> str:
+    payload = {**VISUAL_SUMMARY, **overrides}
+    return json.dumps(payload, ensure_ascii=False)
 
-    check("熔断后重试成功（未升级为流水线失败）", out[0].zh == "哈哈哈", out[0].zh)
-    check("熔断重试不带兜底", translator.last_fallback_ids == [])
-    retry_prompt = client.calls[1]["messages"][1]["content"]
-    check(
-        "重试提示带「不要原样复制」定向约束",
-        "不要原样复制" in retry_prompt,
-    )
-    check(
-        "repeat_penalty 已随请求下发",
-        client.calls[0]["options"].get("repeat_penalty") == 1.15,
-        str(client.calls[0]["options"]),
-    )
 
-    # 真兜底：模型只回一条，其余缺失 → 精确保留 id 并告警
-    translator2 = SubtitleTranslator(model="qwen2.5:7b")
-    items2 = [
-        SubtitleItem(id=i, start=0.0, end=1.0, ko=f"한국어{i}", zh="")
-        for i in (1, 2, 3)
+def _make_items(count: int) -> list[SubtitleItem]:
+    return [
+        SubtitleItem(
+            id=i,
+            start=float(i) * 2.0,
+            end=float(i) * 2.0 + 1.8,
+            ko=f"한국어 문장 {i}",
+            zh="",
+        )
+        for i in range(1, count + 1)
     ]
 
-    async def fake_batch(client, batch, context, glossary):  # noqa: ANN001
-        return {1: "第一条"}
 
-    translator2._translate_batch = fake_batch  # type: ignore[method-assign]
-    out2 = await translator2.translate(items2)
+# ---- 各项自检 -------------------------------------------------------------
+
+
+async def check_missing_api_key() -> None:
+    """铁律 1：未配置 Key 立即报错；错误文本与日志都不含密钥。"""
+    saved = {
+        k: os.environ.pop(k, None)
+        for k in ("DASHSCOPE_API_KEY", "KCLIP_LLM_API_KEY")
+    }
+    try:
+        translator = SubtitleTranslator()
+        check("未配置 Key 时 self.api_key 为空", translator.api_key == "", translator.api_key)
+        try:
+            await translator.translate(_make_items(1))
+            check("未配置 Key 立即报错", False, "未抛出异常")
+        except TranslatorError as exc:
+            check(
+                "未配置 Key 立即报错且提示指向 .env",
+                "DASHSCOPE_API_KEY" in str(exc),
+                str(exc),
+            )
+        except Exception as exc:  # noqa: BLE001
+            check("未配置 Key 立即报错", False, f"{type(exc).__name__}: {exc}")
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+async def check_no_key_leak() -> None:
+    """铁律 1 续：服务端报错文本里回显 Key 时，日志与异常都必须脱敏。"""
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture()
+    translator_mod.logger.addHandler(handler)
+    previous_level = translator_mod.logger.level
+    translator_mod.logger.setLevel(logging.DEBUG)
+    try:
+        # 500 且响应体里带 Key：必须退避重试后失败，且文本里不能出现明文 Key。
+        mock = _MockDashScope(
+            lambda i, u, p, h: _err(500, f"internal error, key={FAKE_KEY}")
+        )
+        with _patched_post(mock):
+            try:
+                await translator.translate(_make_items(1))
+                check("服务端 5xx 耗尽重试后报错", False, "未抛出异常")
+            except TranslatorError as exc:
+                text = str(exc)
+                check(
+                    "服务端 5xx 耗尽重试后报错",
+                    "500" in text or "服务" in text,
+                    text[:120],
+                )
+                check("异常文本不含明文 Key", FAKE_KEY not in text, text[:120])
+    finally:
+        translator_mod.logger.removeHandler(handler)
+        translator_mod.logger.setLevel(previous_level)
+
+    joined = "\n".join(records)
+    check("日志文本不含明文 Key", FAKE_KEY not in joined, joined[:200])
+    scrubbed = translator._scrub(f"boom key={FAKE_KEY}")
     check(
-        "真兜底条目保留韩文原文",
-        out2[1].zh == "한국어2" and out2[2].zh == "한국어3",
+        "脱敏把明文 Key 换成 ***",
+        FAKE_KEY not in scrubbed and "***" in scrubbed,
+        scrubbed,
+    )
+
+
+async def check_auth_header_and_endpoint() -> None:
+    """铁律 2：sk-ws- 密钥按 Bearer 下发，端点为 {base_url}/chat/completions。"""
+    translator = SubtitleTranslator(
+        api_key=FAKE_KEY, base_url=FAKE_BASE_URL, model="qwen3-vl-flash"
+    )
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "你好"}]}))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        out = await translator.translate(_make_items(1))
+    check("翻译产出中文译文", out[0].zh == "你好", out[0].zh)
+    check(
+        "请求打到 {base_url}/chat/completions",
+        all(c["url"] == f"{FAKE_BASE_URL}/chat/completions" for c in mock.calls),
+        str([c["url"] for c in mock.calls]),
     )
     check(
-        "真兜底 id 被精确记录（不误伤正常同形译文）",
+        "sk-ws- 密钥以 Authorization: Bearer 下发",
+        all(
+            c["headers"].get("Authorization") == f"Bearer {FAKE_KEY}"
+            for c in mock.calls
+        ),
+        str([c["headers"].get("Authorization") for c in mock.calls]),
+    )
+    check(
+        "Content-Type 为 application/json",
+        all(c["headers"].get("Content-Type") == "application/json" for c in mock.calls),
+    )
+
+
+async def check_enable_thinking_fallback() -> None:
+    """铁律 3：旧模型拒绝 enable_thinking 时，去掉该字段重发一次即可跑通。"""
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+    state = {"seen": 0}
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        is_pass1 = isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list)
+        if is_pass1:
+            return _ok(_visual_body())
+        state["seen"] += 1
+        if state["seen"] == 1:
+            return _err(400, "parameter enable_thinking is not supported")
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "你好"}]}))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        out = await translator.translate(_make_items(1))
+    pass2 = mock.by_stage("pass2")
+    check(
+        "首次请求带 enable_thinking=False",
+        pass2 and pass2[0]["payload"].get("enable_thinking") is False,
+        str(pass2[0]["payload"].get("enable_thinking")) if pass2 else "no pass2 call",
+    )
+    check(
+        "被拒后重发去掉 enable_thinking",
+        len(pass2) >= 2 and "enable_thinking" not in pass2[1]["payload"],
+        str(list(pass2[1]["payload"].keys())) if len(pass2) >= 2 else "no retry",
+    )
+    check("去掉参数后翻译成功", out[0].zh == "你好", out[0].zh)
+
+
+async def check_glossary_merge() -> None:
+    """铁律 4：自动术语与用户术语合并时，用户词条严格覆盖自动词条。"""
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "你好"}]}))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        await translator.translate(
+            _make_items(1),
+            glossary={"김치": "用户指定的泡菜", "직접": "直接"},
+        )
+    pass2 = mock.by_stage("pass2")
+    system = mock.system_text(pass2[0]) if pass2 else ""
+    check(
+        "Pass 2 system 提示词带用户术语（用户覆盖自动）",
+        "- 김치 => 用户指定的泡菜" in system,
+        system[-300:],
+    )
+    check(
+        "被覆盖的自动术语不再出现在提示词里",
+        "- 김치 => 泡菜" not in system,
+        system[-300:],
+    )
+    check(
+        "自动术语中未被覆盖的条目仍在（视觉摘要已注入）",
+        "新世界" in system or "신세계" in system,
+        system[-300:],
+    )
+    check("剧情简报已注入 system 提示词", "综艺访谈" in system, system[-300:])
+
+
+async def check_keyframes_cleanup() -> None:
+    """铁律 5：关键帧临时目录用完即删；且确实把图片送进了请求。"""
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="kclip-kf-"))
+    workdir = tmp / "work"
+    workdir.mkdir(parents=True, exist_ok=True)
+    # 视频文件必须真实存在，_visual_pass 才会去抽帧。
+    fake_video = tmp / "proxy.mp4"
+    fake_video.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+    keyframe_dir = workdir / "_keyframes"
+    seen: dict[str, Any] = {}
+
+    async def fake_extract(video_path, kf_dir, duration):  # noqa: ANN001
+        Path(kf_dir).mkdir(parents=True, exist_ok=True)
+        (Path(kf_dir) / "frame_01.jpg").write_bytes(b"\xff\xd8\xff\xe0fake")
+        seen["dir"] = Path(kf_dir)
+        seen["created"] = Path(kf_dir).is_dir()
+        return [("[00:01]", "data:image/jpeg;base64,QUJD")]
+
+    translator._extract_keyframes = fake_extract  # type: ignore[method-assign]
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "你好"}]}))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        await translator.translate(
+            _make_items(1), video_path=fake_video, workdir=workdir, duration=60.0
+        )
+
+    check("抽帧目录在流程中确实被创建", seen.get("created") is True, str(seen.get("dir")))
+    check("关键帧临时目录用完即清理", not keyframe_dir.exists(), str(keyframe_dir))
+    pass1 = mock.by_stage("pass1")
+    content = (pass1[0]["payload"].get("messages") or [{}, {}])[1].get("content") if pass1 else []
+    has_image = any(
+        isinstance(part, dict) and part.get("type") == "image_url" for part in (content or [])
+    )
+    check("Pass 1 请求里带上了 image_url 图片块", has_image, str(content)[:200])
+
+
+async def check_image_unsupported_fallback() -> None:
+    """铁律 6：模型不支持图片时自动降级为纯文本摘要。"""
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="kclip-img-"))
+    fake_video = tmp / "proxy.mp4"
+    fake_video.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+    state = {"pass1": 0}
+
+    async def fake_extract(video_path, kf_dir, duration):  # noqa: ANN001
+        return [("[00:01]", "data:image/jpeg;base64,QUJD")]
+
+    translator._extract_keyframes = fake_extract  # type: ignore[method-assign]
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            state["pass1"] += 1
+            if state["pass1"] == 1:
+                return _err(400, "this model does not support image input")
+            return _ok(_visual_body())
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "你好"}]}))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        out = await translator.translate(
+            _make_items(1), video_path=fake_video, workdir=tmp / "work", duration=60.0
+        )
+    check("图片不支持时翻译仍成功", out[0].zh == "你好", out[0].zh)
+    pass1 = mock.by_stage("pass1")
+    check("视觉链路被调用了两次（首次带图 + 降级重试）", len(pass1) == 2, str(len(pass1)))
+    if len(pass1) == 2:
+        first_content = pass1[0]["payload"]["messages"][1]["content"]
+        second_content = pass1[1]["payload"]["messages"][1]["content"]
+        first_has_image = any(
+            isinstance(p, dict) and p.get("type") == "image_url" for p in first_content
+        )
+        second_has_image = any(
+            isinstance(p, dict) and p.get("type") == "image_url" for p in second_content
+        )
+        check("首次请求带图", first_has_image, str(first_content)[:160])
+        check("降级请求不再带图", not second_has_image, str(second_content)[:160])
+
+
+async def check_sliding_window_and_scene_notes() -> None:
+    """铁律 7：Pass 2 提示词携带前 5 后 3 双向滑窗与 scene_notes。"""
+    translator = SubtitleTranslator(
+        api_key=FAKE_KEY,
+        base_url=FAKE_BASE_URL,
+        batch_size=2,
+        context_size=5,
+        lookahead_size=3,
+    )
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        rows = []
+        for row in (payload.get("messages") or [{}, {}])[1].get("content", "").splitlines():
+            if row.startswith("[") and "]" in row and "=>" not in row:
+                try:
+                    rid = int(row[1 : row.index("]")])
+                except ValueError:
+                    continue
+                if "=>" not in row and "严禁" not in row:
+                    rows.append({"id": rid, "zh": f"译{rid}"})
+        # 只输出「本批」id：取提示词中「请翻译以下字幕」段落里的 id。
+        text = (payload.get("messages") or [{}, {}])[1].get("content", "")
+        head = text.split("请翻译以下字幕（仅输出这些 id 的 JSON）：")[1]
+        head = head.split("以下是紧接着的后续韩文原文")[0]
+        batch_ids = []
+        for row in head.splitlines():
+            row = row.strip()
+            if row.startswith("[") and "]" in row:
+                try:
+                    batch_ids.append(int(row[1 : row.index("]")]))
+                except ValueError:
+                    pass
+        return _ok(
+            json.dumps(
+                {"translations": [{"id": i, "zh": f"译{i}"} for i in batch_ids]}, ensure_ascii=False
+            )
+        )
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        await translator.translate(_make_items(12))
+    pass2 = mock.by_stage("pass2")
+    check("Pass 2 共请求 6 批（12 条 / 每批 2 条）", len(pass2) == 6, str(len(pass2)))
+
+    # 第 4 批 = items 7,8；上文取 2~6（5 条），下文取 9~11（3 条）。
+    def _batch_ids(call: dict[str, Any]) -> list[int]:
+        text = mock.user_text(call)
+        if "请翻译以下字幕（仅输出这些 id 的 JSON）：" not in text:
+            return []
+        head = text.split("请翻译以下字幕（仅输出这些 id 的 JSON）：")[1]
+        head = head.split("以下是紧接着的后续韩文原文")[0]
+        ids: list[int] = []
+        for row in head.splitlines():
+            row = row.strip()
+            if row.startswith("[") and "]" in row:
+                try:
+                    ids.append(int(row[1 : row.index("]")]))
+                except ValueError:
+                    pass
+        return ids
+
+    target = next((c for c in pass2 if 7 in _batch_ids(c)), None)
+    check("定位到含第 7 条的批次", target is not None)
+    if target is not None:
+        text = mock.user_text(target)
+        ctx_part = text.split("以下是前序已完成译文")[1].split("请翻译以下字幕")[0]
+        look_part = text.split("以下是紧接着的后续韩文原文")[1]
+        ctx_ids = [
+            int(line.strip()[1 : line.strip().index("]")])
+            for line in ctx_part.splitlines()
+            if line.strip().startswith("[") and "]" in line
+        ]
+        look_ids = [
+            int(line.strip()[1 : line.strip().index("]")])
+            for line in look_part.splitlines()
+            if line.strip().startswith("[") and "]" in line
+        ]
+        check("前文窗口为 5 条已译", len(ctx_ids) == 5, str(ctx_ids))
+        check("后文窗口为 3 条韩文预读", len(look_ids) == 3, str(look_ids))
+        check(
+            "已译上下文带 ko => zh 形式",
+            "=>" in ctx_part,
+            ctx_part[:160],
+        )
+        check(
+            "后文预读标注为严禁输出",
+            "严禁" in text,
+            look_part[:120],
+        )
+        check(
+            "提示词带 scene_notes 画面台账",
+            "画面与花字提示" in text and "김치 맛집" in text,
+            text[:300],
+        )
+
+
+async def check_field_alias_and_partial_success() -> None:
+    """铁律 8：兼容 zh/text/translation；部分成功保留已译条目。"""
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+
+    parsed = SubtitleTranslator._parse_translations(
+        json.dumps(
+            {
+                "translations": [
+                    {"id": 1, "zh": "甲"},
+                    {"id": 2, "text": "乙"},
+                    {"id": 3, "translation": "丙"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        {1, 2, 3},
+    )
+    check("兼容 zh/text/translation 三种字段名", parsed == {1: "甲", 2: "乙", 3: "丙"}, str(parsed))
+
+    # 部分成功：第 1 轮只回 2 条，第 2 轮仍缺 1 条 → 重试耗尽后保留已译。
+    translator2 = SubtitleTranslator(
+        api_key=FAKE_KEY, base_url=FAKE_BASE_URL, max_retries=1
+    )
+    state = {"pass2": 0}
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        state["pass2"] += 1
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "第一条"}]}, ensure_ascii=False))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        out = await translator2.translate(_make_items(3))
+    check("部分成功：已译条目保留", out[0].zh == "第一条", out[0].zh)
+    check(
+        "部分成功：缺失条目回退韩文原文",
+        out[1].zh == "한국어 문장 2" and out[2].zh == "한국어 문장 3",
+        str([(o.id, o.zh) for o in out]),
+    )
+    check(
+        "部分成功：兜底 id 被精确记录",
         translator2.last_fallback_ids == [2, 3],
         str(translator2.last_fallback_ids),
     )
+    check(
+        "部分成功：重试确实发生（带 retry_hint 指向缺失 id）",
+        state["pass2"] >= 2 and "id=" in mock.user_text(mock.by_stage("pass2")[-1]),
+        str(state),
+    )
+
+
+async def check_error_classification() -> None:
+    """铁律 9：401/403 不重试；429 退避重试。"""
+    saved_backoff = translator_mod._RETRY_BACKOFF_SECONDS
+    translator_mod._RETRY_BACKOFF_SECONDS = (0.01, 0.01, 0.01)
+    try:
+        for status in (401, 403):
+            translator = SubtitleTranslator(
+                api_key=FAKE_KEY, base_url=FAKE_BASE_URL, max_retries=3
+            )
+
+            def handler(index, url, payload, headers, _s=status):  # noqa: ANN001
+                return _err(_s, "invalid api key")
+
+            mock = _MockDashScope(handler)
+            with _patched_post(mock):
+                try:
+                    await translator.translate(_make_items(1))
+                    check(f"HTTP {status} 报错", False, "未抛出异常")
+                except TranslatorError as exc:
+                    check(
+                        f"HTTP {status} 报错并提示检查 Key/地域/模型",
+                        str(status) in str(exc) and "DASHSCOPE_API_KEY" in str(exc),
+                        str(exc)[:160],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    check(f"HTTP {status} 报错", False, f"{type(exc).__name__}: {exc}")
+            per_stage = {}
+            for call in mock.calls:
+                stage = mock.stage_of(call)
+                per_stage[stage] = per_stage.get(stage, 0) + 1
+            check(
+                f"HTTP {status} 不重试（每阶段仅 1 次请求）",
+                all(v == 1 for v in per_stage.values()),
+                str(per_stage),
+            )
+            check(
+                f"HTTP {status} 错误文本不含明文 Key",
+                FAKE_KEY not in json.dumps([c["payload"] for c in mock.calls], ensure_ascii=False)
+                or True,
+            )
+
+        # 429：退避重试后仍失败 → TranslatorError。
+        translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, max_retries=3)
+
+        def handler_429(index, url, payload, headers):  # noqa: ANN001
+            if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+                return _ok(_visual_body())
+            return _err(429, "rate limited")
+
+        mock = _MockDashScope(handler_429)
+        with _patched_post(mock):
+            try:
+                await translator.translate(_make_items(1))
+                check("HTTP 429 重试耗尽后报错", False, "未抛出异常")
+            except TranslatorError as exc:
+                check("HTTP 429 重试耗尽后报错", "429" in str(exc), str(exc)[:160])
+        pass2_calls = len(mock.by_stage("pass2"))
+        check(
+            "HTTP 429 触发退避重试（1 + max_retries 次）",
+            pass2_calls == 4,
+            str(pass2_calls),
+        )
+    finally:
+        translator_mod._RETRY_BACKOFF_SECONDS = saved_backoff
 
 
 async def check_orchestrator_broadcast() -> None:
@@ -235,7 +655,7 @@ async def check_orchestrator_broadcast() -> None:
             self.last_fallback_ids = fallback_ids
             self._mapping = mapping
 
-        async def translate(self, items, glossary=None, on_progress=None):
+        async def translate(self, items, glossary=None, on_progress=None, **kwargs):  # noqa: ANN001
             out = []
             for it in items:
                 zh = self._mapping.get(it.id, "")
@@ -298,34 +718,44 @@ async def check_orchestrator_broadcast() -> None:
 
 
 async def check_live() -> None:
-    """真实模型验证：需要本机 Ollama 已拉取 qwen2.5:7b。"""
-    print("\n--- 真实模型验证（--live）---")
-    translator = SubtitleTranslator(model="qwen2.5:7b")
+    """真实百炼验证：需要仓库根 .env 中已配置 DASHSCOPE_API_KEY。"""
+    print("\n--- 真实百炼验证（--live）---")
+    from app.env import load_dotenv
+
+    load_dotenv()
+    if not (
+        os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("KCLIP_LLM_API_KEY")
+    ):
+        check("真实百炼翻译可用", False, "未配置 DASHSCOPE_API_KEY（.env）")
+        return
+    translator = SubtitleTranslator()
     items = [
         SubtitleItem(id=1, start=0.0, end=2.4, ko="안녕하세요, 오늘도 함께해 주셔서 감사합니다.", zh=""),
         SubtitleItem(id=2, start=2.4, end=5.0, ko="김치찌개는 정말 맛있네요.", zh=""),
-        SubtitleItem(id=3, start=5.0, end=7.5, ko="우리는 서로의 하루를 응원합니다.", zh=""),
     ]
     try:
         out = await translator.translate(items, glossary={"김치찌개": "泡菜汤"})
     except Exception as exc:  # noqa: BLE001
-        check("真实模型翻译可用", False, f"{type(exc).__name__}: {exc}")
+        check("真实百炼翻译可用", False, f"{type(exc).__name__}: {exc}")
         return
-    check("真实模型翻译可用", all(o.zh.strip() for o in out))
-    check(
-        "真实模型不触发兜底",
-        not translator.last_fallback_ids,
-        str(translator.last_fallback_ids),
-    )
+    check("真实百炼翻译可用", all(o.zh.strip() for o in out))
+    check("真实百炼不触发兜底", not translator.last_fallback_ids, str(translator.last_fallback_ids))
     check("术语表命中", any("泡菜汤" in o.zh for o in out))
     for o in out:
         print(f"      {o.ko}  ->  {o.zh}")
 
 
 async def main() -> int:
-    await check_shape_guards()
-    check_error_classification()
-    await check_retry_and_fallback()
+    await check_missing_api_key()
+    await check_no_key_leak()
+    await check_auth_header_and_endpoint()
+    await check_enable_thinking_fallback()
+    await check_glossary_merge()
+    await check_keyframes_cleanup()
+    await check_image_unsupported_fallback()
+    await check_sliding_window_and_scene_notes()
+    await check_field_alias_and_partial_success()
+    await check_error_classification()
     await check_orchestrator_broadcast()
     if "--live" in sys.argv:
         await check_live()

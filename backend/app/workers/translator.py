@@ -1,28 +1,38 @@
-"""字幕本土化翻译阶段（Stage: TRANSLATING）。
+"""字幕本土化翻译阶段（Stage: TRANSLATING）——阿里云百炼（DashScope）看图精翻。
 
-通过本地 Ollama ``/api/chat`` 运行低内存本地 LLM（默认 qwen2.5:7b），把
-:class:`~app.schemas.SubtitleItem` 的韩语原文批译为地道中文字幕。
+本模块**不依赖任何本地 LLM 服务**：原先的 Ollama（``localhost:11434``）链路
+已被彻底移除，改走阿里云百炼的 OpenAI 兼容端点 ``/chat/completions``。
 
-设计要点（16GB 统一内存的 M3）：
-- 滑动窗口批处理：每批 15 条待译字幕 + 前 3 条已完成译文作为上文语境，兼顾
-  上下文连贯与单次 prompt 体积；
-- 强制 JSON 数组输出（``format=json`` + prompt 约束），解析失败或条数缺失时
-  该批自动重试最多 2 次，仍失败则逐条兜底保留韩文原文，**绝不让翻译阶段
-  击穿整条流水线**；
-- 显存/内存释放铁律：全部批次结束后向 Ollama 发送
-  ``{"model": <name>, "keep_alive": 0}``，立即卸载模型、释放约 5GB 内存；
-  卸载失败只告警不抛错（翻译产物已落定，不能因清理动作毁结果）。
+两遍翻译架构：
 
-httpx 是 requirements 中的硬依赖（能力探测同样使用），故顶层直接导入。
+- **Pass 1（看片全局摘要，视觉模型 ``qwen3-vl-flash``）**
+  本地用 ffmpeg 从代理片/源片均匀抽取至多 20 张低分辨率关键帧（短边 360px），
+  连同 yt-dlp 采集的标题/简介/标签与抽样字幕一起送给百炼，产出三件套：
+  ``show_brief``（剧情背景简报）、``auto_glossary``（自动术语表）、
+  ``scene_notes``（时间段画面/花字台账）。关键帧目录在 ``finally`` 中整体清理。
+  模型不支持图片输入时自动降级为纯文本摘要，不卡死流水线。
+
+- **Pass 2（带上下文精翻，纯文本模型）**
+  每批 25 条，用户提示词携带：与本批时间区间重叠的画面台账、前 5 句已译对照
+  （仅供参考）、本批待译字幕、后 3 句韩文预读（仅供理解断句与反转语气），
+  构成「前 5 后 3」双向滑窗，显著改善跨句断裂与语体不一致。
+
+安全铁律：**API Key 绝不出现在日志、异常文本或任何返回体中**；异常信息里的
+密钥一律经 :meth:`SubtitleTranslator._scrub` 脱敏。
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import logging
 import os
 import re
+import shutil
+from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -33,62 +43,59 @@ logger = logging.getLogger(__name__)
 # 同步进度回调：percent 为 0-100，message 为阶段说明，语义同 downloader/asr。
 ProgressHook = Callable[[float, str], None]
 
-DEFAULT_MODEL = "qwen2.5:7b"
-DEFAULT_BASE_URL = "http://localhost:11434"
-DEFAULT_BATCH_SIZE = 15
-DEFAULT_CONTEXT_SIZE = 3
+DEFAULT_MODEL = "qwen3-vl-flash"
+DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+DEFAULT_BATCH_SIZE = 25
+DEFAULT_CONTEXT_SIZE = 5
+DEFAULT_LOOKAHEAD_SIZE = 3
 DEFAULT_TIMEOUT = 120.0
-# 卸载请求只需通知 ollama 驱逐模型，给短超时即可，避免服务异常时长时间挂起。
-_UNLOAD_TIMEOUT = 10.0
-# 模型输出里夹带 markdown 围栏或前后缀文字时，抽取首个 JSON 数组块用。
-_JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
-# Ollama format="json" 偶尔把数组包在对象里（如 {"translations": [...]}），
-# 按下列优先级解包；都未命中时再退回“字典中第一个 list 值”。
-_WRAPPER_LIST_KEYS = ("items", "subtitles", "translations", "results", "data")
-# 单对象容错时用来识别「这是一条译文」的键名。
-_TRANSLATION_TEXT_KEYS = frozenset({"zh", "text", "translation"})
 
-# Ollama 的 JSON schema 约束：**必须**用它把输出形状钉死成数组。
-# 实测 qwen2.5:7b 在 ``format="json"`` 下只保证「是合法 JSON」，不保证「是数组」——
-# 模型会返回单对象 ``{"id": 1, "zh": "..."}``，导致整批解析失败、重试耗尽后
-# **静默回退韩文原文**（流水线仍显示「翻译完成」，字幕却还是韩语）。
-# 改用 schema 约束后模型稳定输出 ``{"translations": [{"id":..,"zh":..}, ...]}``，
-# 且 "translations" 已在 _WRAPPER_LIST_KEYS 中，既有解包逻辑直接命中。
-_TRANSLATION_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "translations": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer"},
-                    "zh": {"type": "string"},
-                },
-                "required": ["id", "zh"],
-            },
-        }
-    },
-    "required": ["translations"],
-}
+# 关键帧抽取参数：至多 20 张，短边 360px，JPEG 质量 6。
+MAX_KEYFRAMES = 20
+MIN_KEYFRAMES = 6
+KEYFRAME_SHORT_SIDE = 360
+KEYFRAME_DIR_NAME = "_keyframes"
 
-_SYSTEM_PROMPT = """你是资深韩综字幕翻译，为中国观众翻译韩语综艺字幕。
+# Pass 1 结束时的阶段进度占比，其余留给 Pass 2 的批译。
+PASS1_PROGRESS_END = 15.0
 
-翻译风格要求：
-1. 地道口语化、会接梗，符合中国网友的表达习惯，杜绝翻译腔与机翻味；
-2. 译文长度贴合原句节奏，适合屏幕字幕快速阅读，不要自行扩写或加戏；
-3. 敬语、语气词按中文口语习惯自然转化，不要逐字硬翻；
-4. 输出严格的 JSON 数组，每个元素形如 {"id": 整数, "zh": "中文译文"}，
-   只翻译本批字幕，不要输出上文、解释、注释或 markdown 代码块。
-__GLOSSARY_BLOCK__""".strip()
+# 服务级错误（429/5xx/网络）的退避序列：1s → 2s → 4s。
+_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+
+# ffmpeg 候选路径：与 renderer.py / asr.py 保持一致的「ffmpeg-full 优先」顺序，
+# 保证抽帧用的二进制与渲染用的二进制同源。
+_FFMPEG_CANDIDATE_PATHS = (
+    "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+)
+
+# 模型输出夹带 markdown 围栏时剥离。
+_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*|\s*```$")
+# 判定「模型不支持图片输入」的错误特征（百炼对纯文本模型会如此报错）。
+_IMAGE_UNSUPPORTED_HINTS = (
+    "image",
+    "vision",
+    "multimodal",
+    "多模态",
+    "图片",
+    "图像",
+)
+# 单条字幕抽样进 Pass 1 的上限。
+_PASS1_SAMPLE_LIMIT = 30
 
 
 class TranslatorError(RuntimeError):
     """翻译阶段的编程级异常（流水线可恢复的批次失败均内部兜底，不对外抛）。"""
 
 
+class _ImagesUnsupportedError(Exception):
+    """内部信号：当前模型不支持图片输入，需降级为纯文本摘要。"""
+
+
 class SubtitleTranslator:
-    """Ollama 本地 LLM 批译器：滑动窗口、JSON 强约束、失败兜底、用完即卸载。"""
+    """阿里云百炼看图精翻器：Pass 1 看片摘要 + Pass 2 双向滑窗批译。"""
 
     def __init__(
         self,
@@ -96,75 +103,142 @@ class SubtitleTranslator:
         base_url: str | None = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
         context_size: int = DEFAULT_CONTEXT_SIZE,
-        request_timeout: float = DEFAULT_TIMEOUT,
-        max_retries: int = 2,
+        request_timeout: float | None = None,
+        max_retries: int = 3,
+        *,
+        api_key: str | None = None,
+        text_model: str | None = None,
+        lookahead_size: int = DEFAULT_LOOKAHEAD_SIZE,
     ) -> None:
-        self.model = model or os.environ.get("KCLIP_OLLAMA_MODEL") \
-            or os.environ.get("OLLAMA_MODEL") or DEFAULT_MODEL
+        self.api_key = (
+            api_key
+            or os.environ.get("DASHSCOPE_API_KEY")
+            or os.environ.get("KCLIP_LLM_API_KEY")
+            or ""
+        ).strip()
         self.base_url = (
             base_url
-            or os.environ.get("KCLIP_OLLAMA_BASE_URL")
-            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("DASHSCOPE_BASE_URL")
+            or os.environ.get("KCLIP_LLM_BASE_URL")
             or DEFAULT_BASE_URL
         ).rstrip("/")
+        self.model = model or os.environ.get("KCLIP_LLM_MODEL") or DEFAULT_MODEL
+        # Pass 2 纯文本模型：留空则复用 Pass 1 的视觉模型。
+        self.text_model = (
+            text_model
+            if text_model is not None
+            else os.environ.get("KCLIP_LLM_TEXT_MODEL", "")
+        ).strip() or self.model
         if batch_size < 1:
             raise TranslatorError("batch_size 必须 >= 1")
         if context_size < 0:
             raise TranslatorError("context_size 必须 >= 0")
+        if lookahead_size < 0:
+            raise TranslatorError("lookahead_size 必须 >= 0")
         self.batch_size = batch_size
         self.context_size = context_size
-        self.request_timeout = request_timeout
+        self.lookahead_size = lookahead_size
+        if request_timeout is not None:
+            self.request_timeout = float(request_timeout)
+        else:
+            self.request_timeout = _float_env("KCLIP_LLM_TIMEOUT", DEFAULT_TIMEOUT)
         # 单批最大尝试轮数 = 首次 + max_retries 次重试。
         self.max_retries = max_retries
         # 最近一次 translate() 中真正「没拿到译文」的条目 id（精确口径）。
-        # 与「译文与原文恰好相同」区分开：后者模型确实给了译文，只是内容相同。
         self.last_fallback_ids: list[int] = []
+
+    # ---- 主流程 ---------------------------------------------------------
 
     async def translate(
         self,
         items: list[SubtitleItem],
         glossary: dict[str, str] | None = None,
         on_progress: ProgressHook | None = None,
+        *,
+        video_path: Path | None = None,
+        workdir: Path | None = None,
+        duration: float | None = None,
+        video_meta: dict[str, Any] | None = None,
     ) -> list[SubtitleItem]:
-        """批译全部字幕，返回填充 ``zh`` 的新列表（不修改入参对象）。"""
+        """批译全部字幕，返回填充 ``zh`` 的新列表（不修改入参对象）。
+
+        ``video_path`` 指向代理片或源片（Pass 1 抽帧用）；``workdir`` 是任务
+        工作目录（关键帧临时目录落在这里，函数结束即清理）；``video_meta``
+        是 yt-dlp 采集的标题/简介/标签等元数据。
+        """
+        if not self.api_key:
+            raise TranslatorError(
+                "未配置阿里云百炼 API Key，请在根目录 .env 设置 "
+                "DASHSCOPE_API_KEY 后重试"
+            )
         if not items:
             return []
-        glossary = glossary or {}
+        user_glossary = dict(glossary or {})
         # 先清空，避免上一次调用的残留被当成本次结果。
         self.last_fallback_ids = []
         # model_copy 隔离：审校阶段允许整体替换字幕列表，翻译阶段不就地改对象。
         results = [item.model_copy() for item in items]
         total = len(results)
 
-        async with httpx.AsyncClient(timeout=self.request_timeout) as client:
+        keyframe_dir: Path | None = None
+        try:
+            if workdir is not None:
+                keyframe_dir = Path(workdir) / KEYFRAME_DIR_NAME
+
+            # ---- Pass 1：看片全局摘要 ----
+            if on_progress:
+                on_progress(0.0, "正在分析画面与剧集背景")
+            brief, auto_glossary, scene_notes = await self._visual_pass(
+                items=results,
+                video_path=video_path,
+                workdir=workdir,
+                keyframe_dir=keyframe_dir,
+                duration=duration,
+                video_meta=video_meta,
+                on_progress=on_progress,
+            )
+            merged_glossary = {**auto_glossary, **user_glossary}
+            if on_progress:
+                on_progress(PASS1_PROGRESS_END, "背景简报就绪，开始批量精译")
+
+            # ---- Pass 2：带上下文的批量精译 ----
             fallback_ids: list[int] = []
-            try:
-                for start in range(0, total, self.batch_size):
-                    batch = results[start : start + self.batch_size]
-                    context = results[
-                        max(0, start - self.context_size) : start
-                    ]
-                    mapping = await self._translate_batch(
-                        client, batch, context, glossary
+            total_batches = (total + self.batch_size - 1) // self.batch_size
+            for start in range(0, total, self.batch_size):
+                batch = results[start : start + self.batch_size]
+                end = start + len(batch)
+                context = results[max(0, start - self.context_size) : start]
+                lookahead = results[end : end + self.lookahead_size]
+                mapping = await self._translate_batch(
+                    client=None,
+                    batch=batch,
+                    context=context,
+                    lookahead=lookahead,
+                    glossary=merged_glossary,
+                    show_brief=brief,
+                    scene_notes=scene_notes,
+                )
+                for item in batch:
+                    zh = mapping.get(item.id)
+                    # 兜底：模型漏译/空串一律回退韩文原文，保证流程不崩。
+                    if zh:
+                        item.zh = self._sanitize(zh)
+                    else:
+                        item.zh = item.ko
+                        fallback_ids.append(item.id)
+                done = min(end, total)
+                if on_progress:
+                    span = 100.0 - PASS1_PROGRESS_END
+                    percent = PASS1_PROGRESS_END + span * done / total
+                    on_progress(
+                        round(percent, 2),
+                        f"翻译批次 {start // self.batch_size + 1}/{total_batches}",
                     )
-                    for item in batch:
-                        zh = mapping.get(item.id)
-                        # 兜底：模型漏译/空串一律回退韩文原文，保证流程不崩。
-                        if zh:
-                            item.zh = self._sanitize(zh)
-                        else:
-                            item.zh = item.ko
-                            fallback_ids.append(item.id)
-                    done = min(start + len(batch), total)
-                    if on_progress:
-                        on_progress(
-                            round(done / total * 100, 2),
-                            f"翻译批次 {start // self.batch_size + 1}/"
-                            f"{(total + self.batch_size - 1) // self.batch_size}",
-                        )
-            finally:
-                # 铁律：无论成功、部分兜底还是异常，都尝试立即卸载模型释放内存。
-                await self.unload(client)
+        finally:
+            # 铁律：关键帧临时目录必须整体清理，不得留在 512GB SSD 上。
+            if keyframe_dir is not None:
+                shutil.rmtree(keyframe_dir, ignore_errors=True)
+
         if fallback_ids:
             # 静默兜底是本项目最忌讳的失败形态：字幕看起来"翻译完成"却仍是韩语。
             # 必须留下显式痕迹，交由调用方广播到前端日志。
@@ -175,71 +249,286 @@ class SubtitleTranslator:
         self.last_fallback_ids = fallback_ids
         return results
 
-    async def _translate_batch(
+    # ---- Pass 1：视觉上下文 ---------------------------------------------
+
+    async def _visual_pass(
         self,
-        client: httpx.AsyncClient,
-        batch: list[SubtitleItem],
-        context: list[SubtitleItem],
-        glossary: dict[str, str],
-    ) -> dict[int, str]:
-        """翻译单批，含最多 max_retries 轮重试；最终缺失 id 由调用方兜底。"""
-        required_ids = {item.id for item in batch}
-        retry_hint: str | None = None
+        *,
+        items: list[SubtitleItem],
+        video_path: Path | None,
+        workdir: Path | None,
+        keyframe_dir: Path | None,
+        duration: float | None,
+        video_meta: dict[str, Any] | None,
+        on_progress: ProgressHook | None = None,
+    ) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
+        """抽取关键帧并让视觉模型产出背景简报 / 术语表 / 画面台账。
 
-        for attempt in range(self.max_retries + 1):
-            messages = self._build_messages(
-                batch, context, glossary, retry_hint=retry_hint
-            )
+        返回 ``(show_brief, auto_glossary, scene_notes)``。视觉链路完全不可用
+        时返回空三元组，翻译流程继续（纯文本精译仍然可用）。
+        """
+        frames: list[tuple[str, str]] = []  # [(时间标签, data:image/jpeg;base64,...)]
+        if video_path is not None and Path(video_path).is_file():
             try:
-                content = await self._call_chat(client, messages)
-                parsed = self._parse_json_array(content)
-            except (httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
-                logger.warning(
-                    "翻译批次 %s 第 %d 轮失败: %s",
-                    sorted(required_ids), attempt + 1, exc,
+                frames = await self._extract_keyframes(
+                    video_path, keyframe_dir, duration
                 )
-                # 服务级故障（Ollama 不可达/超时/模型未拉取）：先重试，耗尽后
-                # 必须显式抛错让流水线转 FAILED，由用户启动服务后重试，严禁静默
-                # 回退全韩文制造“翻译成功”的假象。
-                if self._is_service_error(exc):
-                    if attempt < self.max_retries:
-                        continue
-                    raise TranslatorError(
-                        "Ollama 服务不可用或模型未就绪"
-                        f"（{type(exc).__name__}: {exc}）；"
-                        f"model={self.model!r}, base_url={self.base_url!r}。"
-                        "请确认 Ollama 已启动且模型已拉取（ollama pull）后重试任务。"
-                    ) from exc
-                # 内容级错误（模型有响应但 JSON 缺条/格式偏差）：记录 hint 后重试，
-                # 重试耗尽则跳出循环，由调用方对该批逐条兜底保留韩文原文。
-                if self._is_repeat_limit_error(exc):
-                    # 重复熔断：换一条路走——要求逐条独立翻译，禁止复制韩文原文。
-                    retry_hint = (
-                        "上一次生成因重复内容被中止。请逐条独立翻译，"
-                        "不要原样复制或重复韩文原文，并严格只输出 JSON 数组"
-                    )
-                else:
-                    retry_hint = (
-                        f"上一次请求失败（{type(exc).__name__}），"
-                        "请严格只输出 JSON 数组"
-                    )
-                continue
+            except Exception as exc:  # noqa: BLE001 - 抽帧失败不得阻断翻译
+                logger.warning("关键帧抽取失败，降级为纯文本摘要: %s", exc)
+                frames = []
 
-            mapping: dict[int, str] = {}
-            for row in parsed:
+        meta = dict(video_meta or {})
+        sample = self._sample_subtitles(items)
+
+        try:
+            brief, glossary, notes = await self._request_visual_summary(
+                frames=frames,
+                video_meta=meta,
+                subtitle_sample=sample,
+            )
+        except _ImagesUnsupportedError:
+            logger.warning("当前模型不支持图片输入，降级为纯文本摘要")
+            try:
+                brief, glossary, notes = await self._request_visual_summary(
+                    frames=[],
+                    video_meta=meta,
+                    subtitle_sample=sample,
+                )
+            except TranslatorError:
+                logger.warning("百炼视觉摘要调用失败，翻译将以纯文本方式继续")
+                return "", {}, []
+        except TranslatorError as exc:
+            logger.warning("百炼视觉摘要调用失败，翻译将以纯文本方式继续: %s", exc)
+            return "", {}, []
+
+        logger.info(
+            "百炼视觉摘要完成：brief=%d 字，自动术语 %d 条，画面台账 %d 段",
+            len(brief), len(glossary), len(notes),
+        )
+        if on_progress:
+            on_progress(PASS1_PROGRESS_END, "画面背景与术语表已生成")
+        return brief, glossary, notes
+
+    async def _request_visual_summary(
+        self,
+        *,
+        frames: list[tuple[str, str]],
+        video_meta: dict[str, Any],
+        subtitle_sample: list[SubtitleItem],
+    ) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
+        """向视觉模型请求背景简报 / 术语表 / 画面台账。"""
+        content: list[dict[str, Any]] = []
+        for label, data_url in frames:
+            content.append({"type": "text", "text": label})
+            content.append({"type": "image_url", "image_url": {"url": data_url}})
+        content.append(
+            {"type": "text", "text": self._build_visual_text(video_meta, subtitle_sample)}
+        )
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": _VISUAL_SYSTEM_PROMPT},
+                {"role": "user", "content": content},
+            ],
+            "stream": False,
+            "response_format": {"type": "json_object"},
+            "enable_thinking": False,
+        }
+
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=self.request_timeout) as client:
+                    raw = await self._request_chat(client, payload)
+                parsed = self._parse_json_object(raw)
+                break
+            except ValueError as exc:
+                last_exc = exc
+                logger.warning("百炼视觉摘要第 %d 轮输出解析失败: %s", attempt + 1, exc)
+        else:
+            raise TranslatorError(f"百炼视觉摘要输出无法解析为 JSON: {last_exc}")
+
+        show_brief = str(parsed.get("show_brief") or "").strip()
+        glossary: dict[str, str] = {}
+        raw_glossary = parsed.get("auto_glossary")
+        if isinstance(raw_glossary, dict):
+            glossary = {
+                str(k): str(v)
+                for k, v in raw_glossary.items()
+                if str(k).strip() and str(v).strip()
+            }
+        notes: list[dict[str, Any]] = []
+        raw_notes = parsed.get("scene_notes")
+        if isinstance(raw_notes, list):
+            for row in raw_notes:
                 if not isinstance(row, dict):
                     continue
-                try:
-                    row_id = int(row["id"])
-                    zh = str(row["zh"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if row_id in required_ids and zh.strip():
-                    mapping[row_id] = zh
+                notes.append(
+                    {
+                        "start": _float_or(row.get("start"), 0.0),
+                        "end": _float_or(row.get("end"), 0.0),
+                        "note": str(row.get("note") or "").strip(),
+                    }
+                )
+        return show_brief, glossary, notes
 
-            missing = required_ids - mapping.keys()
+    async def _extract_keyframes(
+        self,
+        video_path: Path,
+        keyframe_dir: Path | None,
+        duration: float | None,
+    ) -> list[tuple[str, str]]:
+        """用 ffmpeg 均匀抽取关键帧，返回 [(时间标签, base64 data URL)]。"""
+        if keyframe_dir is None:
+            return []
+        ffmpeg = self._resolve_ffmpeg()
+        if ffmpeg is None:
+            logger.warning("未找到 ffmpeg，跳过关键帧抽取")
+            return []
+
+        video_path = Path(video_path)
+        if not video_path.is_file():
+            return []
+
+        eff_duration = float(duration) if duration and duration > 0 else 60.0
+        count = min(MAX_KEYFRAMES, max(MIN_KEYFRAMES, int(eff_duration // 20)))
+        keyframe_dir = Path(keyframe_dir)
+        shutil.rmtree(keyframe_dir, ignore_errors=True)
+        keyframe_dir.mkdir(parents=True, exist_ok=True)
+
+        # fps 滤镜按 count/duration 均匀采样；scale 表达式把「短边」压到 360px。
+        vf = (
+            f"fps={count}/{eff_duration:.6f},"
+            f"scale='if(gt(iw,ih),-2,{KEYFRAME_SHORT_SIDE})':"
+            f"'if(gt(iw,ih),{KEYFRAME_SHORT_SIDE},-2)'"
+        )
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(video_path),
+            "-vf",
+            vf,
+            "-q:v",
+            "6",
+            "-f",
+            "image2",
+            str(keyframe_dir / "frame_%02d.jpg"),
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr_b = await proc.communicate()
+        if proc.returncode != 0:
+            raise TranslatorError(
+                "ffmpeg 抽帧失败: "
+                + stderr_b.decode("utf-8", "replace")[-400:]
+            )
+
+        files = sorted(keyframe_dir.glob("frame_*.jpg"))
+        frames: list[tuple[str, str]] = []
+        for index, path in enumerate(files[:count]):
+            payload = path.read_bytes()
+            if not payload:
+                continue
+            ts = eff_duration * (index + 0.5) / count
+            label = f"[{int(ts // 60):02d}:{int(ts % 60):02d}]"
+            frames.append(
+                (label, "data:image/jpeg;base64," + base64.b64encode(payload).decode("ascii"))
+            )
+        logger.info("已抽取 %d 张关键帧用于百炼看片摘要", len(frames))
+        return frames
+
+    @staticmethod
+    def _sample_subtitles(items: list[SubtitleItem]) -> list[SubtitleItem]:
+        """均匀抽样至多 30 条字幕，供 Pass 1 理解剧集内容。"""
+        if len(items) <= _PASS1_SAMPLE_LIMIT:
+            return list(items)
+        step = len(items) / _PASS1_SAMPLE_LIMIT
+        return [items[int(i * step)] for i in range(_PASS1_SAMPLE_LIMIT)]
+
+    @staticmethod
+    def _build_visual_text(
+        video_meta: dict[str, Any], subtitle_sample: list[SubtitleItem]
+    ) -> str:
+        """拼装 Pass 1 的文本部分：视频元数据 + 抽样字幕。"""
+        lines: list[str] = ["以下是该韩综视频的元数据与字幕抽样，请据此建立全局理解。"]
+        title = str(video_meta.get("title") or "").strip()
+        if title:
+            lines.append(f"标题：{title}")
+        channel = str(video_meta.get("channel") or "").strip()
+        if channel:
+            lines.append(f"频道：{channel}")
+        description = str(video_meta.get("description") or "").strip()
+        if description:
+            lines.append(f"简介：{description[:800]}")
+        tags = video_meta.get("tags")
+        if isinstance(tags, list) and tags:
+            lines.append("标签：" + "、".join(str(t) for t in tags[:15]))
+        if subtitle_sample:
+            lines.append("字幕抽样（韩文原文）：")
+            for item in subtitle_sample:
+                lines.append(f"[{item.id}] {item.ko}")
+        return "\n".join(lines)
+
+    # ---- Pass 2：双向滑窗批译 -------------------------------------------
+
+    async def _translate_batch(
+        self,
+        *,
+        client: httpx.AsyncClient | None,
+        batch: list[SubtitleItem],
+        context: list[SubtitleItem],
+        lookahead: list[SubtitleItem],
+        glossary: dict[str, str],
+        show_brief: str,
+        scene_notes: list[dict[str, Any]],
+    ) -> dict[int, str]:
+        """翻译单批（含双向滑窗上下文），返回 ``{id: 译文}``。
+
+        批内重试耗尽仍不完整时，**保留匹配条数最多的那次结果**，只把真正缺失
+        的 id 交由调用方回退韩文原文——绝不因为一条缺失就丢掉整批 24 条成果。
+        """
+        required_ids = {item.id for item in batch}
+        retry_hint: str | None = None
+        best_mapping: dict[int, str] = {}
+
+        for attempt in range(self.max_retries + 1):
+            messages = self._build_batch_messages(
+                batch, context, lookahead, glossary, show_brief, scene_notes,
+                retry_hint=retry_hint,
+            )
+            payload = {
+                "model": self.text_model,
+                "messages": messages,
+                "stream": False,
+                "response_format": {"type": "json_object"},
+                "enable_thinking": False,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=self.request_timeout) as own:
+                    raw = await self._request_chat(own, payload)
+                mapping = self._parse_translations(raw, required_ids)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "翻译批次 %s 第 %d 轮失败: %s",
+                    sorted(required_ids), attempt + 1, self._scrub(str(exc)),
+                )
+                retry_hint = (
+                    f"上一次请求失败（{type(exc).__name__}），"
+                    "请严格只输出 JSON 对象，格式为 "
+                    '{"translations": [{"id": 整数, "zh": "中文译文"}]}'
+                )
+                continue
+
+            if len(mapping) > len(best_mapping):
+                best_mapping = mapping
+            missing = required_ids - best_mapping.keys()
             if not missing:
-                return mapping
+                return best_mapping
             retry_hint = (
                 f"上一次输出缺少 id={sorted(missing)} 的译文，"
                 "请为批次内每个 id 都输出一条 JSON，且不要输出上下文 id"
@@ -253,30 +542,46 @@ class SubtitleTranslator:
             "翻译批次 %s 重试 %d 次后仍不完整，缺失条目回退韩文原文",
             sorted(required_ids), self.max_retries,
         )
-        return {}
+        return best_mapping
 
-    def _build_messages(
+    def _build_batch_messages(
         self,
         batch: list[SubtitleItem],
         context: list[SubtitleItem],
+        lookahead: list[SubtitleItem],
         glossary: dict[str, str],
+        show_brief: str,
+        scene_notes: list[dict[str, Any]],
         retry_hint: str | None = None,
     ) -> list[dict[str, str]]:
-        """构造 chat 消息：system 注入术语表，user 列上文对照与本批待译条目。"""
-        glossary_block = ""
-        if glossary:
-            lines = "\n".join(f"- {ko} => {zh}" for ko, zh in glossary.items())
-            glossary_block = f"\n\n专有名词表（必须使用表中译名，不得另译）：\n{lines}"
-        # 用 replace 而非 str.format：prompt 内含 JSON 示例花括号，format 会误解析。
-        system = _SYSTEM_PROMPT.replace("__GLOSSARY_BLOCK__", glossary_block)
+        """构造 Pass 2 的 system/user 消息（含画面台账与前后双向滑窗）。"""
+        system = _BATCH_SYSTEM_PROMPT.replace(
+            "__BRIEF_BLOCK__", self._format_brief(show_brief)
+        ).replace("__GLOSSARY_BLOCK__", self._format_glossary(glossary))
 
         user_lines: list[str] = []
+
+        # 1) 当前时段画面与花字提示
+        scene_block = self._format_scene_notes(batch, scene_notes)
+        if scene_block:
+            user_lines.append(scene_block)
+
+        # 2) 前 5 句已译对照（仅供参考，勿输出）
         if context:
             user_lines.append("以下是前序已完成译文，仅供保持语气连贯，不要重复翻译：")
             user_lines.extend(f"[{item.id}] {item.ko} => {item.zh}" for item in context)
             user_lines.append("")
-        user_lines.append("请翻译以下字幕（仅输出这些 id 的 JSON 数组）：")
+
+        # 3) 本批待译字幕
+        user_lines.append("请翻译以下字幕（仅输出这些 id 的 JSON）：")
         user_lines.extend(f"[{item.id}] {item.ko}" for item in batch)
+
+        # 4) 后 3 句韩文预读（仅供理解断句与反转语气，严禁输出）
+        if lookahead:
+            user_lines.append("")
+            user_lines.append("以下是紧接着的后续韩文原文（仅供理解断句与反转语气，严禁翻译或输出）：")
+            user_lines.extend(f"[{item.id}] {item.ko}" for item in lookahead)
+
         if retry_hint:
             user_lines.append("")
             user_lines.append(retry_hint)
@@ -286,144 +591,275 @@ class SubtitleTranslator:
             {"role": "user", "content": "\n".join(user_lines)},
         ]
 
-    async def _call_chat(
-        self, client: httpx.AsyncClient, messages: list[dict[str, str]]
-    ) -> str:
-        """调用 Ollama /api/chat，返回 message.content 文本。
+    @staticmethod
+    def _format_brief(show_brief: str) -> str:
+        brief = show_brief.strip()
+        if not brief:
+            return "\n\n（全片背景简报缺失，请仅依据字幕原文翻译。）"
+        return f"\n\n全片背景简报（务必据此统一人物称呼与语气基调）：\n{brief}"
 
-        输出形状由 JSON schema 硬约束（见 :data:`_TRANSLATION_SCHEMA`）：
-        ``format="json"`` 只保证「是合法 JSON」，模型会把整批压成单对象
-        ``{"id": 1, "zh": "..."}``，导致整批解析失败并静默回退韩文原文。
-        老版本 Ollama 不支持 schema 约束时降级为 ``format="json"``，
-        此时依靠 :meth:`_coerce_json_array` 的单对象容错兜底。
+    @staticmethod
+    def _format_glossary(glossary: dict[str, str]) -> str:
+        if not glossary:
+            return ""
+        lines = "\n".join(f"- {ko} => {zh}" for ko, zh in glossary.items())
+        return f"\n\n专有名词表（必须使用表中译名，不得另译）：\n{lines}"
+
+    @staticmethod
+    def _format_scene_notes(
+        batch: list[SubtitleItem], scene_notes: list[dict[str, Any]]
+    ) -> str:
+        """挑出与本批时间区间重叠的画面台账，作为翻译时的画面提示。"""
+        if not scene_notes or not batch:
+            return ""
+        batch_start = batch[0].start
+        batch_end = batch[-1].end
+        picked: list[str] = []
+        for note in scene_notes:
+            start = _float_or(note.get("start"), 0.0)
+            end = _float_or(note.get("end"), 0.0)
+            text = str(note.get("note") or "").strip()
+            if not text:
+                continue
+            if end < batch_start or start > batch_end:
+                continue
+            picked.append(f"- [{_fmt_ts(start)}~{_fmt_ts(end)}] {text}")
+        if not picked:
+            return ""
+        return (
+            "当前时段的画面与花字提示（可据此判断人名、花字与场景，勿输出本段）：\n"
+            + "\n".join(picked)
+        )
+
+    # ---- 百炼 HTTP 适配 --------------------------------------------------
+
+    async def _request_chat(self, client: httpx.AsyncClient, payload: dict[str, Any]) -> str:
+        """调用百炼 ``/chat/completions``，返回消息文本内容。
+
+        - ``401/403/404``：立即抛 :class:`TranslatorError`（提示检查 Key / 地域 /
+          模型名，**绝不打印 Key**），不重试；
+        - ``429`` 与 ``5xx``、网络超时：按 1s → 2s → 4s 退避重试，耗尽后按服务
+          错误抛出，由流水线转 FAILED；
+        - ``400`` 且报错提及 ``enable_thinking``：去掉该字段重发一次，兼容老
+          版本非思考模型；
+        - ``400`` 且报错指向图片输入不支持：抛内部信号，由调用方降级为纯文本。
         """
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "stream": False,
-            "format": _TRANSLATION_SCHEMA,
-            # repeat_penalty 提高可削弱「原样抄回韩文原文」的重复倾向——
-            # 韩综字幕里大量重复幻觉（"하하하하…"/"I can't I can't"）会把
-            # 模型拖进重复生成循环，触发 Ollama 的 token repeat limit 熔断
-            # （HTTP 500）。实测该熔断与 schema 无关，属内容级可重试偏差。
-            "options": {"temperature": 0.3, "repeat_penalty": 1.15},
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
         }
-        resp = await client.post(f"{self.base_url}/api/chat", json=payload)
-        if resp.status_code == 400:
-            # 该 Ollama 版本不支持 JSON schema 约束，降级为普通 JSON 约束。
-            logger.warning(
-                "Ollama 不支持 JSON schema 约束（HTTP 400），降级为 format=json"
+        body = dict(payload)
+        attempt = 0
+        while True:
+            try:
+                resp = await client.post(url, json=body, headers=headers)
+            except httpx.HTTPError as exc:
+                if attempt >= self.max_retries:
+                    raise TranslatorError(
+                        f"访问阿里云百炼失败（{type(exc).__name__}）："
+                        f"{self._scrub(str(exc))}；base_url={self.base_url!r}"
+                    ) from exc
+                await asyncio.sleep(_RETRY_BACKOFF_SECONDS[min(attempt, len(_RETRY_BACKOFF_SECONDS) - 1)])
+                attempt += 1
+                continue
+
+            status = resp.status_code
+            text = resp.text or ""
+            if status == 200:
+                return self._extract_content(text)
+
+            if status in (401, 403, 404):
+                raise TranslatorError(
+                    f"阿里云百炼返回 HTTP {status}：请检查 DASHSCOPE_API_KEY 是否有效、"
+                    f"DASHSCOPE_BASE_URL 地域是否匹配（当前 {self.base_url}）、"
+                    f"以及模型名 {body.get('model')!r} 是否可用。"
+                )
+
+            if status == 400:
+                lowered = text.lower()
+                if "enable_thinking" in lowered and "enable_thinking" in body:
+                    logger.warning(
+                        "百炼模型不接受 enable_thinking 参数，去掉后重发一次"
+                    )
+                    body = {k: v for k, v in body.items() if k != "enable_thinking"}
+                    continue
+                if any(hint in lowered for hint in _IMAGE_UNSUPPORTED_HINTS):
+                    raise _ImagesUnsupportedError(self._scrub(text))
+                raise TranslatorError(
+                    f"阿里云百炼参数校验失败（HTTP 400）：{self._scrub(text)[:300]}"
+                )
+
+            if status == 429 or status >= 500:
+                if attempt >= self.max_retries:
+                    raise TranslatorError(
+                        f"阿里云百炼服务暂时不可用（HTTP {status}），已重试 "
+                        f"{self.max_retries} 次；base_url={self.base_url!r}"
+                    )
+                delay = _RETRY_BACKOFF_SECONDS[
+                    min(attempt, len(_RETRY_BACKOFF_SECONDS) - 1)
+                ]
+                logger.warning(
+                    "百炼返回 HTTP %s，%.1fs 后重试（第 %d 次）",
+                    status, delay, attempt + 1,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+
+            raise TranslatorError(
+                f"阿里云百炼返回 HTTP {status}：{self._scrub(text)[:300]}"
             )
-            payload = {**payload, "format": "json"}
-            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
-        resp.raise_for_status()
-        body: dict[str, Any] = resp.json()
-        content = body.get("message", {}).get("content", "")
+
+    @staticmethod
+    def _extract_content(body_text: str) -> str:
+        """从百炼响应体中取 ``choices[0].message.content``。"""
+        try:
+            body = json.loads(body_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"百炼响应不是合法 JSON: {exc}") from exc
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("百炼响应缺少 choices")
+        message = choices[0].get("message") or {}
+        content = message.get("content")
+        if isinstance(content, list):
+            # 兼容多模态 content 分片形式。
+            content = "".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict)
+            )
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("Ollama 返回空 content")
+            raise ValueError("百炼返回空 content")
         return content
 
-    async def unload(self, client: httpx.AsyncClient | None = None) -> None:
-        """发送 keep_alive=0 立即卸载模型，释放约 5GB 内存；失败仅告警。"""
-        own_client = client is None
-        if own_client:
-            client = httpx.AsyncClient(timeout=_UNLOAD_TIMEOUT)
-        try:
-            resp = await client.post(
-                f"{self.base_url}/api/generate",
-                json={"model": self.model, "keep_alive": 0},
-            )
-            resp.raise_for_status()
-            logger.info("已请求 Ollama 卸载模型 %s（keep_alive=0）", self.model)
-        except httpx.HTTPError as exc:
-            logger.warning("模型卸载请求失败（不影响翻译结果）: %s", exc)
-        finally:
-            if own_client:
-                await client.aclose()
+    # ---- 解析与工具 ------------------------------------------------------
 
     @staticmethod
-    def _is_service_error(exc: BaseException) -> bool:
-        """判定是否为服务级故障（区别于单批内容异常）。
-
-        - ``ConnectError`` / ``TimeoutException``：Ollama 进程不可达或超时；
-        - ``HTTPStatusError`` 且状态码 >=400：典型为 404 模型未拉取，也覆盖
-          4xx/5xx，这类响应拿不到任何有效模型输出。
-        两类都不应走韩文兜底，而应显式失败交回流水线。JSON 解析/校验类的
-        ``ValueError`` / ``JSONDecodeError`` 不在此列，属于可兜底的内容偏差。
-
-        例外：Ollama 的 ``500 {"error":"prediction aborted, token repeat
-        limit reached"}`` 是采样陷入重复循环触发的熔断——模型与服务本身都
-        健康，属于**内容级可重试偏差**（韩综字幕里的重复幻觉最容易触发）。
-        必须走重试与逐条兜底，而不是让整条流水线 FAILED。
-        """
-        if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
-            return True
-        if isinstance(exc, httpx.HTTPStatusError):
-            resp = exc.response
-            if resp is None:
-                return False
-            if SubtitleTranslator._is_repeat_limit_error(exc):
-                return False
-            return resp.status_code >= 400
-        return False
-
-    @staticmethod
-    def _is_repeat_limit_error(exc: BaseException) -> bool:
-        """识别 Ollama 的重复熔断错误（HTTP 500 + token repeat limit）。"""
-        if not isinstance(exc, httpx.HTTPStatusError):
-            return False
-        resp = exc.response
-        if resp is None:
-            return False
+    def _parse_json_object(raw: str) -> dict[str, Any]:
+        """解析模型输出为 JSON 对象（容忍 markdown 围栏与前后缀文字）。"""
+        text = _FENCE_RE.sub("", raw.strip()).strip()
         try:
-            return "token repeat limit" in resp.text
-        except Exception:  # pragma: no cover - 防御性
-            return False
-
-    @staticmethod
-    def _parse_json_array(content: str) -> list[dict[str, Any]]:
-        """解析模型输出为 JSON 数组；带围栏/前后缀时抽取首个数组块。
-
-        兼容 Ollama ``format="json"`` 把数组包在对象里的情况
-        （如 ``{"translations": [...]}``），对象解包逻辑见
-        :meth:`_coerce_json_array`。
-        """
-        try:
-            parsed = json.loads(content)
+            parsed = json.loads(text)
         except json.JSONDecodeError:
-            match = _JSON_ARRAY_RE.search(content)
-            if match is None:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start < 0 or end <= start:
                 raise
-            parsed = json.loads(match.group(0))
-        return SubtitleTranslator._coerce_json_array(parsed)
+            parsed = json.loads(text[start : end + 1])
+        if not isinstance(parsed, dict):
+            raise ValueError(f"期望 JSON 对象，实际得到 {type(parsed).__name__}")
+        return parsed
 
     @staticmethod
-    def _coerce_json_array(parsed: Any) -> list[dict[str, Any]]:
-        """把已解析的 JSON 归一为列表：直接列表透传，包裹对象按键优先级解包。"""
-        if isinstance(parsed, list):
-            return parsed
-        if isinstance(parsed, dict):
-            # 优先按约定键名取列表，命中即返回。
-            for key in _WRAPPER_LIST_KEYS:
+    def _parse_translations(raw: str, required_ids: set[int]) -> dict[int, str]:
+        """解析 ``{"translations": [{"id": int, "zh": str}]}``。
+
+        兼容 ``zh`` / ``text`` / ``translation`` 三种文本字段名——模型在多轮
+        上下文中常把字段写成 ``text``，只认 ``zh`` 会把整批判成「漏译」。
+        """
+        parsed = SubtitleTranslator._parse_json_object(raw)
+        rows = parsed.get("translations")
+        if not isinstance(rows, list):
+            for key in ("items", "subtitles", "results", "data"):
                 value = parsed.get(key)
                 if isinstance(value, list):
-                    return value
-            # 单对象容错：模型可能把整批压成一条 {"id":.., "zh":..}（实测
-            # qwen2.5 在 format=json 下的常见行为），按单条译文处理，避免
-            # 整批判为解析失败后静默回退韩文原文。
-            if "id" in parsed and _TRANSLATION_TEXT_KEYS & set(parsed):
-                return [parsed]
-            # 约定键都未命中：退回字典中第一个 list 类型的 value。
-            for value in parsed.values():
-                if isinstance(value, list):
-                    return value
-            raise ValueError(
-                "期望 JSON 数组或含列表的包裹对象，但 dict 键 "
-                f"{sorted(parsed.keys())} 中没有任何列表值"
-            )
-        raise ValueError(f"期望 JSON 数组，实际得到 {type(parsed).__name__}")
+                    rows = value
+                    break
+        if not isinstance(rows, list):
+            raise ValueError("百炼响应缺少 translations 数组")
+
+        mapping: dict[int, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                row_id = int(row["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            text = ""
+            for key in ("zh", "text", "translation"):
+                value = row.get(key)
+                if isinstance(value, str) and value.strip():
+                    text = value
+                    break
+            if row_id in required_ids and text.strip():
+                mapping[row_id] = text
+        return mapping
+
+    @staticmethod
+    def _resolve_ffmpeg() -> str | None:
+        """解析可用的 ffmpeg（ffmpeg-full 优先，与 renderer.py 顺序一致）。"""
+        for candidate in _FFMPEG_CANDIDATE_PATHS:
+            if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        return shutil.which("ffmpeg")
+
+    def _scrub(self, text: str) -> str:
+        """把可能出现在异常文本中的 API Key 抹掉。"""
+        if not self.api_key:
+            return text
+        return text.replace(self.api_key, "***")
 
     @staticmethod
     def _sanitize(text: str) -> str:
         """译文清洗：去首尾空白，把内部换行压成空格，避免破坏单行字幕。"""
         return text.strip().replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+# ---- 提示词 ---------------------------------------------------------------
+
+_VISUAL_SYSTEM_PROMPT = """你是韩综内容策划与字幕译者助理，负责在批量翻译前为整集建立「剧情背景 + 术语表 + 画面台账」。
+
+你将看到若干张按时间顺序抽取的关键帧（每张前面有 [mm:ss] 时间标签），以及该视频的标题、简介、标签与部分字幕抽样。
+
+请输出**一个 JSON 对象**，只包含以下三个字段：
+{
+  "show_brief": "150~250 字的整集背景说明：节目类型、人物关系、说话人身份、笑点与语气基调",
+  "auto_glossary": {"韩文原词": "中文译名"},
+  "scene_notes": [{"start": 0.0, "end": 60.0, "note": "该时间段的画面场景、人物动作，以及画面上出现的韩文花字或人名条"}]
+}
+
+要求：
+1. 只输出 JSON，不要输出解释、markdown 代码块或多余文字；
+2. auto_glossary 只收录反复出现、且直译会出错的专有名词（人名、节目专属称呼、梗、店名、绰号）；
+3. scene_notes 的 start/end 为该画面台账覆盖的秒数区间，画面里的韩文花字请原样抄录；
+4. 若某个字段没有可用信息，输出空字符串或空对象即可。""".strip()
+
+_BATCH_SYSTEM_PROMPT = """你是资深韩综字幕翻译，为中国观众翻译韩语综艺字幕。
+
+翻译风格要求：
+1. 地道口语化、会接梗，符合中国网友的表达习惯，杜绝翻译腔与机翻味；
+2. 译文长度贴合原句节奏，适合屏幕字幕快速阅读，不要自行扩写或加戏；
+3. 敬语、语气词按中文口语习惯自然转化，不要逐字硬翻；
+4. 结合全片背景简报与画面提示理解说话人、花字与反转语境；
+5. 输出严格的 JSON 对象，形如 {"translations": [{"id": 整数, "zh": "中文译文"}]}，
+   只翻译本批字幕，不要输出上文、后文、解释、注释或 markdown 代码块。
+__BRIEF_BLOCK__
+__GLOSSARY_BLOCK__""".strip()
+
+
+# ---- 小工具 ---------------------------------------------------------------
+
+
+def _float_env(key: str, default: float) -> float:
+    raw = os.environ.get(key)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _float_or(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _fmt_ts(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    return f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"

@@ -7,7 +7,7 @@
 - 前端：React 19 + Vite + Tailwind（监控与二创控制台）
 - 渲染：ffmpeg（`h264_videotoolbox` 硬件编码），1080p 竖屏 / 横屏
 - 转写：`mlx_whisper` 端侧（Apple Silicon），跑在隔离子进程，用完即退，归还统一内存
-- 翻译：本地 Ollama（默认 `qwen2.5:7b`）
+- 翻译：**阿里云百炼（DashScope）看图精翻**，默认视觉模型 `qwen3-vl-flash`；不依赖任何本地 LLM 服务
 
 项目仓库：<https://github.com/leeguannan/K-ClipStudio.git>
 
@@ -21,18 +21,43 @@
 | Python | 3.11+ | 后端虚拟环境在 `backend/.venv` |
 | Node.js | 20+ | 前端构建与开发服务器 |
 | ffmpeg | **ffmpeg-full** | 必须带 `drawtext` + `ass` 滤镜，否则成片烧不上字幕 |
-| Ollama | 0.5+ | 本地翻译模型服务 |
+| 阿里云百炼 | API Key | 云端看图翻译；Key 只写在仓库根 `.env`，不入库、不外泄 |
 
 `brew install ffmpeg-full` 装出的二进制在 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`，
 后端会**优先**使用该路径（与状态栏探测同一份逻辑），无需手动配置环境变量。
 
 ```bash
 brew install ffmpeg-full
-ollama pull qwen2.5:7b
 ```
 
 > 状态栏「字幕滤镜」芯片显示 `drawtext ✓ / ass ✓` 才代表可以出成片；
 > 若显示 `✗`，请确认装的是 `ffmpeg-full` 而不是 `ffmpeg`。
+
+### 配置阿里云百炼（翻译必需）
+
+复制仓库根的 `.env.example` 为 `.env`，填入自己的百炼密钥：
+
+```bash
+cp .env.example .env
+```
+
+```env
+# 必填：百炼 API Key（支持 sk-ws- / sk- 两种前缀）
+DASHSCOPE_API_KEY=sk-xxxxxxxxxxxxxxxx
+# 选填：按 Key 所属地域/业务空间选择端点，默认华北2（北京）
+DASHSCOPE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+# 选填：视觉+翻译主模型 / 纯文本批译模型 / 超时
+KCLIP_LLM_MODEL=qwen3-vl-flash
+KCLIP_LLM_TEXT_MODEL=
+KCLIP_LLM_TIMEOUT=120
+```
+
+- 后端启动时自动加载仓库根 `.env`（以及 `backend/.env`）；**终端里显式设置的
+  环境变量优先级更高**，`.env` 只做兜底。
+- 密钥只存在于进程环境变量里，**不进 Git、不进 SQLite、不进日志、不进 SSE 事件、
+  也不回传给前端**（`/api/system/capabilities` 只回报 `configured` 布尔值与域名）。
+- 状态栏「百炼翻译」芯片显示绿色即代表已配置；显示「未配置 DASHSCOPE_API_KEY」
+  时翻译阶段会直接失败并提示，不会静默产出韩语字幕。
 
 ---
 
@@ -71,7 +96,7 @@ pnpm dev
 | `DOWNLOADING` | yt-dlp 采集源视频 + 生成 480p 代理 | `proxy_480p.mp4` |
 | `AUDIO_PROCESSING` | ffmpeg 抽 16kHz 单声道音频；`demucs_enabled` 时先分离人声 | `asr_input.wav` |
 | `TRANSCRIBING` | 隔离子进程跑 mlx_whisper 出韩语字幕，**结束后立即删除临时 WAV** | `subtitles`（韩文） |
-| `TRANSLATING` | 调本地 Ollama 批量翻译，模型用完即卸载（`keep_alive=0`） | `subtitles`（中韩双语） |
+| `TRANSLATING` | 百炼看图精翻：Pass 1 抽关键帧 + 元数据出背景简报/术语表/画面台账，Pass 2 按「前 5 后 3」双向滑窗批译 | `subtitles`（中韩双语） |
 | `AWAITING_REVIEW` | 人工校对字幕与二创配方；**不占用重计算锁**，任务在此挂起 | — |
 | `RENDERING` | 生成 ASS 字幕 → ffmpeg 合成 1080p 成片 | `out_1080p.mp4` |
 | `COMPLETED` | 落库成片路径，前端可预览 / 下载 | — |
@@ -105,8 +130,11 @@ pnpm dev
 | `KCLIP_DB_PATH` | `<仓库>/data/kclipstudio.db` | SQLite 任务库路径 |
 | `KCLIP_FFMPEG` | 自动探测 | 指定 ffmpeg 可执行路径 |
 | `KCLIP_ASR_MODEL` | `mlx-community/whisper-large-v3-turbo` | mlx_whisper 转写模型 |
-| `KCLIP_OLLAMA_MODEL` | `qwen2.5:7b` | 翻译模型 |
-| `KCLIP_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama 服务地址 |
+| `DASHSCOPE_API_KEY` | 空（**必填**） | 百炼 API Key；也兼容旧名 `KCLIP_LLM_API_KEY` |
+| `DASHSCOPE_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 百炼 OpenAI 兼容端点；也兼容旧名 `KCLIP_LLM_BASE_URL` |
+| `KCLIP_LLM_MODEL` | `qwen3-vl-flash` | Pass 1 视觉+翻译主模型 |
+| `KCLIP_LLM_TEXT_MODEL` | 空（回退主模型） | Pass 2 纯文本批译模型 |
+| `KCLIP_LLM_TIMEOUT` | `120` | 单次百炼请求超时（秒） |
 
 ---
 
@@ -115,13 +143,14 @@ pnpm dev
 ```
 backend/app/
   main.py            FastAPI 入口与全部 HTTP 端点
+  env.py             极简 .env 加载器（标准库，终端环境变量优先）
   orchestrator.py    七阶段状态机（_heavy_lock 串行化重计算阶段）
   db.py              SQLite 任务库
   schemas.py         前后端共享契约（Pydantic）
   workers/
-    downloader.py    yt-dlp 采集 + 代理视频
+    downloader.py    yt-dlp 采集 + 代理视频 + 富元数据
     asr.py           音频抽取 / demucs 分离 / mlx_whisper 隔离转写
-    translator.py    Ollama 批量翻译
+    translator.py    百炼看图精翻（Pass 1 摘要 + Pass 2 双向滑窗批译）
     ass_builder.py   ASS 字幕生成
     renderer.py      ffmpeg 1080p 合成
 frontend/src/
@@ -145,9 +174,9 @@ cd frontend && pnpm run build
 
 # 后端冒烟（全部走临时目录，不污染 data/）
 cd backend
-.venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities
+.venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities（含 cloud_llm 脱敏校验）
 .venv/bin/python smoke_pipeline.py  # 七阶段状态机 + 成片渲染
-.venv/bin/python smoke_translator.py # 翻译熔断与降级
+.venv/bin/python smoke_translator.py # 百炼看图精翻离线自检（Mock 端点，不发网络请求）
 .venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
 ```
 
@@ -158,4 +187,9 @@ cd backend
 - `mlx_whisper` 仅在 Apple Silicon 可用；转写跑在子进程，主服务进程不 import 它。
 - `demucs`（人声分离）是**可选**依赖，会拉入 PyTorch（约数 GB），仅在
   `demucs_enabled=true` 且环境嘈杂时手动 `pip install demucs`。
+- 翻译依赖**云端百炼**：需要有效 API Key 与出网；`qwen3-vl-flash` 看片摘要阶段
+  按抽帧数计费，5~8 分钟视频约 1 分钱。模型不支持图片输入时会自动降级为纯文本
+  摘要，不会卡死流水线。
+- 关键帧临时目录 `workdir/_keyframes` 在翻译结束（或异常）后必定清理，不残留磁盘。
 - `yarn/pnpm install` 之外的产物（`node_modules/`、`dist/`、`data/`）不入库。
+- `.env` 含真实密钥，**已在 `.gitignore` 中**，切勿手动 `git add`。

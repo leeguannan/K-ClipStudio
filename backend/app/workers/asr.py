@@ -78,10 +78,12 @@ class ASRError(RuntimeError):
 # ---- 独立子进程内执行的转写脚本 -------------------------------------------
 # 说明：
 # - 通过 ``python -`` 从 stdin 执行，argv 依次为 wav 路径 / 输出 JSON 路径 /
-#   模型 repo / 语言代码（见 KoreanASR._run_whisper_subprocess）；
+#   模型 repo / 语言代码 / 可选 initial_prompt（见 KoreanASR._run_whisper_subprocess）；
 # - 只在子进程内 import mlx_whisper，主服务进程永不加载该库；
 # - condition_on_previous_text=False 切断段间自回归，是抑制重复幻觉最有效的
 #   运行期开关；词级重复与静音幻觉再由主进程后处理兜底；
+# - initial_prompt 用节目专名/频道/人名给模型一点"语料风格"先验，显著降低
+#   专有名词被音译成乱码的概率；为空则完全不传该参数；
 # - 结果写入指定 JSON 文件而非 stdout，避免 mlx/tqdm 的日志污染解析。
 _WHISPER_RUNNER = r'''
 import json
@@ -90,12 +92,19 @@ import sys
 import mlx_whisper
 
 wav_path, out_json, model_name, language = sys.argv[1:5]
+initial_prompt = sys.argv[5] if len(sys.argv) > 5 else ""
+
+kwargs = {}
+if initial_prompt.strip():
+    kwargs["initial_prompt"] = initial_prompt
+
 result = mlx_whisper.transcribe(
     wav_path,
     path_or_hf_repo=model_name,
     language=language,
     word_timestamps=True,
     condition_on_previous_text=False,
+    **kwargs,
 )
 with open(out_json, "w", encoding="utf-8") as fh:
     json.dump(result, fh, ensure_ascii=False)
@@ -360,6 +369,7 @@ class KoreanASR:
         wav_path: Path,
         workdir: Path,
         on_progress: ProgressHook | None = None,
+        initial_prompt: str | None = None,
     ) -> list[SubtitleItem]:
         """对**已准备好的** 16kHz WAV 直接转写，返回 ``zh=""`` 的韩语字幕。
 
@@ -367,6 +377,9 @@ class KoreanASR:
         输入 WAV——音频的生命周期由调用方（编排层）掌管。这样 AUDIO_PROCESSING
         阶段产出的标准音频可以被 TRANSCRIBING 阶段直接复用，避免同一份视频
         跑两遍 ffmpeg 音频提取。
+
+        ``initial_prompt`` 会透传给 mlx-whisper，给出节目专名/频道/人名等先验，
+        降低专有名词被音译成乱码的概率；为空则不传该参数。
 
         原始 whisper JSON 仍在 finally 中无条件删除。
         """
@@ -379,7 +392,9 @@ class KoreanASR:
         raw_json: Path | None = None
         try:
             raw_json = workdir / f".whisper_raw_{uuid.uuid4().hex}.json"
-            raw = await self._run_whisper_subprocess(wav_path, raw_json, on_progress)
+            raw = await self._run_whisper_subprocess(
+                wav_path, raw_json, on_progress, initial_prompt=initial_prompt
+            )
             items = build_subtitles(raw)
             if on_progress:
                 on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
@@ -394,6 +409,7 @@ class KoreanASR:
         wav_path: Path,
         out_json: Path,
         on_progress: ProgressHook | None = None,
+        initial_prompt: str | None = None,
     ) -> dict[str, Any]:
         """在独立 Python 子进程中执行 mlx-whisper，读回 JSON 转写结果。"""
         # 前置依赖探测：缺库直接给安装指引，避免起一个必然 ImportError 的子进程。
@@ -406,13 +422,21 @@ class KoreanASR:
 
         if on_progress:
             on_progress(-1.0, f"启动隔离转写子进程（模型 {self.model_name}）")
-        proc = await asyncio.create_subprocess_exec(
+        # initial_prompt 仅在非空时作为第 5 个 argv 传入子进程，避免改变既有
+        # 调用约定（argv 长度不同 → 子进程脚本按 len(sys.argv) 判断）。
+        argv = [
             self.python_bin,
             "-",  # 从 stdin 读取转写脚本
             str(wav_path),
             str(out_json),
             self.model_name,
             self.language,
+        ]
+        prompt = (initial_prompt or "").strip()
+        if prompt:
+            argv.append(prompt)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

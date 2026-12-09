@@ -35,6 +35,8 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 from .db import Database
 from .schemas import (
@@ -83,6 +85,10 @@ _KEEP_ON_CACHE_CLEAR = "out_1080p.mp4"
 _ASR_INPUT_WAV = "asr_input.wav"
 _ASS_FILE = "subs.ass"
 _OUTPUT_FILE = _KEEP_ON_CACHE_CLEAR
+
+# mlx-whisper initial_prompt 的最大长度（字符）。提示词过长会挤占模型对
+# 音频本身的注意力，反而拉低转写质量——专名先验只需要一点点。
+_ASR_PROMPT_MAX_CHARS = 160
 
 
 class StageNotImplementedError(RuntimeError):
@@ -151,7 +157,7 @@ class Orchestrator:
         # 阶段内进度的节流状态：f"{task_id}:{stage}" -> (上次百分比, 上次单调时间)。
         self._stage_progress_state: dict[str, tuple[float, float]] = {}
         # 各阶段工作器：惰性创建。能力探测与纯下载任务不该被迫加载
-        # mlx/ollama 相关依赖，构造失败也不应拖垮整个服务启动。
+        # mlx 相关依赖，构造失败也不应拖垮整个服务启动。
         self._asr: KoreanASR | None = None
         self._translator: SubtitleTranslator | None = None
         self._renderer: VideoRenderer | None = None
@@ -169,7 +175,12 @@ class Orchestrator:
 
     @property
     def translator(self) -> SubtitleTranslator:
-        """字幕翻译工作器（惰性创建；模型与地址由环境变量 KCLIP_OLLAMA_* 控制）。"""
+        """字幕翻译工作器（惰性创建）。
+
+        阿里云百炼（DashScope）配置：``DASHSCOPE_API_KEY`` / ``DASHSCOPE_BASE_URL``
+        / ``KCLIP_LLM_MODEL`` / ``KCLIP_LLM_TEXT_MODEL`` / ``KCLIP_LLM_TIMEOUT``，
+        可由仓库根目录 ``.env`` 提供。**不再依赖任何本地 LLM 服务。**
+        """
         if self._translator is None:
             self._translator = SubtitleTranslator()
         return self._translator
@@ -351,6 +362,19 @@ class Orchestrator:
             media_info=media_info.to_dict(),
             progress=100.0,
         )
+        # 富元数据（标题/频道/简介/标签/时长）落盘到工作目录，供翻译阶段的
+        # 「结合视频画面 + 元数据」看图精翻使用。不进 SQLite、不改 TaskResponse
+        # 契约——契约已冻结，元数据只作为任务目录内的中间产物。
+        meta_path = workdir / "video_meta.json"
+        meta_payload: dict[str, Any] = dict(getattr(outcome, "metadata", {}) or {})
+        meta_payload.setdefault("title", outcome.title or "")
+        try:
+            meta_path.write_text(
+                json.dumps(meta_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning("写入 video_meta.json 失败（不影响主流程）: %s", exc)
         # 采集完成帧同样只走实时总线（PROGRESS 不落盘），100% 已在 DB 进度落库。
         await self._publish_progress(
             task_id, "采集完成",
@@ -433,6 +457,37 @@ class Orchestrator:
             )
         return asr_input
 
+    def _build_asr_prompt(self, task: TaskResponse, workdir: Path) -> str:
+        """组装 mlx-whisper 的 ``initial_prompt``（专名先验）。
+
+        取三处来源：任务标题、``video_meta.json`` 里的频道名、用户手填术语表
+        的韩文 key。这些词能显著降低专有名词被音译成乱码的概率。
+
+        **长度铁律：总长不超过 160 字符**——提示词过长会挤占模型对音频本身的
+        注意力，反而拉低转写质量。
+        """
+        parts: list[str] = []
+        title = (task.title or "").strip()
+        if title:
+            parts.append(title)
+        channel = ""
+        meta_path = workdir / "video_meta.json"
+        try:
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                channel = str(meta.get("channel") or "").strip()
+        except (OSError, ValueError):
+            channel = ""
+        if channel:
+            parts.append(channel)
+        glossary = task.glossary or {}
+        for ko in glossary.keys():
+            word = str(ko).strip()
+            if word:
+                parts.append(word)
+        prompt = " ".join(parts)
+        return prompt[:_ASR_PROMPT_MAX_CHARS]
+
     async def _stage_transcribing(self, task_id: str) -> None:
         """韩语转写（隔离子进程跑 mlx-whisper），产出字幕列表并落库。"""
         task = await self._require_task(task_id)
@@ -456,7 +511,8 @@ class Orchestrator:
                 )
                 await self._prepare_audio_input(task_id, task, workdir)
             items = await self.asr.transcribe_audio(
-                asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0)
+                asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
+                initial_prompt=self._build_asr_prompt(task, workdir),
             )
         finally:
             # 铁律：转写结束（成功或失败）立即删除临时 WAV，释放 512GB SSD 空间。
@@ -475,11 +531,39 @@ class Orchestrator:
             {"progress": 100.0, "stage": TaskStatus.TRANSCRIBING.value},
         )
 
-    async def _stage_translating(self, task_id: str) -> None:
-        """字幕翻译（本地 Ollama 批译），落库带中文字幕。"""
-        task = await self._require_task(task_id)
+    @staticmethod
+    def _pick_translation_video(task: TaskResponse) -> Path | None:
+        """挑一段用于「看图」的视频：代理片优先（体积小、够看清字幕与花字）。
 
-        # 断点：翻译阶段已完成则跳过（模型用完即卸载，重复翻译会白烧一次算力）。
+        代理片不存在（下载阶段被清缓存）时回退源视频；都没有则返回 None，
+        翻译降级为纯文本方式。
+        """
+        proxy = Path(task.proxy_path) if task.proxy_path else None
+        if proxy is not None and proxy.is_file():
+            return proxy
+        source = Path(task.source_path) if task.source_path else None
+        if source is not None and source.is_file():
+            return source
+        return None
+
+    @staticmethod
+    def _load_video_meta(workdir: Path) -> dict[str, Any]:
+        """读取下载阶段落盘的 ``video_meta.json``（标题/频道/简介/标签/时长）。"""
+        meta_path = workdir / "video_meta.json"
+        try:
+            if not meta_path.is_file():
+                return {}
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    async def _stage_translating(self, task_id: str) -> None:
+        """字幕翻译（阿里云百炼看图精翻），落库带中文字幕。"""
+        task = await self._require_task(task_id)
+        workdir = self._workdir_of(task_id, task)
+
+        # 断点：翻译阶段已完成则跳过（重复翻译会白烧一次云端算力）。
         if TaskStatus.TRANSLATING in task.completed_stages:
             await self._publish(task_id, EventType.LOG, "翻译已完成，断点跳过翻译阶段")
             return
@@ -490,9 +574,23 @@ class Orchestrator:
             task_id, status=TaskStatus.TRANSLATING, progress=0.0
         )
         on_progress = self._stage_progress(task_id, TaskStatus.TRANSLATING)
-        # translate 内部在 finally 里发送 keep_alive=0 卸载模型（约 5GB 内存）。
+        # 看图精翻的三件套输入：视频画面（代理片优先，体积小）、时长、元数据。
+        video_path = self._pick_translation_video(task)
+        duration = None
+        if task.media_info:
+            try:
+                duration = float(task.media_info.get("duration"))
+            except (TypeError, ValueError):
+                duration = None
+        video_meta = self._load_video_meta(workdir)
         translated = await self.translator.translate(
-            task.subtitles, glossary=task.glossary, on_progress=on_progress
+            task.subtitles,
+            glossary=task.glossary,
+            on_progress=on_progress,
+            video_path=video_path,
+            workdir=workdir,
+            duration=duration,
+            video_meta=video_meta,
         )
 
         await self.db.update_task(
@@ -734,6 +832,10 @@ class Orchestrator:
             # 与 clear_cache 同款判定：按路径段判定，杜绝同名前缀目录绕过。
             if not workdir.is_relative_to(self.tasks_root.resolve()):
                 raise TaskConflictError("工作目录越界，拒绝删除")
+            # 兜底：工作目录就是 tasks_root 本身时，rmtree 会把所有任务目录一锅端，
+            # 必须单独拦下。
+            if workdir == self.tasks_root.resolve():
+                raise TaskConflictError("工作目录指向任务根目录，拒绝删除")
             if workdir.is_dir():
                 for path in workdir.rglob("*"):
                     if not path.is_file():
@@ -819,11 +921,14 @@ class Orchestrator:
     # ---- 系统能力探测 ---------------------------------------------------
 
     async def detect_capabilities(self) -> dict:
-        """检测 ffmpeg / 硬件编码 / 字幕滤镜 / mlx_whisper / ollama / 磁盘空间。
+        """检测 ffmpeg / 硬件编码 / 字幕滤镜 / mlx_whisper / 百炼接入 / 磁盘空间。
 
         ffmpeg 的探测**完全复用渲染器**（``renderer.probe_capabilities``）：
         同一套候选路径（ffmpeg-full 优先、再回退 PATH）、同一套滤镜与编码器
         判定，保证状态栏显示的能力与真正执行渲染的能力是同一份事实。
+
+        ``cloud_llm`` 是阿里云百炼（DashScope）的**脱敏**接入状态：只回报是否
+        配置、接入域名与模型名，**绝不返回 API Key**。
         """
         caps = await self.renderer.probe_capabilities()
         ffprobe_path = caps.get("ffprobe_path")
@@ -835,24 +940,33 @@ class Orchestrator:
             "ffmpeg_error": caps["error"],
             "yt_dlp": importlib.util.find_spec("yt_dlp") is not None,
             "mlx_whisper": importlib.util.find_spec("mlx_whisper") is not None,
-            "ollama": await self._probe_ollama(),
+            "cloud_llm": self._probe_cloud_llm(),
             "disk": self._disk_stats(),
         }
 
-    async def _probe_ollama(self) -> dict:
-        """探测本地 ollama 服务在线状态与可用模型；httpx 缺失或离线均安全降级。"""
-        try:
-            import httpx
-        except ImportError:
-            return {"online": False, "models": [], "error": "httpx 未安装"}
-        try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                resp = await client.get("http://localhost:11434/api/tags")
-                resp.raise_for_status()
-                models = [m.get("name") for m in resp.json().get("models", [])]
-                return {"online": True, "models": models}
-        except Exception as exc:  # 服务未启动 / 连接拒绝等
-            return {"online": False, "models": [], "error": str(exc)}
+    @staticmethod
+    def _probe_cloud_llm() -> dict:
+        """汇报阿里云百炼的接入状态（脱敏，绝不返回 API Key）。"""
+        api_key = (
+            os.environ.get("DASHSCOPE_API_KEY")
+            or os.environ.get("KCLIP_LLM_API_KEY")
+            or ""
+        ).strip()
+        base_url = (
+            os.environ.get("DASHSCOPE_BASE_URL")
+            or os.environ.get("KCLIP_LLM_BASE_URL")
+            or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        ).strip()
+        model = (os.environ.get("KCLIP_LLM_MODEL") or "qwen3-vl-flash").strip()
+        text_model = (os.environ.get("KCLIP_LLM_TEXT_MODEL") or "").strip() or model
+        # provider 只取域名（netloc），不暴露可能带凭证的完整 URL。
+        provider = urlparse(base_url).netloc or "dashscope.aliyuncs.com"
+        return {
+            "configured": bool(api_key),
+            "provider": provider,
+            "model": model,
+            "text_model": text_model,
+        }
 
     def _disk_stats(self) -> dict:
         usage = shutil.disk_usage(self.workspace_root)

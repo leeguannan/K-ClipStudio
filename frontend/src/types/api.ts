@@ -135,10 +135,20 @@ export interface ToolCapability {
   path: string | null;
 }
 
-export interface OllamaCapability {
-  online: boolean;
-  models: (string | null)[];
-  error?: string | null;
+/**
+ * 阿里云百炼（DashScope）接入状态。
+ *
+ * 后端只回报脱敏信息：**不含 API Key**，前端也不提供任何密钥输入/保存入口。
+ */
+export interface CloudLlmCapability {
+  /** 是否已配置 API Key（仅布尔，不含 Key 本身） */
+  configured: boolean;
+  /** 接入域名，如 dashscope.aliyuncs.com */
+  provider: string;
+  /** Pass 1 视觉+翻译主模型 */
+  model: string;
+  /** Pass 2 纯文本批译模型 */
+  text_model: string;
 }
 
 export interface DiskCapability {
@@ -164,7 +174,7 @@ export interface Capabilities {
   ffmpeg_error: string | null;
   yt_dlp: boolean;
   mlx_whisper: boolean;
-  ollama: OllamaCapability;
+  cloud_llm: CloudLlmCapability;
   disk: DiskCapability;
 }
 

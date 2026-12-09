@@ -17,10 +17,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,10 @@ _FORMAT_SELECTOR = (
 )
 _PROXY_HEIGHT = 480
 _PROXY_V_BITRATE = "1500k"
+
+# 富元数据抽取上限：简介截断字符数、保留标签条数。
+_DESCRIPTION_LIMIT = 1500
+_TAG_LIMIT = 15
 
 
 class DownloaderError(RuntimeError):
@@ -61,10 +66,16 @@ class MediaInfo:
 
 @dataclass(frozen=True)
 class DownloadOutcome:
-    """一次下载的产物：落盘源文件路径与 yt-dlp 提取的原视频标题。"""
+    """一次下载的产物：落盘源文件路径、原视频标题与富元数据。
+
+    ``metadata`` 是 yt-dlp ``info`` 字典里挑出的可用字段（标题、频道、简介、
+    标签、时长），供翻译阶段做「结合视频画面 + 元数据」的看图精翻。
+    新增字段带默认值，保持向后兼容。
+    """
 
     source_path: Path
     title: str | None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class VideoDownloader:
@@ -96,7 +107,7 @@ class VideoDownloader:
 
         before = {p.name for p in workdir.iterdir()}
         try:
-            title = await asyncio.to_thread(
+            title, metadata = await asyncio.to_thread(
                 self._blocking_download, source_url, workdir, cookies_path, on_progress
             )
         except DownloaderError:
@@ -108,7 +119,7 @@ class VideoDownloader:
         if source is None:
             raise DownloaderError("下载结束但未在工作目录发现新增的视频文件")
         logger.info("下载完成: %s (title=%s)", source, title)
-        return DownloadOutcome(source_path=source, title=title)
+        return DownloadOutcome(source_path=source, title=title, metadata=metadata)
 
     async def probe(self, video_path: Path) -> MediaInfo:
         """用 ffprobe 读取宽高、FPS、时长与音视频编码。"""
@@ -183,8 +194,13 @@ class VideoDownloader:
         workdir: Path,
         cookies_path: str | None,
         on_progress: ProgressHook | None,
-    ) -> str | None:
-        """阻塞下载（工作线程内执行），返回 yt-dlp 提取到的原视频标题。"""
+    ) -> tuple[str | None, dict[str, Any]]:
+        """阻塞下载（工作线程内执行）。
+
+        返回 ``(title, metadata)``：标题为 yt-dlp 提取到的原视频标题；元数据
+        为从 ``info`` 字典中安全挑出的标题/频道/简介/标签/时长，供翻译阶段
+        作为「结合视频画面 + 元数据」的上下文输入。
+        """
         try:
             from yt_dlp import YoutubeDL
         except ImportError as exc:  # 显式安装指引，不暴露裸 ImportError
@@ -233,10 +249,52 @@ class VideoDownloader:
         with YoutubeDL(ydl_opts) as ydl:
             # download=True：一次调用同时完成元数据提取与下载，info 字典带 title。
             info = ydl.extract_info(source_url, download=True)
-        if isinstance(info, dict):
-            title = info.get("title")
-            return str(title) if title else None
-        return None
+        if not isinstance(info, dict):
+            return None, {}
+        title = info.get("title")
+        title = str(title) if title else None
+        return title, self._extract_metadata(info)
+
+    @staticmethod
+    def _extract_metadata(info: dict) -> dict[str, Any]:
+        """从 yt-dlp 的 ``info`` 字典中安全提取富元数据。
+
+        只取字符串/数值/列表类型的稳定字段，缺失一律跳过；简介截断到 1500
+        字符并压缩连续空行，标签只留前 15 个，避免把整段 HTML 描述塞进
+        翻译阶段 prompt。
+        """
+        meta: dict[str, Any] = {}
+
+        title = info.get("title")
+        if title:
+            meta["title"] = str(title)
+
+        channel = info.get("channel") or info.get("uploader")
+        if channel:
+            meta["channel"] = str(channel)
+
+        description = info.get("description")
+        if description:
+            text = str(description)[:_DESCRIPTION_LIMIT]
+            # 压缩连续空行：韩综简介常带大段 \n\n，喂给模型纯属浪费 token。
+            text = re.sub(r"\n{3,}", "\n\n", text).strip()
+            if text:
+                meta["description"] = text
+
+        tags = info.get("tags")
+        if isinstance(tags, list):
+            cleaned = [str(tag) for tag in tags[:_TAG_LIMIT] if tag is not None]
+            if cleaned:
+                meta["tags"] = cleaned
+
+        duration = info.get("duration")
+        if duration is not None:
+            try:
+                meta["duration"] = float(duration)
+            except (TypeError, ValueError):
+                pass
+
+        return meta
 
     # ---- ffprobe 解析 ---------------------------------------------------
 
