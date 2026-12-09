@@ -1,9 +1,11 @@
 /**
- * 双语字幕校对台：左侧代理预览流，右侧「韩文原文 / 中文译文」对照表。
+ * 双语字幕校对台：左侧代理预览流（挂载实时字幕），右侧「韩文原文 / 中文译文」对照表。
  *
- * 后端现状（预留接入）：
- * - `GET /api/tasks/{id}/media/proxy` 尚未落地；
- * - `PUT /api/tasks/{id}/subtitles`、`POST /api/tasks/{id}/render` 尚未落地。
+ * 所改即所见：
+ * - 画面字幕直接渲染当前 subtitles（即用户正在编辑的草稿），右侧改一个字，画面同步更新；
+ * - 样式取自二创配方的 subtitle_style（字号 / 主色 / 描边色 / 底部边距），与最终 ASS 烧录一致；
+ * - 点击字幕行、或切到别的字幕的编辑框，视频跳到该条起始处连续播放（不做单句循环）；
+ * - 正在播放的那一条在右侧用柔和边框 + 「播放中」标签标出。
  *
  * 降级策略：
  * - 视频直接交给浏览器请求（`<video src>`），不主动 fetch 探测；
@@ -11,12 +13,20 @@
  * - 保存 / 渲染只调用父组件回调，本组件自身不发起任何请求。
  */
 
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { CircleAlert, Film, LoaderCircle, Save } from "lucide-react";
 
 import { api } from "../api/client";
 import { formatSeconds } from "../lib/format";
-import type { SubtitleItem } from "../types/api";
+import { DEFAULT_SUBTITLE_STYLE } from "../lib/recipe";
+import type { SubtitleItem, SubtitleStyleConfig } from "../types/api";
 import { actionFeedbackClass } from "../types/ui";
 import type { ActionState } from "../types/ui";
 
@@ -33,11 +43,34 @@ export interface SubtitleEditorProps {
   onRender: () => void;
   rendering: boolean;
   renderState: ActionState;
+  /** 二创配方的字幕样式：字号 / 主色 / 描边色 / 底部边距，缺省回退默认样式。 */
+  subtitleStyle?: SubtitleStyleConfig;
 }
 
-/** 字幕表列宽：序号 / 时间 / 韩文 / 中文。 */
+/**
+ * 字幕表列宽：序号 / 时间 / 韩文 / 中文。
+ *
+ * 必须自带 `grid`：`grid-cols-*` 只写 `grid-template-columns`，不写 `display: grid`
+ * 的话整块仍是普通流式布局，四个单元格会挤成一行，序号与时间粘成「000:08.7」。
+ */
 const GRID_COLUMNS =
-  "grid-cols-[44px_148px_minmax(0,1fr)_minmax(0,1.15fr)]";
+  "grid grid-cols-[44px_148px_minmax(0,1fr)_minmax(0,1.15fr)]";
+
+/** 逻辑画布基准宽度（竖屏 1080）：字幕字号按视频显示宽度等比缩放，与成片比例一致。 */
+const LOGICAL_CANVAS_WIDTH = 1080;
+/** 韩文字号相对中文主字号的缩放比，与后端 ASS 编译一致（ko_font_scale）。 */
+const KO_FONT_SCALE = 0.72;
+/**
+ * 叠加层距视频底部的距离：必须让开原生控制条。
+ *
+ * 取舍说明：margin_v 描述的是「竖屏成片画布（1920 高）内字幕距底部的距离」，
+ * 而预览区是横屏代理流本身，没有对应的竖屏画布，无从一一映射；
+ * 若强行按宽度折算，字幕会被顶到画面中上部，反而与成片观感不符。
+ * 因此预览固定贴底，margin_v 的真实效果以成片为准。
+ */
+const OVERLAY_BOTTOM = 48;
+/** seek 落点与字幕起点可能有毫秒级偏差，跳转后短暂保底显示该条。 */
+const JUMP_HOLD_MS = 1200;
 
 export function SubtitleEditor({
   taskId,
@@ -49,26 +82,112 @@ export function SubtitleEditor({
   onRender,
   rendering,
   renderState,
+  subtitleStyle,
 }: SubtitleEditorProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  /** 播放器容器元素：测量显示宽度，字幕字号按此等比缩放。 */
+  const [frameEl, setFrameEl] = useState<HTMLDivElement | null>(null);
+  const [frameWidth, setFrameWidth] = useState(0);
   /** 代理预览流不可用时的降级标记。 */
   const [videoFailed, setVideoFailed] = useState(false);
   /** 当前选中的字幕行 id。 */
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  /** 当前播放命中的字幕行 id。 */
+  const [playingId, setPlayingId] = useState<number | null>(null);
+  /** 画面字幕显示开关，默认开启（便于与原片自带韩字对照）。 */
+  const [overlayOn, setOverlayOn] = useState(true);
+  /** 是否正在播放：只决定要不要跑 requestAnimationFrame 轮询。 */
+  const [isPlaying, setIsPlaying] = useState(false);
 
-  // 切换任务时重置播放器降级态与选中行。
+  /** 精确播放位置放在 ref 里，避免每帧 setState 引发整张表重渲染。 */
+  const currentTimeRef = useRef(0);
+  /** 最新字幕列表的引用，供 rAF 回调读到最新数据。 */
+  const subtitlesRef = useRef(subtitles);
+  subtitlesRef.current = subtitles;
+  /** 跳转保底：seek 真正落定前，画面仍显示目标那一条。 */
+  const jumpHoldRef = useRef<{ id: number; until: number } | null>(null);
+
+  // 切换任务时重置播放器降级态、选中行与播放命中行。
   useEffect(() => {
     setVideoFailed(false);
     setSelectedId(null);
+    setPlayingId(null);
+    currentTimeRef.current = 0;
+    jumpHoldRef.current = null;
   }, [taskId]);
+
+  /** 按播放位置命中字幕：落在 [start, end] 闭区间内的第一条即为当前句。 */
+  const matchPlayingId = useCallback(
+    (time: number, list: SubtitleItem[]): number | null => {
+      for (const item of list) {
+        if (time >= item.start && time <= item.end) return item.id;
+      }
+      return null;
+    },
+    [],
+  );
+
+  /** 同步播放位置到「正在播放」高亮；只在命中行变化时才触发重渲染。 */
+  const syncTime = useCallback(
+    (time: number) => {
+      currentTimeRef.current = time;
+      const hit = matchPlayingId(time, subtitlesRef.current);
+      if (hit !== null) {
+        jumpHoldRef.current = null;
+        setPlayingId((prev) => (prev === hit ? prev : hit));
+        return;
+      }
+      const hold = jumpHoldRef.current;
+      if (hold && Date.now() < hold.until) {
+        setPlayingId((prev) => (prev === hold.id ? prev : hold.id));
+        return;
+      }
+      setPlayingId((prev) => (prev === null ? prev : null));
+    },
+    [matchPlayingId],
+  );
+
+  // 播放中用 rAF 读取 video.currentTime：timeupdate 约 4Hz，字幕会明显滞后于口型。
+  useEffect(() => {
+    if (!isPlaying) return;
+    let raf = 0;
+    const tick = () => {
+      const video = videoRef.current;
+      if (video) syncTime(video.currentTime);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [isPlaying, syncTime]);
+
+  // 容器宽度变化时重算字幕字号（预览区随窗口伸缩）。
+  useEffect(() => {
+    if (!frameEl) return;
+    const apply = (width: number) => setFrameWidth(width);
+    apply(frameEl.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0];
+      if (rect) apply(rect.contentRect.width);
+    });
+    observer.observe(frameEl);
+    return () => observer.disconnect();
+  }, [frameEl]);
+
+  // 首帧先量一次宽度，避免字幕字号从 0 跳到目标值。
+  useLayoutEffect(() => {
+    if (!frameEl) return;
+    setFrameWidth(frameEl.getBoundingClientRect().width);
+  }, [frameEl]);
 
   // 总时长取最后一条字幕的结束时间。
   const totalDuration = subtitles.length > 0 ? subtitles[subtitles.length - 1].end : 0;
   const hasSubtitles = subtitles.length > 0;
 
-  /** 点击字幕：定位到该条起始时间并尝试播放。 */
-  const handleSelect = (item: SubtitleItem) => {
-    setSelectedId(item.id);
+  /** 跳转到字幕起点并连续播放（不做单句循环）。 */
+  const jumpTo = useCallback((item: SubtitleItem) => {
+    // seek 真正落定前保持显示目标字幕，避免刚跳转就闪成上一句。
+    jumpHoldRef.current = { id: item.id, until: Date.now() + JUMP_HOLD_MS };
+    setPlayingId(item.id);
     const video = videoRef.current;
     if (!video) return;
     video.currentTime = item.start;
@@ -78,13 +197,68 @@ export function SubtitleEditor({
     } catch {
       /* 播放失败不影响字幕校对，静默忽略 */
     }
-  };
+  }, []);
+
+  /** 点击字幕：定位到该条起始时间并播放。 */
+  const handleSelect = useCallback(
+    (item: SubtitleItem) => {
+      setSelectedId(item.id);
+      jumpTo(item);
+    },
+    [jumpTo],
+  );
+
+  /** 切到别的字幕的编辑框时同步跳转；已在当前行编辑则不打断播放。 */
+  const handleZhFocus = useCallback(
+    (item: SubtitleItem) => {
+      if (selectedId === item.id) return;
+      setSelectedId(item.id);
+      jumpTo(item);
+    },
+    [selectedId, jumpTo],
+  );
 
   /** 编辑中文译文：按 id 替换单条。 */
   const handleZhChange = (item: SubtitleItem, value: string) => {
     onSubtitlesChange(
       subtitles.map((s) => (s.id === item.id ? { ...s, zh: value } : s)),
     );
+  };
+
+  // 样式与字号：与成片 ASS 编译保持同一套参数。
+  const style = useMemo(
+    () => ({ ...DEFAULT_SUBTITLE_STYLE, ...subtitleStyle }),
+    [subtitleStyle],
+  );
+  const scale = frameWidth > 0 ? frameWidth / LOGICAL_CANVAS_WIDTH : 0;
+  const zhFontSize = Math.max(12, Math.round(style.font_size * scale));
+  const koFontSize = Math.max(
+    10,
+    Math.round(style.font_size * KO_FONT_SCALE * scale),
+  );
+  const strokeWidth = Math.max(1, Math.round(zhFontSize * 0.08));
+  const overlayBottom = OVERLAY_BOTTOM;
+
+  /** 当前命中字幕：画面叠加层与右侧高亮共用同一份数据。 */
+  const activeSubtitle = useMemo(() => {
+    if (playingId === null) return null;
+    return subtitles.find((item) => item.id === playingId) ?? null;
+  }, [subtitles, playingId]);
+
+  /** 译文缺失时回退韩文原文，与后端 ASS 编译行为一致。 */
+  const overlayText = activeSubtitle ? activeSubtitle.zh || activeSubtitle.ko : "";
+  const showKo =
+    Boolean(activeSubtitle?.zh) &&
+    style.mode === "bilingual_zh_ko" &&
+    Boolean(activeSubtitle?.ko);
+
+  /** 描边 + 投影：亮画面压得住，暗画面也不糊。 */
+  const outlineText = {
+    WebkitTextStroke: `${strokeWidth}px ${style.outline_color}`,
+    textShadow: `0 ${Math.max(1, Math.round(strokeWidth * 0.8))}px ${Math.max(
+      2,
+      strokeWidth * 2,
+    )}px rgba(0,0,0,0.6)`,
   };
 
   return (
@@ -98,7 +272,7 @@ export function SubtitleEditor({
       </header>
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
-        {/* ---- 左：代理预览流 ---- */}
+        {/* ---- 左：代理预览流 + 实时挂载字幕 ---- */}
         <div className="min-w-0">
           {videoFailed ? (
             <div className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-6 py-16 text-center">
@@ -113,16 +287,82 @@ export function SubtitleEditor({
               </p>
             </div>
           ) : (
-            <video
-              ref={videoRef}
-              controls
-              preload="metadata"
-              className="w-full rounded-lg bg-black"
-              src={api.proxyStreamUrl(taskId)}
-              onError={() => setVideoFailed(true)}
-            />
+            <div
+              ref={setFrameEl}
+              className="relative overflow-hidden rounded-lg bg-black"
+            >
+              <video
+                ref={videoRef}
+                controls
+                preload="metadata"
+                className="w-full"
+                src={api.proxyStreamUrl(taskId)}
+                onError={() => setVideoFailed(true)}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onEnded={() => setIsPlaying(false)}
+                onTimeUpdate={(event) =>
+                  syncTime(event.currentTarget.currentTime)
+                }
+                onSeeked={(event) =>
+                  syncTime(event.currentTarget.currentTime)
+                }
+              />
+              {overlayOn && activeSubtitle ? (
+                <div
+                  className="pointer-events-none absolute inset-x-0 z-10 flex flex-col items-center px-3 select-none"
+                  style={{ bottom: overlayBottom }}
+                >
+                  <div className="rounded-md bg-black/45 px-2 py-1 text-center">
+                    <p
+                      className="m-0 font-bold leading-tight"
+                      style={{
+                        fontSize: zhFontSize,
+                        color: style.primary_color,
+                        ...outlineText,
+                      }}
+                    >
+                      {overlayText}
+                    </p>
+                    {showKo ? (
+                      <p
+                        className="m-0 mt-0.5 font-semibold leading-tight"
+                        style={{
+                          fontSize: koFontSize,
+                          color: style.primary_color,
+                          ...outlineText,
+                        }}
+                      >
+                        {activeSubtitle?.ko}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </div>
           )}
-          <p className="mt-2 text-xs text-zinc-500">点击字幕可跳转听音</p>
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <p className="text-xs text-zinc-500">点击字幕可跳转听音</p>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-zinc-400">画面字幕显示</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={overlayOn}
+                aria-label="画面字幕显示"
+                onClick={() => setOverlayOn((prev) => !prev)}
+                className={`relative h-5 w-9 shrink-0 rounded-full transition ${
+                  overlayOn ? "bg-brand-300" : "bg-zinc-700"
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${
+                    overlayOn ? "left-[18px]" : "left-0.5"
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* ---- 右：字幕对照表 ---- */}
@@ -147,21 +387,32 @@ export function SubtitleEditor({
                 ) : (
                   subtitles.map((item) => {
                     const active = selectedId === item.id;
+                    const playing = playingId === item.id;
                     return (
                       <div
                         key={item.id}
                         onClick={() => handleSelect(item)}
+                        aria-current={playing ? "true" : undefined}
                         className={`${GRID_COLUMNS} cursor-pointer items-start gap-2 border-b border-zinc-800/60 border-l-2 px-3 py-2 text-sm transition ${
                           active
                             ? "border-l-brand-300 bg-brand-300/10"
-                            : "border-l-transparent hover:bg-zinc-900/50"
+                            : playing
+                              ? "border-l-sky-400/70 bg-sky-400/5"
+                              : "border-l-transparent hover:bg-zinc-900/50"
                         }`}
                       >
                         <span className="font-mono text-xs text-zinc-500">
                           {item.id}
                         </span>
-                        <span className="font-mono text-xs text-zinc-400">
-                          {formatSeconds(item.start)} ~ {formatSeconds(item.end)}
+                        <span className="flex flex-col gap-1">
+                          <span className="font-mono text-xs text-zinc-400">
+                            {formatSeconds(item.start)} ~ {formatSeconds(item.end)}
+                          </span>
+                          {playing ? (
+                            <span className="w-fit rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium leading-none text-sky-200">
+                              播放中
+                            </span>
+                          ) : null}
                         </span>
                         <p className="whitespace-pre-wrap break-words text-zinc-200">
                           {item.ko}
@@ -171,7 +422,7 @@ export function SubtitleEditor({
                           rows={2}
                           spellCheck={false}
                           onClick={(event) => event.stopPropagation()}
-                          onFocus={() => setSelectedId(item.id)}
+                          onFocus={() => handleZhFocus(item)}
                           onChange={(event) =>
                             handleZhChange(item, event.target.value)
                           }

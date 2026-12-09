@@ -126,6 +126,7 @@ export function TaskDetail({
             onRender={actions.render.run}
             rendering={actions.render.pending}
             renderState={actions.render.state}
+            subtitleStyle={recipe.subtitle_style}
           />
         ) : null}
 
