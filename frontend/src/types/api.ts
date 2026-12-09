@@ -1,0 +1,183 @@
+/**
+ * 与后端 `backend/app/schemas.py` 一一对应的强类型镜像。
+ *
+ * 契约来源冻结：backend/app/schemas.py
+ * - TaskStatus（9 态）            → TaskStatus
+ * - EventType（6 类 SSE 事件）     → TaskEventType
+ * - SubtitleItem                  → SubtitleItem
+ * - FrameConfig                   → FrameConfig
+ * - EffectsConfig                 → EffectsConfig
+ * - SubtitleStyleConfig           → SubtitleStyleConfig
+ * - RemixRecipe                   → RemixRecipe
+ * - TaskCreate / TaskResponse     → TaskCreate / TaskResponse
+ * - TaskEvent（seq=-1 为实时帧）   → TaskEvent
+ *
+ * 本文件是前端唯一的后端契约入口，任何组件都不得自行声明同义结构。
+ */
+
+/** 任务生命周期九态（与 schemas.TaskStatus 完全一致）。 */
+export type TaskStatus =
+  | "QUEUED"
+  | "DOWNLOADING"
+  | "AUDIO_PROCESSING"
+  | "TRANSCRIBING"
+  | "TRANSLATING"
+  | "AWAITING_REVIEW"
+  | "RENDERING"
+  | "COMPLETED"
+  | "FAILED";
+
+/** SSE 事件类别（与 schemas.EventType 完全一致）。 */
+export type TaskEventType =
+  | "stage_change"
+  | "progress"
+  | "log"
+  | "error"
+  | "completed"
+  | "failed";
+
+export type OutputPreset = "portrait_1080p" | "landscape_1080p";
+export type FrameStyle = "blur_bg" | "solid_bg" | "none";
+export type ColorPreset = "none" | "vivid" | "warm";
+export type SubtitleMode = "bilingual_zh_ko" | "zh_only";
+
+export interface SubtitleItem {
+  id: number;
+  start: number;
+  end: number;
+  ko: string;
+  zh: string;
+}
+
+export interface FrameConfig {
+  /** blur_bg 模糊 / solid_bg 纯色 / none 无 */
+  style: FrameStyle;
+  /** 十六进制颜色，如 "#111111" */
+  bg_color: string;
+  top_title_text: string;
+  top_title_color: string;
+  watermark_text: string;
+}
+
+export interface EffectsConfig {
+  mirror: boolean;
+  /** 0.8 ~ 1.5 */
+  speed: number;
+  color_preset: ColorPreset;
+  progress_bar: boolean;
+  /** 0.0 ~ 1.0 */
+  bgm_volume: number;
+}
+
+export interface SubtitleStyleConfig {
+  mode: SubtitleMode;
+  /** 20 ~ 120 */
+  font_size: number;
+  primary_color: string;
+  outline_color: string;
+  /** 底部垂直边距 0 ~ 500 */
+  margin_v: number;
+}
+
+export interface RemixRecipe {
+  output_preset: OutputPreset;
+  frame: FrameConfig;
+  effects: EffectsConfig;
+  subtitle_style: SubtitleStyleConfig;
+}
+
+export interface TaskCreate {
+  source_url: string;
+  cookies_path?: string | null;
+  output_preset: OutputPreset;
+  auto_pipeline: boolean;
+  demucs_enabled: boolean;
+  glossary: Record<string, string>;
+}
+
+/** SSE 单帧载荷。`seq === -1` 是不落盘的实时进度帧。 */
+export interface TaskEvent {
+  seq: number;
+  task_id: string;
+  type: TaskEventType;
+  message: string;
+  data: Record<string, unknown>;
+  created_at?: string;
+}
+
+export interface TaskResponse {
+  id: string;
+  source_url: string;
+  title: string | null;
+  status: TaskStatus;
+  /** 0 ~ 100，当前阶段进度 */
+  progress: number;
+  current_stage: TaskStatus | null;
+  completed_stages: TaskStatus[];
+  auto_pipeline: boolean;
+  demucs_enabled: boolean;
+  glossary: Record<string, string>;
+  workdir: string | null;
+  source_path: string | null;
+  proxy_path: string | null;
+  output_path: string | null;
+  media_info: Record<string, unknown>;
+  subtitles: SubtitleItem[];
+  recipe: RemixRecipe | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** GET /api/system/capabilities 返回结构。 */
+export interface ToolCapability {
+  available: boolean;
+  path: string | null;
+}
+
+export interface OllamaCapability {
+  online: boolean;
+  models: (string | null)[];
+  error?: string | null;
+}
+
+export interface DiskCapability {
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+}
+
+export interface Capabilities {
+  ffmpeg: ToolCapability;
+  ffprobe: ToolCapability;
+  h264_videotoolbox: boolean;
+  yt_dlp: boolean;
+  mlx_whisper: boolean;
+  ollama: OllamaCapability;
+  disk: DiskCapability;
+}
+
+/** DELETE /api/tasks/{id}/cache 返回结构。 */
+export interface CacheClearResult {
+  task_id: string;
+  removed: string[];
+  freed_bytes: number;
+  kept: string;
+}
+
+/** 流水线规范推进顺序（与 schemas.PIPELINE_STAGES 一致，下载是首阶段）。 */
+export const PIPELINE_STAGES: readonly TaskStatus[] = [
+  "DOWNLOADING",
+  "AUDIO_PROCESSING",
+  "TRANSCRIBING",
+  "TRANSLATING",
+  "AWAITING_REVIEW",
+  "RENDERING",
+  "COMPLETED",
+] as const;
+
+/** 终态（与 schemas.TERMINAL_STATUSES 一致）。 */
+export const TERMINAL_STATUSES: readonly TaskStatus[] = ["COMPLETED", "FAILED"] as const;
+
+export const isTerminalStatus = (status: TaskStatus): boolean =>
+  TERMINAL_STATUSES.includes(status);

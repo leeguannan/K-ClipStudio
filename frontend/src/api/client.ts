@@ -1,0 +1,143 @@
+/**
+ * 后端 API 客户端。所有请求走 Vite 代理的同源 `/api` 前缀。
+ *
+ * 端点归属（backend/app/main.py 已实现 vs 提示词预留）：
+ *   已实现：GET/POST /api/tasks、GET /api/tasks/{id}、GET /api/tasks/{id}/events、
+ *           POST /api/tasks/{id}/retry、DELETE /api/tasks/{id}/cache、
+ *           GET /api/system/capabilities
+ *   预留：PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
+ *         POST /api/tasks/{id}/render、GET /api/tasks/{id}/media/proxy、
+ *         GET /api/tasks/{id}/download
+ * 预留端点在后端模块落地前会返回 404，调用方须据 ApiError.status 优雅降级。
+ */
+
+import type {
+  CacheClearResult,
+  Capabilities,
+  RemixRecipe,
+  SubtitleItem,
+  TaskCreate,
+  TaskResponse,
+} from "../types/api";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+
+  /** 后端模块尚未落地时给出的可读提示。 */
+  get isNotImplemented(): boolean {
+    return this.status === 404 || this.status === 405;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...init?.headers,
+      },
+    });
+  } catch (cause) {
+    throw new ApiError(0, `无法连接后端服务：${(cause as Error).message}`);
+  }
+
+  if (!response.ok) {
+    throw new ApiError(response.status, await extractDetail(response));
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+async function extractDetail(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as { detail?: unknown };
+    if (typeof body.detail === "string") return body.detail;
+    if (body.detail) return JSON.stringify(body.detail);
+  } catch {
+    /* 非 JSON 错误体，走状态码兜底 */
+  }
+  return `请求失败（HTTP ${response.status}）`;
+}
+
+export const api = {
+  // ---- 任务生命周期 -----------------------------------------------------
+
+  listTasks(): Promise<TaskResponse[]> {
+    return request<TaskResponse[]>("/tasks");
+  },
+
+  getTask(taskId: string): Promise<TaskResponse> {
+    return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}`);
+  },
+
+  createTask(body: TaskCreate): Promise<TaskResponse> {
+    return request<TaskResponse>("/tasks", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  retryTask(taskId: string): Promise<TaskResponse> {
+    return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/retry`, {
+      method: "POST",
+    });
+  },
+
+  clearCache(taskId: string): Promise<CacheClearResult> {
+    return request<CacheClearResult>(`/tasks/${encodeURIComponent(taskId)}/cache`, {
+      method: "DELETE",
+    });
+  },
+
+  // ---- 系统能力 ---------------------------------------------------------
+
+  getCapabilities(): Promise<Capabilities> {
+    return request<Capabilities>("/system/capabilities");
+  },
+
+  // ---- 预留端点（后端对应模块落地后即可用）------------------------------
+
+  saveRecipe(taskId: string, recipe: RemixRecipe): Promise<TaskResponse> {
+    return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/recipe`, {
+      method: "PUT",
+      body: JSON.stringify(recipe),
+    });
+  },
+
+  saveSubtitles(taskId: string, subtitles: SubtitleItem[]): Promise<TaskResponse> {
+    return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/subtitles`, {
+      method: "PUT",
+      body: JSON.stringify({ subtitles }),
+    });
+  },
+
+  renderTask(taskId: string): Promise<TaskResponse> {
+    return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/render`, {
+      method: "POST",
+    });
+  },
+
+  /** 代理预览流地址，供 <video> 直接消费。 */
+  proxyStreamUrl(taskId: string): string {
+    return `/api/tasks/${encodeURIComponent(taskId)}/media/proxy`;
+  },
+
+  /** 1080p 成片地址：在线预览与下载共用。 */
+  downloadUrl(taskId: string): string {
+    return `/api/tasks/${encodeURIComponent(taskId)}/download`;
+  },
+};
