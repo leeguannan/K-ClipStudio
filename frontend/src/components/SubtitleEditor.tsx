@@ -7,7 +7,11 @@
  * - 点击字幕行、或切到别的字幕的编辑框，视频跳到该条起始处连续播放（不做单句循环）；
  * - 正在播放的那一条在右侧用柔和边框 + 「播放中」标签标出；
  * - 「时间」列可直接改起止时间：± 按钮微调、直接输入时间码、或「设为此刻」取当前播放位置；
- *   起止时间被改动后，画面叠加层按新的时间轴重新命中（暂停态同样立即生效）。
+ *   起止时间被改动后，画面叠加层按新的时间轴重新命中（暂停态同样立即生效）；
+ * - 「+ 新增字幕」展开内联录入卡片（不用弹窗，免得盖住左侧画面）：
+ *   可补写缺失台词、片名与屏幕花字；韩文可留空，纯中文条目也能落表；
+ * - 韩文原文与中文译文两列都可编辑；每行序号下方可删除单条。
+ *   增删后 id 统一重排为 0..n，保证「按 id 定位行」不错位。
  *
  * 降级策略：
  * - 视频直接交给浏览器请求（`<video src>`），不主动 fetch 探测；
@@ -25,7 +29,15 @@ import {
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { CircleAlert, Film, LoaderCircle, LocateFixed, Save } from "lucide-react";
+import {
+  CircleAlert,
+  Film,
+  LoaderCircle,
+  LocateFixed,
+  Plus,
+  Save,
+  Trash2,
+} from "lucide-react";
 
 import { api } from "../api/client";
 import { formatSeconds, parseTimecode, roundTenth } from "../lib/format";
@@ -82,6 +94,73 @@ const JUMP_HOLD_MS = 1200;
  * 这里给每条留 0.1 秒的最小呼吸空间。
  */
 const MIN_SUBTITLE_DURATION = 0.1;
+
+/**
+ * 重新编号：字幕 id 必须严格从 0 连续递增。
+ *
+ * 人工新增 / 删除条目后，id 会与列表位置脱节；而前端按 id 定位行、
+ * 后端 Schema 只校验 `id >= 0`，重复或跳号会让编辑与删除打错行。
+ */
+function reindexSubtitles(items: SubtitleItem[]): SubtitleItem[] {
+  return items.map((item, index) =>
+    item.id === index ? item : { ...item, id: index },
+  );
+}
+
+/**
+ * 时间修改的唯一裁决规则。
+ *
+ * 表格内微调与「新增字幕」表单共用同一套约束，避免两份规则写岔：
+ * - 下限 0；视频总时长有效时上限为该时长；
+ * - 改 start 且为微调（nudge）：不许顶穿当前结束时间；
+ * - 改 start 且为直接设定（direct）：若越过结束时间太多，保留原时长顺延 end；
+ * - 改 end：不得早于 start + 最小长，也不得超过总时长。
+ */
+function resolveTimeChange(
+  current: { start: number; end: number },
+  field: "start" | "end",
+  rawSeconds: number,
+  mode: "nudge" | "direct",
+  maxTime: number | null,
+): { start: number; end: number } {
+  let nextStart = current.start;
+  let nextEnd = current.end;
+
+  if (field === "start") {
+    let target = Math.max(0, roundTenth(rawSeconds));
+    if (maxTime !== null) target = Math.min(target, maxTime);
+    if (mode === "nudge") {
+      // 微调只挪起点：顶到结束时间之前就停，至少留出最小时长。
+      const cap =
+        current.end < MIN_SUBTITLE_DURATION
+          ? current.end
+          : roundTenth(Math.max(0, current.end - MIN_SUBTITLE_DURATION));
+      nextStart = Math.min(target, cap);
+    } else if (target <= roundTenth(current.end - MIN_SUBTITLE_DURATION)) {
+      // 仍在结束时间之内：只改起点。
+      nextStart = target;
+    } else {
+      // 整句后移：保留原时长（至少 0.5 秒），顺延结束时间。
+      const preserved = Math.max(0.5, roundTenth(current.end - current.start));
+      let end = roundTenth(target + preserved);
+      if (maxTime !== null) end = Math.min(end, maxTime);
+      nextStart = target;
+      nextEnd = Math.max(end, nextStart);
+    }
+  } else {
+    // 结束时间：不得早于起点 + 最小时长，也不得超过总时长。
+    let target = Math.max(
+      roundTenth(current.start + MIN_SUBTITLE_DURATION),
+      roundTenth(rawSeconds),
+    );
+    if (maxTime !== null && maxTime >= current.start) {
+      target = Math.min(target, maxTime);
+    }
+    nextEnd = Math.max(target, current.start);
+  }
+
+  return { start: nextStart, end: nextEnd };
+}
 
 /**
  * 单个时间点的微调行：`起` / `止` 各一行。
@@ -220,6 +299,142 @@ function TimeAdjustRow({
   );
 }
 
+/**
+ * 新增字幕的内联录入卡片。
+ *
+ * 刻意不用 Modal：校对台左侧就是视频预览，弹窗会把画面盖住，
+ * 而新增字幕（片名 / 花字 / 缺失台词）恰恰要「看着画面找时间点」。
+ * 卡片展开在字幕表上方，紧贴表格，用户视线不必来回跳。
+ */
+function NewSubtitleForm({
+  getCurrentTime,
+  getDuration,
+  onCancel,
+  onSubmit,
+}: {
+  /** 取当前播放位置（秒）；视频未就绪返回 null。 */
+  getCurrentTime: () => number | null;
+  /** 取视频总时长（秒）；元数据未就绪返回 null。 */
+  getDuration: () => number | null;
+  onCancel: () => void;
+  onSubmit: (draft: { start: number; end: number; ko: string; zh: string }) => void;
+}) {
+  /** 打开瞬间的默认起点：当前播放位置（视频未就绪时回退 0）。 */
+  const [start, setStart] = useState(() => {
+    const current = getCurrentTime();
+    return Math.max(0, current === null ? 0 : roundTenth(current));
+  });
+  /** 默认终点：起点 + 3 秒；已知总时长时钳位，但至少留出最小时长。 */
+  const [end, setEnd] = useState(() => {
+    const current = getCurrentTime();
+    const base = Math.max(0, current === null ? 0 : roundTenth(current));
+    const candidate = roundTenth(base + 3);
+    const duration = getDuration();
+    if (duration === null) return candidate;
+    return Math.max(
+      roundTenth(base + MIN_SUBTITLE_DURATION),
+      Math.min(candidate, roundTenth(duration)),
+    );
+  });
+  const [ko, setKo] = useState("");
+  const [zh, setZh] = useState("");
+
+  /** 时间上限：视频总时长；未知时不限。 */
+  const maxTime = (() => {
+    const duration = getDuration();
+    return duration === null ? null : roundTenth(duration);
+  })();
+
+  /** 复用与表格内一致的裁决规则。 */
+  const applyField = (
+    field: "start" | "end",
+    seconds: number,
+    mode: "nudge" | "direct",
+  ): number => {
+    const next = resolveTimeChange({ start, end }, field, seconds, mode, maxTime);
+    setStart(next.start);
+    setEnd(next.end);
+    return field === "start" ? next.start : next.end;
+  };
+
+  /** 「设为此刻」：抓当前播放位置写入起止时间。 */
+  const setNow = (field: "start" | "end"): number | null => {
+    const current = getCurrentTime();
+    if (current === null) return null;
+    return applyField(field, roundTenth(current), "direct");
+  };
+
+  /** 韩文与中文至少填一项，纯空白提交没有意义。 */
+  const canSubmit = ko.trim().length > 0 || zh.trim().length > 0;
+
+  return (
+    <div className="mb-2 rounded-lg border border-brand-400/40 bg-zinc-900/80 p-3">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <p className="text-xs font-medium text-zinc-200">
+          新增字幕（片名 / 花字 / 缺失台词）
+        </p>
+        <button
+          type="button"
+          onClick={onCancel}
+          title="取消新增"
+          className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+        >
+          取消
+        </button>
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-4">
+          <TimeAdjustRow
+            label="起"
+            value={start}
+            onApply={(seconds, mode) => applyField("start", seconds, mode)}
+            onSetNow={() => setNow("start")}
+          />
+          <TimeAdjustRow
+            label="止"
+            value={end}
+            onApply={(seconds, mode) => applyField("end", seconds, mode)}
+            onSetNow={() => setNow("end")}
+          />
+        </div>
+
+        <textarea
+          value={ko}
+          onChange={(event) => setKo(event.target.value)}
+          rows={2}
+          spellCheck={false}
+          placeholder="可选：韩文原文或屏幕花字（纯中文片名可留空）"
+          className="studio-input resize-y"
+        />
+        <textarea
+          value={zh}
+          onChange={(event) => setZh(event.target.value)}
+          rows={2}
+          spellCheck={false}
+          placeholder="中文内容（如片名、花字说明或台词译文）"
+          className="studio-input resize-y"
+        />
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="studio-btn-primary"
+            disabled={!canSubmit}
+            onClick={() => onSubmit({ start, end, ko, zh })}
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            插入字幕表
+          </button>
+          {canSubmit ? null : (
+            <p className="text-[11px] text-zinc-500">韩文与中文至少填写一项</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SubtitleEditor({
   taskId,
   subtitles,
@@ -246,6 +461,8 @@ export function SubtitleEditor({
   const [overlayOn, setOverlayOn] = useState(true);
   /** 是否正在播放：只决定要不要跑 requestAnimationFrame 轮询。 */
   const [isPlaying, setIsPlaying] = useState(false);
+  /** 是否展开「新增字幕」内联录入卡片。 */
+  const [addingSubtitle, setAddingSubtitle] = useState(false);
 
   /** 精确播放位置放在 ref 里，避免每帧 setState 引发整张表重渲染。 */
   const currentTimeRef = useRef(0);
@@ -362,7 +579,7 @@ export function SubtitleEditor({
   );
 
   /** 切到别的字幕的编辑框时同步跳转；已在当前行编辑则不打断播放。 */
-  const handleZhFocus = useCallback(
+  const handleEditorFocus = useCallback(
     (item: SubtitleItem) => {
       if (selectedId === item.id) return;
       setSelectedId(item.id);
@@ -378,14 +595,18 @@ export function SubtitleEditor({
     );
   };
 
+  /** 编辑韩文原文：按 id 替换单条，允许留空（纯中文片名 / 花字条目）。 */
+  const handleKoChange = (item: SubtitleItem, value: string) => {
+    onSubtitlesChange(
+      subtitles.map((s) => (s.id === item.id ? { ...s, ko: value } : s)),
+    );
+  };
+
   /**
    * 统一的时间修改入口：± 按钮、直接输入时间码、「设为此刻」最终都落在这里。
    *
-   * 约束（后端只校验 `start >= 0` 且 `end >= start`，这里再兜一层）：
-   * - 下限 0；视频总时长有效时上限为该时长；
-   * - 改 start 且为微调（nudge）：不许顶穿当前结束时间；
-   * - 改 start 且为直接设定（direct）：若越过结束时间太多，保留原时长顺延 end；
-   * - 改 end：不得早于 start + 最小长，也不得超过总时长。
+   * 约束全部下沉到 `resolveTimeChange`（与「新增字幕」表单共用），
+   * 这里只负责把裁决结果写回草稿。
    *
    * @returns 实际生效的时间值，供输入框回显。
    */
@@ -403,50 +624,16 @@ export function SubtitleEditor({
         duration > 0;
       const maxTime = hasDuration ? roundTenth(duration) : null;
 
-      let nextStart = item.start;
-      let nextEnd = item.end;
+      const next = resolveTimeChange(item, field, rawSeconds, mode, maxTime);
 
-      if (field === "start") {
-        let target = Math.max(0, roundTenth(rawSeconds));
-        if (maxTime !== null) target = Math.min(target, maxTime);
-        if (mode === "nudge") {
-          // 微调只挪起点：顶到结束时间之前就停，至少留出最小时长。
-          const cap =
-            item.end < MIN_SUBTITLE_DURATION
-              ? item.end
-              : roundTenth(Math.max(0, item.end - MIN_SUBTITLE_DURATION));
-          nextStart = Math.min(target, cap);
-        } else if (target <= roundTenth(item.end - MIN_SUBTITLE_DURATION)) {
-          // 仍在结束时间之内：只改起点。
-          nextStart = target;
-        } else {
-          // 整句后移：保留原时长（至少 0.5 秒），顺延结束时间。
-          const preserved = Math.max(0.5, roundTenth(item.end - item.start));
-          let end = roundTenth(target + preserved);
-          if (maxTime !== null) end = Math.min(end, maxTime);
-          nextStart = target;
-          nextEnd = Math.max(end, nextStart);
-        }
-      } else {
-        // 结束时间：不得早于起点 + 最小时长，也不得超过总时长。
-        let target = Math.max(
-          roundTenth(item.start + MIN_SUBTITLE_DURATION),
-          roundTenth(rawSeconds),
-        );
-        if (maxTime !== null && maxTime >= item.start) {
-          target = Math.min(target, maxTime);
-        }
-        nextEnd = Math.max(target, item.start);
-      }
-
-      if (nextStart !== item.start || nextEnd !== item.end) {
+      if (next.start !== item.start || next.end !== item.end) {
         onSubtitlesChange(
           subtitles.map((s) =>
-            s.id === item.id ? { ...s, start: nextStart, end: nextEnd } : s,
+            s.id === item.id ? { ...s, start: next.start, end: next.end } : s,
           ),
         );
       }
-      return field === "start" ? nextStart : nextEnd;
+      return field === "start" ? next.start : next.end;
     },
     [onSubtitlesChange, subtitles],
   );
@@ -461,6 +648,66 @@ export function SubtitleEditor({
       return handleTimeChange(item, field, roundTenth(current), "direct");
     },
     [handleTimeChange],
+  );
+
+  /** 取当前播放位置（秒）；视频未就绪返回 null。 */
+  const getCurrentTime = useCallback((): number | null => {
+    const video = videoRef.current;
+    if (!video) return null;
+    const current = video.currentTime;
+    return Number.isFinite(current) ? current : null;
+  }, []);
+
+  /** 取视频总时长（秒）；元数据未就绪返回 null。 */
+  const getDuration = useCallback((): number | null => {
+    const video = videoRef.current;
+    if (!video) return null;
+    const duration = video.duration;
+    return typeof duration === "number" &&
+      Number.isFinite(duration) &&
+      duration > 0
+      ? duration
+      : null;
+  }, []);
+
+  /**
+   * 插入新字幕：按时间顺序落位，并重排 id 为 0..n。
+   *
+   * 只有「新增」会重排——平时微调表格内某行的起止时间不重排，
+   * 否则用户正点着 `+0.1s` 时整行会突然跳走。
+   */
+  const handleInsertSubtitle = useCallback(
+    (draft: { start: number; end: number; ko: string; zh: string }) => {
+      const ko = draft.ko.trim();
+      const zh = draft.zh.trim();
+      if (!ko && !zh) return;
+      const start = Math.max(0, roundTenth(draft.start));
+      const end = Math.max(
+        roundTenth(draft.end),
+        roundTenth(start + MIN_SUBTITLE_DURATION),
+      );
+      const entry: SubtitleItem = { id: -1, start, end, ko, zh };
+      const merged = [...subtitles, entry].sort(
+        (a, b) => a.start - b.start || a.end - b.end,
+      );
+      const index = merged.indexOf(entry);
+      onSubtitlesChange(reindexSubtitles(merged));
+      setSelectedId(index);
+      setAddingSubtitle(false);
+    },
+    [onSubtitlesChange, subtitles],
+  );
+
+  /** 删除单条字幕并重排 id；删掉的是当前选中行时清空选中态。 */
+  const handleDeleteSubtitle = useCallback(
+    (item: SubtitleItem) => {
+      const next = reindexSubtitles(
+        subtitles.filter((s) => s.id !== item.id),
+      );
+      onSubtitlesChange(next);
+      if (selectedId === item.id) setSelectedId(null);
+    },
+    [onSubtitlesChange, selectedId, subtitles],
   );
 
   // 样式与字号：与成片 ASS 编译保持同一套参数。
@@ -506,6 +753,16 @@ export function SubtitleEditor({
         <div className="flex items-center gap-3 text-xs text-zinc-400">
           <span>{subtitles.length} 条字幕</span>
           <span>总时长 {formatSeconds(totalDuration)}</span>
+          <button
+            type="button"
+            onClick={() => setAddingSubtitle((prev) => !prev)}
+            aria-expanded={addingSubtitle}
+            title="手动新增一条字幕（片名 / 花字 / 缺失台词）"
+            className="studio-btn px-2 py-1 text-xs"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            新增字幕
+          </button>
         </div>
       </header>
 
@@ -605,6 +862,14 @@ export function SubtitleEditor({
 
         {/* ---- 右：字幕对照表 ---- */}
         <div className="min-w-0">
+          {addingSubtitle ? (
+            <NewSubtitleForm
+              getCurrentTime={getCurrentTime}
+              getDuration={getDuration}
+              onCancel={() => setAddingSubtitle(false)}
+              onSubmit={handleInsertSubtitle}
+            />
+          ) : null}
           <div className="overflow-x-auto rounded-lg border border-zinc-800">
             <div className="min-w-[500px]">
               {/* 纵向滚动区：表头 sticky 依赖其为滚动容器的直接子元素 */}
@@ -639,8 +904,22 @@ export function SubtitleEditor({
                               : "border-l-transparent hover:bg-zinc-900/50"
                         }`}
                       >
-                        <span className="font-mono text-xs text-zinc-500">
-                          {item.id}
+                        <span className="flex flex-col items-center gap-1">
+                          <span className="font-mono text-xs text-zinc-500">
+                            {item.id}
+                          </span>
+                          <button
+                            type="button"
+                            title="删除此条字幕"
+                            aria-label={`删除第 ${item.id} 条字幕`}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              handleDeleteSubtitle(item);
+                            }}
+                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-zinc-600 transition hover:bg-rose-500/10 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          </button>
                         </span>
                         <span className="flex flex-col gap-1">
                           <TimeAdjustRow
@@ -670,15 +949,24 @@ export function SubtitleEditor({
                             </span>
                           ) : null}
                         </span>
-                        <p className="whitespace-pre-wrap break-words text-zinc-200">
-                          {item.ko}
-                        </p>
+                        <textarea
+                          value={item.ko}
+                          rows={2}
+                          spellCheck={false}
+                          onClick={(event) => event.stopPropagation()}
+                          onFocus={() => handleEditorFocus(item)}
+                          onChange={(event) =>
+                            handleKoChange(item, event.target.value)
+                          }
+                          placeholder="（纯中文可留空）"
+                          className="w-full resize-y rounded-md border border-zinc-700 bg-zinc-950/70 px-2 py-1 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-600 focus:border-brand-400"
+                        />
                         <textarea
                           value={item.zh}
                           rows={2}
                           spellCheck={false}
                           onClick={(event) => event.stopPropagation()}
-                          onFocus={() => handleZhFocus(item)}
+                          onFocus={() => handleEditorFocus(item)}
                           onChange={(event) =>
                             handleZhChange(item, event.target.value)
                           }

@@ -145,7 +145,10 @@ class ASSBuilder:
             )
         ]
         ko_size = self._ko_font_size(style.font_size)
-        for item in items:
+        # 人工调整时间或插入条目后，调用方传入的顺序未必按时间排列；
+        # ASS 事件行按时间正序输出才与成片逐条对齐（不修改调用方传入的列表）。
+        ordered = sorted(items, key=lambda it: (it.start, it.end, it.id))
+        for item in ordered:
             text = self._build_dialogue_text(item, style.mode, style.font_size, ko_size)
             if not text:
                 continue
@@ -195,6 +198,10 @@ class ASSBuilder:
         if not zh:
             # 未翻译（理论上 translator 已兜底）：单排韩文，使用主字号。
             return ko
+        if not ko:
+            # 人工新增的纯中文字幕（如片名 / 花字说明）：不拼空韩文行，
+            # 否则会生成尾部带 \N 的文本，在成片底部多撑出一行空白高度。
+            return zh
         return f"{zh}\\N{{\\fs{ko_size}}}{ko}"
 
 
