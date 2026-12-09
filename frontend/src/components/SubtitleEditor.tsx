@@ -5,7 +5,9 @@
  * - 画面字幕直接渲染当前 subtitles（即用户正在编辑的草稿），右侧改一个字，画面同步更新；
  * - 样式取自二创配方的 subtitle_style（字号 / 主色 / 描边色 / 底部边距），与最终 ASS 烧录一致；
  * - 点击字幕行、或切到别的字幕的编辑框，视频跳到该条起始处连续播放（不做单句循环）；
- * - 正在播放的那一条在右侧用柔和边框 + 「播放中」标签标出。
+ * - 正在播放的那一条在右侧用柔和边框 + 「播放中」标签标出；
+ * - 「时间」列可直接改起止时间：± 按钮微调、直接输入时间码、或「设为此刻」取当前播放位置；
+ *   起止时间被改动后，画面叠加层按新的时间轴重新命中（暂停态同样立即生效）。
  *
  * 降级策略：
  * - 视频直接交给浏览器请求（`<video src>`），不主动 fetch 探测；
@@ -20,11 +22,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
-import { CircleAlert, Film, LoaderCircle, Save } from "lucide-react";
+import { CircleAlert, Film, LoaderCircle, LocateFixed, Save } from "lucide-react";
 
 import { api } from "../api/client";
-import { formatSeconds } from "../lib/format";
+import { formatSeconds, parseTimecode, roundTenth } from "../lib/format";
 import { DEFAULT_SUBTITLE_STYLE } from "../lib/recipe";
 import type { SubtitleItem, SubtitleStyleConfig } from "../types/api";
 import { actionFeedbackClass } from "../types/ui";
@@ -54,7 +58,7 @@ export interface SubtitleEditorProps {
  * 的话整块仍是普通流式布局，四个单元格会挤成一行，序号与时间粘成「000:08.7」。
  */
 const GRID_COLUMNS =
-  "grid grid-cols-[44px_148px_minmax(0,1fr)_minmax(0,1.15fr)]";
+  "grid grid-cols-[36px_172px_minmax(0,0.9fr)_minmax(0,1.15fr)]";
 
 /** 逻辑画布基准宽度（竖屏 1080）：字幕字号按视频显示宽度等比缩放，与成片比例一致。 */
 const LOGICAL_CANVAS_WIDTH = 1080;
@@ -71,6 +75,150 @@ const KO_FONT_SCALE = 0.72;
 const OVERLAY_BOTTOM = 48;
 /** seek 落点与字幕起点可能有毫秒级偏差，跳转后短暂保底显示该条。 */
 const JUMP_HOLD_MS = 1200;
+/**
+ * 单条字幕的最短时长（秒）。
+ *
+ * 后端只校验 `end >= start`，但两条字幕贴在一起会在成片上闪出半帧，
+ * 这里给每条留 0.1 秒的最小呼吸空间。
+ */
+const MIN_SUBTITLE_DURATION = 0.1;
+
+/**
+ * 单个时间点的微调行：`起` / `止` 各一行。
+ *
+ * 组件只管输入交互与回显，取值约束（不越界、`end >= start`）一律由父组件的
+ * `handleTimeChange` 裁决，避免同一套规则写两份、改一处漏一处。
+ *
+ * 交互要点：
+ * - 受控本地草稿：输入过程中不打扰父组件，回车 / 失焦才提交；
+ * - 回车提交并失焦，Esc 放弃修改并恢复原值；
+ * - 解析失败（用户敲了 `12:xx` 这类非法值）安静回退到原有效时间，不弹错误；
+ * - 所有控件都 `stopPropagation`：整行点击会跳播放，调时间不该把视频拽回旧起点。
+ */
+function TimeAdjustRow({
+  label,
+  value,
+  onApply,
+  onSetNow,
+}: {
+  label: string;
+  /** 当前生效的时间值（秒）。 */
+  value: number;
+  /** 提交新值（秒）并返回实际生效的值（父组件钳位后的结果）。 */
+  onApply: (seconds: number, mode: "nudge" | "direct") => number;
+  /** 「设为此刻」：取当前播放位置，返回实际生效的值；无视频时返回 null。 */
+  onSetNow: () => number | null;
+}) {
+  /** 本地草稿：用户敲的原文，失焦后回显为规范时间码。 */
+  const [draft, setDraft] = useState(() => formatSeconds(value));
+  /** 回车 / Esc 提交后紧跟的那次 blur 不再重复提交。 */
+  const skipBlurRef = useRef(false);
+
+  // 外部值变化（微调、其它入口改动、切换任务）时同步显示。
+  useEffect(() => {
+    setDraft(formatSeconds(value));
+  }, [value]);
+
+  /** 提交草稿；非法输入返回原值，静默回退。 */
+  const commit = (raw: string): number => {
+    const parsed = parseTimecode(raw);
+    if (parsed === null) return value;
+    return onApply(parsed, "direct");
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      const applied = commit(draft);
+      setDraft(formatSeconds(applied));
+      skipBlurRef.current = true;
+      event.currentTarget.blur();
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setDraft(formatSeconds(value));
+      skipBlurRef.current = true;
+      event.currentTarget.blur();
+    }
+  };
+
+  const handleBlur = () => {
+    if (skipBlurRef.current) {
+      skipBlurRef.current = false;
+      return;
+    }
+    const applied = commit(draft);
+    setDraft(formatSeconds(applied));
+  };
+
+  /** ± 按钮：默认 0.1 秒，按住 Shift 走 0.5 秒。 */
+  const nudge = (event: ReactMouseEvent<HTMLButtonElement>, sign: 1 | -1) => {
+    event.stopPropagation();
+    const step = event.shiftKey ? 0.5 : 0.1;
+    const applied = onApply(value + sign * step, "nudge");
+    setDraft(formatSeconds(applied));
+  };
+
+  const buttonClass =
+    "h-5 w-5 shrink-0 rounded border border-zinc-700/80 bg-zinc-950/60 text-[11px] leading-none text-zinc-400 transition hover:border-brand-400 hover:text-brand-200";
+
+  return (
+    <span
+      className="flex items-center gap-1"
+      onClick={(event) => event.stopPropagation()}
+    >
+      <span className="w-3 shrink-0 text-[10px] text-zinc-500">{label}</span>
+      <button
+        type="button"
+        title="提前 0.1 秒（按住 Shift 提前 0.5 秒）"
+        aria-label={`${label}提前 0.1 秒`}
+        onClick={(event) => nudge(event, -1)}
+        className={buttonClass}
+      >
+        -
+      </button>
+      <input
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onClick={(event) => event.stopPropagation()}
+        onFocus={(event) => {
+          // 聚焦即全选，直接敲数字就能改写。
+          event.stopPropagation();
+          event.currentTarget.select();
+        }}
+        onBlur={handleBlur}
+        onKeyDown={handleKeyDown}
+        aria-label={`${label}时间`}
+        className="w-[58px] rounded border border-zinc-700/80 bg-zinc-950/80 px-1 py-0.5 text-center font-mono text-[11px] text-zinc-200 focus:border-brand-400 focus:outline-none"
+      />
+      <button
+        type="button"
+        title="延后 0.1 秒（按住 Shift 延后 0.5 秒）"
+        aria-label={`${label}延后 0.1 秒`}
+        onClick={(event) => nudge(event, 1)}
+        className={buttonClass}
+      >
+        +
+      </button>
+      <button
+        type="button"
+        title="设为当前视频播放位置"
+        aria-label="设为当前视频播放位置"
+        onClick={(event) => {
+          event.stopPropagation();
+          const applied = onSetNow();
+          if (applied !== null) setDraft(formatSeconds(applied));
+        }}
+        className="h-5 w-5 shrink-0 rounded border border-zinc-700/80 bg-zinc-950/60 text-zinc-400 transition hover:border-brand-400 hover:text-brand-200"
+      >
+        <LocateFixed className="h-3 w-3" aria-hidden="true" />
+      </button>
+    </span>
+  );
+}
 
 export function SubtitleEditor({
   taskId,
@@ -160,6 +308,11 @@ export function SubtitleEditor({
     return () => cancelAnimationFrame(raf);
   }, [isPlaying, syncTime]);
 
+  // 起止时间被改动后，画面叠加层要按新的时间轴重新命中：暂停态同样要立刻生效。
+  useEffect(() => {
+    syncTime(videoRef.current?.currentTime ?? currentTimeRef.current);
+  }, [subtitles, syncTime]);
+
   // 容器宽度变化时重算字幕字号（预览区随窗口伸缩）。
   useEffect(() => {
     if (!frameEl) return;
@@ -179,8 +332,8 @@ export function SubtitleEditor({
     setFrameWidth(frameEl.getBoundingClientRect().width);
   }, [frameEl]);
 
-  // 总时长取最后一条字幕的结束时间。
-  const totalDuration = subtitles.length > 0 ? subtitles[subtitles.length - 1].end : 0;
+  // 总时长取所有字幕结束时间的最大值：改了中间某条的结束时间，统计也要跟着变。
+  const totalDuration = subtitles.reduce((max, s) => Math.max(max, s.end), 0);
   const hasSubtitles = subtitles.length > 0;
 
   /** 跳转到字幕起点并连续播放（不做单句循环）。 */
@@ -224,6 +377,91 @@ export function SubtitleEditor({
       subtitles.map((s) => (s.id === item.id ? { ...s, zh: value } : s)),
     );
   };
+
+  /**
+   * 统一的时间修改入口：± 按钮、直接输入时间码、「设为此刻」最终都落在这里。
+   *
+   * 约束（后端只校验 `start >= 0` 且 `end >= start`，这里再兜一层）：
+   * - 下限 0；视频总时长有效时上限为该时长；
+   * - 改 start 且为微调（nudge）：不许顶穿当前结束时间；
+   * - 改 start 且为直接设定（direct）：若越过结束时间太多，保留原时长顺延 end；
+   * - 改 end：不得早于 start + 最小长，也不得超过总时长。
+   *
+   * @returns 实际生效的时间值，供输入框回显。
+   */
+  const handleTimeChange = useCallback(
+    (
+      item: SubtitleItem,
+      field: "start" | "end",
+      rawSeconds: number,
+      mode: "nudge" | "direct",
+    ): number => {
+      const duration = videoRef.current?.duration;
+      const hasDuration =
+        typeof duration === "number" &&
+        Number.isFinite(duration) &&
+        duration > 0;
+      const maxTime = hasDuration ? roundTenth(duration) : null;
+
+      let nextStart = item.start;
+      let nextEnd = item.end;
+
+      if (field === "start") {
+        let target = Math.max(0, roundTenth(rawSeconds));
+        if (maxTime !== null) target = Math.min(target, maxTime);
+        if (mode === "nudge") {
+          // 微调只挪起点：顶到结束时间之前就停，至少留出最小时长。
+          const cap =
+            item.end < MIN_SUBTITLE_DURATION
+              ? item.end
+              : roundTenth(Math.max(0, item.end - MIN_SUBTITLE_DURATION));
+          nextStart = Math.min(target, cap);
+        } else if (target <= roundTenth(item.end - MIN_SUBTITLE_DURATION)) {
+          // 仍在结束时间之内：只改起点。
+          nextStart = target;
+        } else {
+          // 整句后移：保留原时长（至少 0.5 秒），顺延结束时间。
+          const preserved = Math.max(0.5, roundTenth(item.end - item.start));
+          let end = roundTenth(target + preserved);
+          if (maxTime !== null) end = Math.min(end, maxTime);
+          nextStart = target;
+          nextEnd = Math.max(end, nextStart);
+        }
+      } else {
+        // 结束时间：不得早于起点 + 最小时长，也不得超过总时长。
+        let target = Math.max(
+          roundTenth(item.start + MIN_SUBTITLE_DURATION),
+          roundTenth(rawSeconds),
+        );
+        if (maxTime !== null && maxTime >= item.start) {
+          target = Math.min(target, maxTime);
+        }
+        nextEnd = Math.max(target, item.start);
+      }
+
+      if (nextStart !== item.start || nextEnd !== item.end) {
+        onSubtitlesChange(
+          subtitles.map((s) =>
+            s.id === item.id ? { ...s, start: nextStart, end: nextEnd } : s,
+          ),
+        );
+      }
+      return field === "start" ? nextStart : nextEnd;
+    },
+    [onSubtitlesChange, subtitles],
+  );
+
+  /** 「设为此刻」：取当前播放位置写入起止时间；视频未就绪时安全忽略。 */
+  const handleSetNow = useCallback(
+    (item: SubtitleItem, field: "start" | "end"): number | null => {
+      const video = videoRef.current;
+      if (!video) return null;
+      const current = video.currentTime;
+      if (!Number.isFinite(current)) return null;
+      return handleTimeChange(item, field, roundTenth(current), "direct");
+    },
+    [handleTimeChange],
+  );
 
   // 样式与字号：与成片 ASS 编译保持同一套参数。
   const style = useMemo(
@@ -271,7 +509,7 @@ export function SubtitleEditor({
         </div>
       </header>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,0.78fr)_minmax(0,1.22fr)] xl:grid-cols-[minmax(0,0.82fr)_minmax(0,1.18fr)]">
         {/* ---- 左：代理预览流 + 实时挂载字幕 ---- */}
         <div className="min-w-0">
           {videoFailed ? (
@@ -368,7 +606,7 @@ export function SubtitleEditor({
         {/* ---- 右：字幕对照表 ---- */}
         <div className="min-w-0">
           <div className="overflow-x-auto rounded-lg border border-zinc-800">
-            <div className="min-w-[620px]">
+            <div className="min-w-[500px]">
               {/* 纵向滚动区：表头 sticky 依赖其为滚动容器的直接子元素 */}
               <div className="max-h-[420px] overflow-y-auto">
                 <div
@@ -405,12 +643,30 @@ export function SubtitleEditor({
                           {item.id}
                         </span>
                         <span className="flex flex-col gap-1">
-                          <span className="font-mono text-xs text-zinc-400">
-                            {formatSeconds(item.start)} ~ {formatSeconds(item.end)}
-                          </span>
+                          <TimeAdjustRow
+                            label="起"
+                            value={item.start}
+                            onApply={(seconds, mode) =>
+                              handleTimeChange(item, "start", seconds, mode)
+                            }
+                            onSetNow={() => handleSetNow(item, "start")}
+                          />
+                          <TimeAdjustRow
+                            label="止"
+                            value={item.end}
+                            onApply={(seconds, mode) =>
+                              handleTimeChange(item, "end", seconds, mode)
+                            }
+                            onSetNow={() => handleSetNow(item, "end")}
+                          />
                           {playing ? (
-                            <span className="w-fit rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium leading-none text-sky-200">
-                              播放中
+                            <span className="flex flex-col items-start gap-0.5">
+                              <span className="w-fit rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium leading-none text-sky-200">
+                                播放中
+                              </span>
+                              <span className="text-[10px] leading-none text-zinc-500">
+                                时长 {formatSeconds(item.end - item.start)}
+                              </span>
                             </span>
                           ) : null}
                         </span>
@@ -470,7 +726,7 @@ export function SubtitleEditor({
 
         <div className="flex flex-col items-start gap-2 lg:items-end">
           <p className="text-xs text-zinc-500">
-            确认前请先校对中文译文，渲染将按当前配方输出 1080p 成片。
+            确认前请先校对时间轴与中文译文，渲染将按当前配方输出 1080p 成片。
           </p>
           <button
             type="button"

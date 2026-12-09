@@ -10,6 +10,62 @@ export function formatSeconds(seconds: number): string {
   return `${String(m).padStart(2, "0")}:${s.toFixed(1).padStart(4, "0")}`;
 }
 
+/**
+ * 秒数四舍五入到 0.1 秒精度。
+ *
+ * 字幕起止时间是用户手工微调的值，浮点累加会攒出 12.300000000000002 这类尾巴；
+ * 统一在这里收口，后端收到的就是干净的 0.1 秒刻度。
+ */
+export function roundTenth(seconds: number): number {
+  if (!Number.isFinite(seconds)) return 0;
+  return Math.round(seconds * 10) / 10;
+}
+
+/**
+ * 解析人工输入的时间码 → 秒；无法解析时返回 null。
+ *
+ * 支持三种写法（人工校对场景里最常敲的几种）：
+ * - 纯秒数："12.3" / "0" / "85.5"
+ * - 分秒："00:12.3" / "1:05.2" / "04:20"
+ * - 时分秒："00:01:12.3"
+ *
+ * 非法输入（负数、非数字、mm:ss 里 ss >= 60、结果非有限数）一律返回 null，
+ * 绝不静默变成 0 —— 那是把「用户敲错了」伪装成「用户想归零」。
+ */
+export function parseTimecode(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  // 负号只可能出现在开头，其余位置的 "-" 视为非法字符。
+  if (text.startsWith("-")) return null;
+
+  const parts = text.split(":");
+  if (parts.length > 3) return null;
+
+  const numbers: number[] = [];
+  for (const part of parts) {
+    if (!/^\d+(\.\d+)?$/.test(part)) return null;
+    const value = Number(part);
+    if (!Number.isFinite(value)) return null;
+    numbers.push(value);
+  }
+
+  let seconds: number;
+  if (numbers.length === 1) {
+    seconds = numbers[0];
+  } else if (numbers.length === 2) {
+    const [minutes, secs] = numbers;
+    if (secs >= 60) return null;
+    seconds = minutes * 60 + secs;
+  } else {
+    const [hours, minutes, secs] = numbers;
+    if (minutes >= 60 || secs >= 60) return null;
+    seconds = hours * 3600 + minutes * 60 + secs;
+  }
+
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  return seconds;
+}
+
 /** 字节 → GB（保留一位小数）。 */
 export function formatGB(bytes: number): string {
   if (!Number.isFinite(bytes)) return "0.0";
