@@ -25,6 +25,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 import shutil
 import sys
 import unicodedata
@@ -59,6 +60,15 @@ _TIME_ROUND = 3
 _WAV_NAME = "audio_16k.wav"
 _VOCALS_NAME = "vocals_16k.wav"
 _DEMUCS_DIR = "demucs_stems"
+
+# ffmpeg 回退候选路径：PATH 未命中时按序探测，ffmpeg-full 优先（与 renderer.py
+# 的 macOS 路径约定保持一致）。音频提取用不到 drawtext/ass，故此处只校验
+# “存在且可执行”，不做滤镜能力探测。
+_FFMPEG_CANDIDATE_PATHS = (
+    "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+)
 
 
 class ASRError(RuntimeError):
@@ -102,6 +112,39 @@ class AudioProcessor:
     ) -> None:
         self.ffmpeg_bin = ffmpeg_bin
         self.demucs_bin = demucs_bin
+        # 惰性解析结果缓存：ffmpeg 绝对路径在进程内只探测一次。
+        self._resolved_ffmpeg: str | None = None
+
+    def _resolve_ffmpeg(self) -> str:
+        """解析可用的 ffmpeg 可执行路径，PATH 未命中时回退 macOS 候选绝对路径。
+
+        顺序：先 ``shutil.which(self.ffmpeg_bin)``（尊重显式传入与 PATH）；
+        为空再依次探测 :data:`_FFMPEG_CANDIDATE_PATHS`（ffmpeg-full 优先），
+        返回第一个存在且可执行的候选；全部不可达时抛带修复指引的
+        :class:`ASRError`。提取与人声归一两个调用点共用，保证行为一致。
+        """
+        if self._resolved_ffmpeg is not None:
+            return self._resolved_ffmpeg
+
+        checked = [self.ffmpeg_bin]
+        resolved = shutil.which(self.ffmpeg_bin)
+        if resolved:
+            self._resolved_ffmpeg = resolved
+            return resolved
+
+        for candidate in _FFMPEG_CANDIDATE_PATHS:
+            checked.append(candidate)
+            if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+                self._resolved_ffmpeg = candidate
+                logger.info("PATH 未找到 ffmpeg，回退候选路径: %s", candidate)
+                return candidate
+
+        raise ASRError(
+            "未找到 ffmpeg 可执行文件，已检查: "
+            + ", ".join(checked)
+            + "。修复: brew install ffmpeg（需要字幕滤镜可装 ffmpeg-full），"
+            "或在构造 AudioProcessor 时显式传入 ffmpeg_bin 绝对路径。"
+        )
 
     async def extract_wav(
         self,
@@ -115,14 +158,13 @@ class AudioProcessor:
         workdir.mkdir(parents=True, exist_ok=True)
         if not source_path.is_file():
             raise ASRError(f"源视频不存在: {source_path}")
-        if shutil.which(self.ffmpeg_bin) is None:
-            raise ASRError(f"未找到 ffmpeg 可执行文件: {self.ffmpeg_bin}")
+        ffmpeg_bin = self._resolve_ffmpeg()
 
         wav_path = workdir / _WAV_NAME
         # -vn 丢弃视频流；-ac 1 单声道；-ar 16000 16kHz；pcm_s16le 无损 PCM，
         # 避免压缩编码在转写前引入额外 artifacts。
         cmd = [
-            self.ffmpeg_bin,
+            ffmpeg_bin,
             "-y",
             "-i",
             str(source_path),
@@ -200,7 +242,7 @@ class AudioProcessor:
 
             vocals_16k = workdir / _VOCALS_NAME
             convert_cmd = [
-                self.ffmpeg_bin,
+                self._resolve_ffmpeg(),
                 "-y",
                 "-i",
                 str(vocals),

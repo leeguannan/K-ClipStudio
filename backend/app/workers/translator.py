@@ -42,6 +42,9 @@ DEFAULT_TIMEOUT = 120.0
 _UNLOAD_TIMEOUT = 10.0
 # 模型输出里夹带 markdown 围栏或前后缀文字时，抽取首个 JSON 数组块用。
 _JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
+# Ollama format="json" 偶尔把数组包在对象里（如 {"translations": [...]}），
+# 按下列优先级解包；都未命中时再退回“字典中第一个 list 值”。
+_WRAPPER_LIST_KEYS = ("items", "subtitles", "translations", "results", "data")
 
 _SYSTEM_PROMPT = """你是资深韩综字幕翻译，为中国观众翻译韩语综艺字幕。
 
@@ -147,11 +150,25 @@ class SubtitleTranslator:
                 content = await self._call_chat(client, messages)
                 parsed = self._parse_json_array(content)
             except (httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
-                retry_hint = f"上一次请求失败（{type(exc).__name__}），请严格只输出 JSON 数组"
                 logger.warning(
                     "翻译批次 %s 第 %d 轮失败: %s",
                     sorted(required_ids), attempt + 1, exc,
                 )
+                # 服务级故障（Ollama 不可达/超时/模型未拉取）：先重试，耗尽后
+                # 必须显式抛错让流水线转 FAILED，由用户启动服务后重试，严禁静默
+                # 回退全韩文制造“翻译成功”的假象。
+                if self._is_service_error(exc):
+                    if attempt < self.max_retries:
+                        continue
+                    raise TranslatorError(
+                        "Ollama 服务不可用或模型未就绪"
+                        f"（{type(exc).__name__}: {exc}）；"
+                        f"model={self.model!r}, base_url={self.base_url!r}。"
+                        "请确认 Ollama 已启动且模型已拉取（ollama pull）后重试任务。"
+                    ) from exc
+                # 内容级错误（模型有响应但 JSON 缺条/格式偏差）：记录 hint 后重试，
+                # 重试耗尽则跳出循环，由调用方对该批逐条兜底保留韩文原文。
+                retry_hint = f"上一次请求失败（{type(exc).__name__}），请严格只输出 JSON 数组"
                 continue
 
             mapping: dict[int, str] = {}
@@ -254,8 +271,29 @@ class SubtitleTranslator:
                 await client.aclose()
 
     @staticmethod
+    def _is_service_error(exc: BaseException) -> bool:
+        """判定是否为服务级故障（区别于单批内容异常）。
+
+        - ``ConnectError`` / ``TimeoutException``：Ollama 进程不可达或超时；
+        - ``HTTPStatusError`` 且状态码 >=400：典型为 404 模型未拉取，也覆盖
+          4xx/5xx，这类响应拿不到任何有效模型输出。
+        两类都不应走韩文兜底，而应显式失败交回流水线。JSON 解析/校验类的
+        ``ValueError`` / ``JSONDecodeError`` 不在此列，属于可兜底的内容偏差。
+        """
+        if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response is not None and exc.response.status_code >= 400
+        return False
+
+    @staticmethod
     def _parse_json_array(content: str) -> list[dict[str, Any]]:
-        """解析模型输出为 JSON 数组；带围栏/前后缀时抽取首个数组块。"""
+        """解析模型输出为 JSON 数组；带围栏/前后缀时抽取首个数组块。
+
+        兼容 Ollama ``format="json"`` 把数组包在对象里的情况
+        （如 ``{"translations": [...]}``），对象解包逻辑见
+        :meth:`_coerce_json_array`。
+        """
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError:
@@ -263,9 +301,28 @@ class SubtitleTranslator:
             if match is None:
                 raise
             parsed = json.loads(match.group(0))
-        if not isinstance(parsed, list):
-            raise ValueError(f"期望 JSON 数组，实际得到 {type(parsed).__name__}")
-        return parsed
+        return SubtitleTranslator._coerce_json_array(parsed)
+
+    @staticmethod
+    def _coerce_json_array(parsed: Any) -> list[dict[str, Any]]:
+        """把已解析的 JSON 归一为列表：直接列表透传，包裹对象按键优先级解包。"""
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            # 优先按约定键名取列表，命中即返回。
+            for key in _WRAPPER_LIST_KEYS:
+                value = parsed.get(key)
+                if isinstance(value, list):
+                    return value
+            # 约定键都未命中：退回字典中第一个 list 类型的 value。
+            for value in parsed.values():
+                if isinstance(value, list):
+                    return value
+            raise ValueError(
+                "期望 JSON 数组或含列表的包裹对象，但 dict 键 "
+                f"{sorted(parsed.keys())} 中没有任何列表值"
+            )
+        raise ValueError(f"期望 JSON 数组，实际得到 {type(parsed).__name__}")
 
     @staticmethod
     def _sanitize(text: str) -> str:
