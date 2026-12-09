@@ -9,8 +9,10 @@
     Blue/Green/Red），必须反转 RGB 三字节顺序，例如纯红 ``#FF0000`` 在 ASS
     中是 ``&H000000FF``。:func:`hex_to_ass_color` 集中处理该转换并校验输入。
 
-双语模式（``bilingual_zh_ko``）在同一条 Dialogue 内用硬换行 ``\\N`` 排两行，
-韩文行通过行内 override ``{\\fs<小字号>}`` 缩小，避免维护两套 Style 的对齐。
+纯中文烧录（v3.0 起）：
+    成片字幕**只排一行中文**：译文优先，译文缺失时防御性回退原片原文。
+    v2.x 的「中 + 外」双语对照（同一 Dialogue 内用硬换行 ``\\N`` 排两行、
+    外文行用行内 override ``{\\fs<小字号>}`` 缩小）已整体退役。
 """
 
 from __future__ import annotations
@@ -31,9 +33,10 @@ _RESOLUTION_PRESET: dict[str, tuple[int, int]] = {
 # macOS 自带黑体，谚文由系统字体回退（Apple SD Gothic Neo）承接；
 # Linux 部署可改为 Noto Sans CJK SC。
 DEFAULT_FONT_NAME = "PingFang SC"
-# 韩文行字号相对中文主字号的比例（“韩文略小”）。
+# 已退役：v2.x 双语模式下「外文行字号相对中文主字号的比例」。
+# 仅作为 ASSBuilder.__init__ 的 ko_font_scale 默认值保留，兼容旧调用签名，
+# 不再参与任何排版计算。
 _KO_FONT_SCALE = 0.72
-_KO_FONT_MIN = 14
 # 左右安全边距，避免竖屏字幕贴边。
 _DEFAULT_MARGIN_H = 40
 _OUTLINE_WIDTH = 2
@@ -144,12 +147,11 @@ class ASSBuilder:
                 width=width, height=height, style_line=style_line
             )
         ]
-        ko_size = self._ko_font_size(style.font_size)
         # 人工调整时间或插入条目后，调用方传入的顺序未必按时间排列；
         # ASS 事件行按时间正序输出才与成片逐条对齐（不修改调用方传入的列表）。
         ordered = sorted(items, key=lambda it: (it.start, it.end, it.id))
         for item in ordered:
-            text = self._build_dialogue_text(item, style.mode, style.font_size, ko_size)
+            text = self._build_dialogue_text(item)
             if not text:
                 continue
             lines.append(
@@ -179,30 +181,25 @@ class ASSBuilder:
         )
 
     def _ko_font_size(self, font_size: int) -> int:
-        """韩文行字号：按比例缩小并夹取下限，保证严格小于中文主字号。"""
+        """已退役：双语模式下的外文行字号计算。
+
+        v3.0 只排一行中文，不再需要第二行的缩放字号；保留方法仅为兼容可能
+        存在的旧调用方，内部不再被 :meth:`build` 使用。
+        """
         scaled = round(font_size * self.ko_font_scale)
-        return max(_KO_FONT_MIN, min(scaled, font_size - 1))
+        return max(14, min(scaled, font_size - 1))
 
     @staticmethod
-    def _build_dialogue_text(
-        item: SubtitleItem, mode: str, font_size: int, ko_size: int
-    ) -> str:
-        """按模式组装单条事件文本；译文缺失时防御性回退韩语原文。"""
-        ko = escape_ass_text(item.ko)
+    def _build_dialogue_text(item: SubtitleItem) -> str:
+        """组装单条事件文本：**只输出中文单行**。
+
+        译文（``zh``）优先；译文缺失时防御性回退原片原文（``ko``），且
+        仍然只排一行——不再拼接第二行外文，成片底部不会多撑出一行空白。
+        """
         zh = escape_ass_text(item.zh)
-
-        if mode == "zh_only":
-            return zh or ko
-
-        # bilingual_zh_ko：中文在上、韩文在下且字号略小。
-        if not zh:
-            # 未翻译（理论上 translator 已兜底）：单排韩文，使用主字号。
-            return ko
-        if not ko:
-            # 人工新增的纯中文字幕（如片名 / 花字说明）：不拼空韩文行，
-            # 否则会生成尾部带 \N 的文本，在成片底部多撑出一行空白高度。
+        if zh:
             return zh
-        return f"{zh}\\N{{\\fs{ko_size}}}{ko}"
+        return escape_ass_text(item.ko)
 
 
 def build_ass_file(

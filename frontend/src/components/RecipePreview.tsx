@@ -19,14 +19,11 @@ export interface RecipePreviewProps {
   recipe: RemixRecipe;
   /** 0~100，画布底部进度条填充比例 */
   progress: number;
-  /** 模拟字幕原文，默认示例文本 */
-  subtitleKo?: string;
   /** 模拟字幕译文，默认示例文本 */
   subtitleZh?: string;
 }
 
-const DEFAULT_KO = "오늘 이 영상 하나로 한국어 자막까지 끝내 보겠습니다";
-const DEFAULT_ZH = "今天就用这一条视频，把韩文字幕也一并做完";
+const DEFAULT_ZH = "今天就用这一条视频，把字幕也一并做完";
 
 /** 品牌黄，与后端默认爆款标题色一致 */
 const BRAND_YELLOW = "#FFD400";
@@ -94,7 +91,6 @@ function titleShadow() {
 export function RecipePreview({
   recipe,
   progress,
-  subtitleKo,
   subtitleZh,
 }: RecipePreviewProps) {
   const { width: canvasWidth, height: canvasHeight } = presetCanvasSize(
@@ -163,10 +159,7 @@ export function RecipePreview({
 
   // 描边宽度取字号的 7%：既能压住复杂背景，又不至于在缩放后吃掉字形
   const strokeWidth = Math.max(2, Math.round(subtitle.font_size * 0.07));
-  const koSize = Math.max(16, Math.round(subtitle.font_size * 0.68));
-  const koText = subtitleKo ?? DEFAULT_KO;
   const zhText = subtitleZh ?? DEFAULT_ZH;
-  const isBilingual = subtitle.mode === "bilingual_zh_ko";
 
   const gridBackground = {
     backgroundColor: "#18181b",
@@ -306,19 +299,6 @@ export function RecipePreview({
             className="absolute inset-x-0 flex flex-col items-center gap-[16px] px-[90px]"
             style={{ bottom: subtitle.margin_v }}
           >
-            {isBilingual && (
-              <p
-                className="line-clamp-2 text-center font-semibold"
-                style={{
-                  fontSize: koSize,
-                  lineHeight: 1.25,
-                  color: subtitle.outline_color,
-                  ...outlineStyle(subtitle.primary_color, Math.max(2, Math.round(strokeWidth * 0.7))),
-                }}
-              >
-                {koText}
-              </p>
-            )}
             <p
               className="line-clamp-2 text-center font-bold"
               style={{

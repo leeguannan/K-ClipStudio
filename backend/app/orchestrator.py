@@ -182,7 +182,7 @@ class Orchestrator:
 
     @property
     def asr(self) -> KoreanASR:
-        """韩语转写工作器（惰性创建）。"""
+        """语音转写工作器（惰性创建）。"""
         if self._asr is None:
             self._asr = KoreanASR(
                 model_name=os.environ.get("KCLIP_ASR_MODEL") or DEFAULT_ASR_MODEL,
@@ -219,6 +219,7 @@ class Orchestrator:
         demucs_enabled: bool = False,
         glossary: dict[str, str] | None = None,
         pause_for_trim: bool = True,
+        source_language: str = "ko",
     ) -> TaskResponse:
         task_id = uuid.uuid4().hex[:12]
         workdir = self.tasks_root / task_id
@@ -233,6 +234,7 @@ class Orchestrator:
             demucs_enabled=demucs_enabled,
             glossary=glossary,
             pause_for_trim=pause_for_trim,
+            source_language=source_language,
         )
         await self._publish(task_id, EventType.LOG, "任务已创建，进入队列")
         return task
@@ -697,7 +699,7 @@ class Orchestrator:
         """组装 mlx-whisper 的 ``initial_prompt``（专名先验）。
 
         取三处来源：任务标题、``video_meta.json`` 里的频道名、用户手填术语表
-        的韩文 key。这些词能显著降低专有名词被音译成乱码的概率。
+        的原片词汇 key。这些词能显著降低专有名词被音译成乱码的概率。
 
         **长度铁律：总长不超过 160 字符**——提示词过长会挤占模型对音频本身的
         注意力，反而拉低转写质量。
@@ -717,15 +719,15 @@ class Orchestrator:
         if channel:
             parts.append(channel)
         glossary = task.glossary or {}
-        for ko in glossary.keys():
-            word = str(ko).strip()
+        for term in glossary.keys():
+            word = str(term).strip()
             if word:
                 parts.append(word)
         prompt = " ".join(parts)
         return prompt[:_ASR_PROMPT_MAX_CHARS]
 
     async def _stage_transcribing(self, task_id: str) -> None:
-        """韩语转写（隔离子进程跑 mlx-whisper），产出字幕列表并落库。"""
+        """语音转写（隔离子进程跑 mlx-whisper），产出字幕列表并落库。"""
         task = await self._require_task(task_id)
         workdir = self._workdir_of(task_id, task)
         asr_input = workdir / _ASR_INPUT_WAV
@@ -749,6 +751,7 @@ class Orchestrator:
             items = await self.asr.transcribe_audio(
                 asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
                 initial_prompt=self._build_asr_prompt(task, workdir),
+                language=task.source_language,
             )
         finally:
             # 铁律：转写结束（成功或失败）立即删除临时 WAV，释放 512GB SSD 空间。
@@ -827,6 +830,7 @@ class Orchestrator:
             workdir=workdir,
             duration=duration,
             video_meta=video_meta,
+            source_language=task.source_language,
         )
 
         await self.db.update_task(
@@ -834,8 +838,8 @@ class Orchestrator:
             subtitles=[item.model_dump() for item in translated],
             progress=100.0,
         )
-        # 静默失败防御：模型漏译时 translator 会回退韩文原文，字幕表面上
-        # "翻译完成"却仍是韩语。必须显式广播，避免用户误以为已译好。
+        # 静默失败防御：模型漏译时 translator 会回退原片原文，字幕表面上
+        # "翻译完成"却仍是原片语言。必须显式广播，避免用户误以为已译好。
         # 精确口径用 translator.last_fallback_ids（真兜底）；另有启发式
         # 「译文与原文恰好相同」（如专有名词 I）单独提示人工确认，不误报成未译。
         fallback_ids = list(getattr(self.translator, "last_fallback_ids", []))
@@ -843,7 +847,7 @@ class Orchestrator:
             await self._publish(
                 task_id, EventType.LOG,
                 f"警告：{len(fallback_ids)}/{len(translated)} 条字幕未获得中文译文，"
-                f"已保留韩文原文（ids={fallback_ids[:10]}）",
+                f"已保留原片原文（ids={fallback_ids[:10]}）",
             )
         else:
             same = [

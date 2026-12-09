@@ -122,7 +122,7 @@ RECIPE = {
         "bgm_volume": 0.18,
     },
     "subtitle_style": {
-        "mode": "bilingual_zh_ko",
+        "mode": "zh_only",
         "font_size": 48,
         "primary_color": "#ffffff",
         "outline_color": "#000000",
@@ -149,6 +149,21 @@ with TestClient(app) as client:
             and rec["subtitle_style"]["font_size"] == 48,
             str(rec)[:220],
         )
+        check(
+            "字幕渲染模式恒为 zh_only（纯中文）",
+            rec["subtitle_style"]["mode"] == "zh_only",
+            str(rec["subtitle_style"])[:160],
+        )
+
+    # --- 1b) 旧双语模式配方 → 读取期归一化为 zh_only ---
+    legacy_recipe = json.loads(json.dumps(RECIPE))
+    legacy_recipe["subtitle_style"]["mode"] = "bilingual_zh_ko"
+    r = client.put(f"/api/tasks/{TASK_ID}/recipe", json=legacy_recipe)
+    check(
+        "PUT /recipe 带旧双语 mode → 200 且归一化为 zh_only",
+        r.status_code == 200 and r.json()["recipe"]["subtitle_style"]["mode"] == "zh_only",
+        f"got {r.status_code} {r.text[:200]}",
+    )
 
     # --- 2) PUT /subtitles ---
     r = client.put(
@@ -336,6 +351,76 @@ with TestClient(app) as client:
             )
     finally:
         orch.spawn_pipeline = original_spawn  # type: ignore[method-assign]
+
+    # --- 7) 原片语种 source_language（ko / ja / auto）---
+    # 只验路由与落库回读，spawn_pipeline 换成记录器避免真实下载。
+    from app import main as main_mod
+
+    orch = main_mod._orchestrator
+    orig_spawn2 = orch.spawn_pipeline
+    spawned2: list[str] = []
+
+    def _record_spawn2(task_id: str) -> None:
+        spawned2.append(task_id)
+
+    orch.spawn_pipeline = _record_spawn2  # type: ignore[method-assign]
+    try:
+        r = client.post(
+            "/api/tasks",
+            json={
+                "source_url": "https://example.invalid/video",
+                "source_language": "ja",
+                "auto_pipeline": False,
+            },
+        )
+        check(
+            "POST /api/tasks 带 source_language='ja' → 201",
+            r.status_code == 201,
+            f"got {r.status_code} {r.text[:200]}",
+        )
+        if r.status_code == 201:
+            body = r.json()
+            check(
+                "任务回读 source_language == 'ja'",
+                body.get("source_language") == "ja",
+                str(body.get("source_language")),
+            )
+            ja_task_id = body["id"]
+            r2 = client.get(f"/api/tasks/{ja_task_id}")
+            check(
+                "GET 任务复查 source_language == 'ja'（已落库）",
+                r2.status_code == 200 and r2.json().get("source_language") == "ja",
+                f"got {r2.status_code}",
+            )
+            check(
+                "创建任务确实放行了流水线",
+                spawned2 == [ja_task_id],
+                str(spawned2),
+            )
+
+        r = client.post(
+            "/api/tasks", json={"source_url": "https://example.invalid/video"}
+        )
+        check(
+            "POST /api/tasks 不带语种 → 默认 ko",
+            r.status_code == 201 and r.json().get("source_language") == "ko",
+            f"got {r.status_code} {r.text[:160]}",
+        )
+
+        r = client.post(
+            "/api/tasks",
+            json={
+                "source_url": "https://example.invalid/video",
+                "source_language": "zh",
+            },
+        )
+        check(
+            "POST /api/tasks 非法语种 → 422",
+            r.status_code == 422,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+    finally:
+        orch.spawn_pipeline = orig_spawn2  # type: ignore[method-assign]
 
     # --- capabilities：新增滤镜字段 ---
     r = client.get("/api/system/capabilities")

@@ -1,12 +1,15 @@
 """ASR 纯函数冒烟测试（不依赖 mlx_whisper、不联网）。
 
-覆盖 whisper 后处理链的三类关键行为：
-1. 段级幻觉过滤：no_speech_prob / avg_logprob 异常且片段短或不含韩文 → 丢弃；
+覆盖 whisper 后处理链的四类关键行为：
+1. 段级幻觉过滤：no_speech_prob / avg_logprob 异常且片段短或不含源语种文字 → 丢弃；
    孤立的短外文词（如片头 BGM 幻听出的 "Truck"）同样丢弃，
    但中韩英混杂句（"SNL 코리아"）必须保留；
 2. id 编号严格从 0 连续递增（过滤掉空段/幻觉段后不跳号）；
 3. 防"碎尾巴"弹性断句：3.3s 正句 + 0.3s 句尾词（gap < 0.25s）在
    4.4s 软上限内保持连贯，不拆出 0.3s 的孤立碎片字幕。
+4. 日语（``ja`` / ``auto``）支持：日文假名 / 汉字片段不被"不含韩文"的幻觉规则
+   误删，且拼成紧凑无多余空格的 "今日はいい天気ですね"；片头纯英文短幻觉
+   "Thank you" 依然被过滤。
 
 运行方式：
     cd backend && .venv/bin/python smoke_asr.py
@@ -170,12 +173,106 @@ def check_missing_fields_compat() -> None:
     )
 
 
+def check_japanese_kana_survives_hallucination_filter() -> None:
+    """日语片段不被"不含韩文"的幻觉规则误删，且紧凑拼接。"""
+    print("check_japanese_kana_survives_hallucination_filter")
+    raw = {
+        "segments": [
+            # 片头纯英文短幻觉（无源语种文字）→ 必须过滤
+            _seg(0.0, 0.4, "Thank you", [("Thank you", 0.0, 0.4)], no_speech_prob=0.9),
+            # 日文假名 + 汉字台词 → 必须保留
+            _seg(
+                1.0,
+                2.0,
+                "今日はいい天気ですね",
+                [("今日は", 1.0, 1.3), ("いい天気ですね", 1.3, 2.0)],
+            ),
+        ]
+    }
+    items = build_subtitles(raw, language="ja")
+
+    check(not _has(items, "Thank you"), "片头英文幻觉 'Thank you' 被过滤")
+    check(len(items) == 1, f"日语句子保留为 1 条字幕（实际 {len(items)} 条）")
+    if items:
+        check(
+            items[0].ko == "今日はいい天気ですね",
+            f"日文紧凑拼接无多余空格（实际: {items[0].ko!r}）",
+        )
+    check(
+        [item.id for item in items] == list(range(len(items))),
+        "日语过滤后 id 仍从 0 严格连续递增",
+    )
+
+
+def check_japanese_auto_language_composition() -> None:
+    """``auto`` 语种下，含假名的片段同样走紧凑拼接。"""
+    print("check_japanese_auto_language_composition")
+    raw = {
+        "segments": [
+            _seg(
+                0.0,
+                1.2,
+                "今日はいい天気ですね",
+                [("今日は", 0.0, 0.4), ("いい天気ですね", 0.4, 1.2)],
+            ),
+        ]
+    }
+    items = build_subtitles(raw, language="auto")
+    check(len(items) == 1, f"auto 语种下日语句子保留（实际 {len(items)} 条）")
+    if items:
+        check(
+            items[0].ko == "今日はいい天気ですね",
+            f"auto 语种下日文紧凑拼接（实际: {items[0].ko!r}）",
+        )
+
+
+def check_japanese_keeps_ascii_spacing() -> None:
+    """日语拼接只在两侧都是 ASCII 字母数字时保留空格。"""
+    print("check_japanese_keeps_ascii_spacing")
+    raw = {
+        "segments": [
+            # 纯 ASCII 词块 → 仍保留词间空格
+            _seg(0.0, 1.0, "Hello world", [("Hello", 0.0, 0.4), ("world", 0.4, 1.0)]),
+            # 日文字符与 ASCII 相邻 → 不插空格
+            _seg(
+                1.8,
+                2.6,
+                "今日はHello",
+                [("今日は", 1.8, 2.2), ("Hello", 2.2, 2.6)],
+            ),
+        ]
+    }
+    items = build_subtitles(raw, language="ja")
+    texts = [item.ko for item in items]
+    check("Hello world" in texts, f"纯 ASCII 词块保留空格（实际: {texts}）")
+    check("今日はHello" in texts, f"日文与 ASCII 相邻不插空格（实际: {texts}）")
+
+
+def check_korean_still_space_separated() -> None:
+    """韩语保持原有的空格分词习惯（回归护栏）。"""
+    print("check_korean_still_space_separated")
+    raw = {
+        "segments": [
+            _seg(0.0, 1.0, "안녕 하세요", [("안녕", 0.0, 0.4), ("하세요", 0.4, 1.0)]),
+        ]
+    }
+    items = build_subtitles(raw, language="ko")
+    check(
+        bool(items) and items[0].ko == "안녕 하세요",
+        f"韩语仍按空格分词（实际: {[i.ko for i in items]}）",
+    )
+
+
 def main() -> int:
     print("ASR SMOKE (纯函数, 无 mlx_whisper / 无网络)")
     check_hallucination_filtering()
     check_soft_tail_keeping()
     check_split_on_pause()
     check_missing_fields_compat()
+    check_japanese_kana_survives_hallucination_filter()
+    check_japanese_auto_language_composition()
+    check_japanese_keeps_ascii_spacing()
+    check_korean_still_space_separated()
     if FAILED:
         print(f"\nASR SMOKE FAILED ({len(FAILED)})")
         for item in FAILED:

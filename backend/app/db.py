@@ -102,6 +102,7 @@ class Database:
                 demucs_enabled   INTEGER NOT NULL DEFAULT 0,
                 pause_for_trim   INTEGER NOT NULL DEFAULT 1,
                 glossary         TEXT NOT NULL DEFAULT '{}',
+                source_language  TEXT NOT NULL DEFAULT 'ko',
                 workdir          TEXT,
                 source_path      TEXT,
                 proxy_path       TEXT,
@@ -150,6 +151,10 @@ class Database:
                 "ALTER TABLE tasks ADD COLUMN pause_for_trim INTEGER NOT NULL DEFAULT 1",
             "glossary":
                 "ALTER TABLE tasks ADD COLUMN glossary TEXT NOT NULL DEFAULT '{}'",
+            # v3.0 新增原片语种（ko / ja / auto）。旧库补列后取默认值 'ko'，
+            # 与历史任务的韩语来源保持一致，无需手工迁移。
+            "source_language":
+                "ALTER TABLE tasks ADD COLUMN source_language TEXT NOT NULL DEFAULT 'ko'",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -168,11 +173,16 @@ class Database:
         demucs_enabled: bool = False,
         glossary: dict[str, str] | None = None,
         pause_for_trim: bool = True,
+        source_language: str = "ko",
     ) -> TaskResponse:
         now = datetime.now(timezone.utc).isoformat()
         # 创建即固化一份带全部安全默认值的强类型配方，后续模块只读/改这份结构。
         recipe = RemixRecipe(output_preset=output_preset)
         glossary = glossary or {}
+        # 语种白名单：只接受 ko / ja / auto，其余一律回落到 ko。
+        source_language = (
+            source_language if source_language in ("ko", "ja", "auto") else "ko"
+        )
 
         def _insert() -> None:
             assert self._conn is not None
@@ -181,12 +191,12 @@ class Database:
                 INSERT INTO tasks (
                     id, source_url, cookies_path, title, status, progress, current_stage,
                     completed_stages, auto_pipeline, demucs_enabled, pause_for_trim, glossary,
-                    workdir, media_info, subtitles, recipe,
+                    source_language, workdir, media_info, subtitles, recipe,
                     error, created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, NULL, ?, 0, NULL,
                     '[]', ?, ?, ?, ?,
-                    ?, '{}', '[]', ?,
+                    ?, ?, '{}', '[]', ?,
                     NULL, ?, ?
                 )
                 """,
@@ -199,6 +209,7 @@ class Database:
                     int(demucs_enabled),
                     int(bool(pause_for_trim)),
                     json.dumps(glossary, ensure_ascii=False),
+                    source_language,
                     workdir,
                     recipe.model_dump_json(),
                     now,
@@ -431,6 +442,12 @@ class Database:
                 else True
             ),
             glossary=json.loads(row["glossary"] or "{}"),
+            # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。
+            source_language=(
+                row["source_language"]
+                if "source_language" in row.keys() and row["source_language"]
+                else "ko"
+            ),
             workdir=row["workdir"],
             source_path=row["source_path"],
             proxy_path=row["proxy_path"],

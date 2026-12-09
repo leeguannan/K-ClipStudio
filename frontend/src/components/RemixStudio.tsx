@@ -23,7 +23,6 @@ import type {
   FrameStyle,
   OutputPreset,
   RemixRecipe,
-  SubtitleMode,
 } from "../types/api";
 import type { ActionState } from "../types/ui";
 import { actionFeedbackClass } from "../types/ui";
@@ -31,7 +30,6 @@ import {
   COLOR_PRESET_OPTIONS,
   FRAME_STYLE_OPTIONS,
   OUTPUT_PRESET_OPTIONS,
-  SUBTITLE_MODE_OPTIONS,
 } from "../lib/recipe";
 import { presetCanvasSize } from "../lib/format";
 import { RecipePreview } from "./RecipePreview";
@@ -397,21 +395,6 @@ export function RemixStudio({
 
       {/* 4. 字幕样式 */}
       <Panel title="字幕样式" icon={<Type className="h-4 w-4" />}>
-        <div>
-          <span className="studio-label">字幕模式</span>
-          <Segmented<SubtitleMode>
-            ariaLabel="字幕模式"
-            options={SUBTITLE_MODE_OPTIONS}
-            value={subtitle.mode}
-            onChange={(value) =>
-              onRecipeChange({
-                ...recipe,
-                subtitle_style: { ...subtitle, mode: value },
-              })
-            }
-          />
-        </div>
-
         <SliderRow
           label="字号"
           value={subtitle.font_size}

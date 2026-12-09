@@ -1,6 +1,6 @@
 # K-ClipStudio
 
-韩语长视频 → 中文二创成片工作台。针对 macOS Apple Silicon（M3 / 16GB / 512GB）调优的
+韩语 / 日语长视频 → **纯中文字幕**二创成片工作台。针对 macOS Apple Silicon（M3 / 16GB / 512GB）调优的
 **下载 → 人工剪裁去广告 → 音频 → 转写 → 翻译 → 人工校对 → 渲染** 全链路流水线。
 
 - 后端：FastAPI + SQLite + SSE 实时进度
@@ -57,7 +57,7 @@ KCLIP_LLM_TIMEOUT=120
 - 密钥只存在于进程环境变量里，**不进 Git、不进 SQLite、不进日志、不进 SSE 事件、
   也不回传给前端**（`/api/system/capabilities` 只回报 `configured` 布尔值与域名）。
 - 状态栏「百炼翻译」芯片显示绿色即代表已配置；显示「未配置 DASHSCOPE_API_KEY」
-  时翻译阶段会直接失败并提示，不会静默产出韩语字幕。
+  时翻译阶段会直接失败并提示，不会静默产出未翻译的原文字幕。
 
 ---
 
@@ -96,13 +96,19 @@ pnpm dev
 | `DOWNLOADING` | yt-dlp 采集源视频 + 生成 480p 代理 | `proxy_480p.mp4` |
 | `AWAITING_TRIM` | **待剪裁去广告**：下载完成后停下等人工标记保留区间 `[start, end]`，裁掉片头/片尾广告；**不占用重计算锁** | `trim_plan.json`（剪裁计划） |
 | `AUDIO_PROCESSING` | 按剪裁计划物理裁剪源片并重建代理片（幂等，只裁一次）→ ffmpeg 抽 16kHz 单声道音频；`demucs_enabled` 时先分离人声 | `asr_input.wav` |
-| `TRANSCRIBING` | 隔离子进程跑 mlx_whisper 出韩语字幕，**结束后立即删除临时 WAV** | `subtitles`（韩文） |
-| `TRANSLATING` | 百炼看图精翻：Pass 1 抽关键帧 + 元数据出背景简报/术语表/画面台账，Pass 2 按「前 5 后 3」双向滑窗批译 | `subtitles`（中韩双语） |
+| `TRANSCRIBING` | 隔离子进程跑 mlx_whisper 出原片原文字幕（语种按任务的 `source_language`：ko / ja / auto），**结束后立即删除临时 WAV** | `subtitles`（原片原文） |
+| `TRANSLATING` | 百炼看图精翻：Pass 1 抽关键帧 + 元数据出背景简报/术语表/画面台账，Pass 2 按「前 5 后 3」双向滑窗批译 | `subtitles`（中文译文） |
 | `AWAITING_REVIEW` | 人工校对字幕与二创配方；**不占用重计算锁**，任务在此挂起 | — |
 | `RENDERING` | 生成 ASS 字幕 → ffmpeg 合成 1080p 成片 | `out_1080p.mp4` |
 | `COMPLETED` | 落库成片路径，前端可预览 / 下载 | — |
 
 - **进度语义**：任务进度是**当前阶段的相对进度**（0-100），每阶段各自从 0 起算。
+- **原片语种**：新建任务时选 `韩语（ko）` / `日语（ja）` / `自动检测（auto）`，默认 `ko`。
+  语种决定两件事——① whisper 的转写语言与**日文紧凑拼接**（日语没有词间空格）；
+  ② 百炼提示词的语境措辞（韩综 / 日综 / 原片）。翻译目标恒为简体中文。
+- **成片只烧录中文**：v3.0 起成片字幕**只有一行中文**（译文优先，缺失时回退原片原文），
+  v2.x 的「中 + 外」双语对照已整体退役；历史配方里的旧 `mode` 在读取期归一化为
+  `zh_only`，不写回、不删历史数据。
 - **人工介入**：默认 `auto_pipeline=false`，流水线在 `AWAITING_REVIEW` 停下；
   校对后点「渲染」即从 `RENDERING` 续跑。`auto_pipeline=true` 时跳过等待直接出片。
 - **剪裁关卡**：新建任务默认 `pause_for_trim=true`（下载后停在 `AWAITING_TRIM`），
@@ -182,8 +188,10 @@ cd frontend && pnpm run build
 # 后端冒烟（全部走临时目录，不污染 data/）
 cd backend
 .venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities（含 cloud_llm 脱敏校验）
-.venv/bin/python smoke_pipeline.py  # 八阶段状态机 + 成片渲染 + 剪裁闭环
+.venv/bin/python smoke_pipeline.py  # 八阶段状态机 + 成片渲染 + 剪裁闭环 + 日语场景
 .venv/bin/python smoke_translator.py # 百炼看图精翻离线自检（Mock 端点，不发网络请求）
+.venv/bin/python smoke_asr.py       # whisper 后处理纯函数（幻觉过滤 / 弹性断句 / 日语拼接）
+.venv/bin/python smoke_ass.py       # ASS 编译（纯中文单行 / 旧双语模式归一化）
 .venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
 ```
 

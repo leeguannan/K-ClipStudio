@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import { LoaderCircle, Plus, Trash2, X } from "lucide-react";
 
-import type { OutputPreset, TaskCreate } from "../types/api";
+import type { OutputPreset, SourceLanguage, TaskCreate } from "../types/api";
 
 export interface NewTaskDialogProps {
   open: boolean;
@@ -27,6 +27,8 @@ const emptyForm = () => ({
   sourceUrl: "",
   cookiesPath: "",
   outputPreset: "portrait_1080p" as OutputPreset,
+  // 原片语种：韩语默认；日语 / 自动检测交给 whisper 与百炼提示词分流。
+  sourceLanguage: "ko" as SourceLanguage,
   autoPipeline: false,
   demucsEnabled: false,
   // 习惯 1：默认开启下载后暂停剪裁去广告；全自动流水线下由后端自动跳过。
@@ -105,6 +107,7 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
         source_url: sourceUrl,
         cookies_path: form.cookiesPath.trim() || null,
         output_preset: form.outputPreset,
+        source_language: form.sourceLanguage,
         auto_pipeline: form.autoPipeline,
         demucs_enabled: form.demucsEnabled,
         glossary,
@@ -164,28 +167,59 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <span className="studio-label">成片画幅</span>
-              <div className="flex gap-2">
-                {(
-                  [
-                    { value: "portrait_1080p", label: "竖屏 1080×1920" },
-                    { value: "landscape_1080p", label: "横屏 1920×1080" },
-                  ] as const
-                ).map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    onClick={() => patch({ outputPreset: option.value })}
-                    className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
-                      form.outputPreset === option.value
-                        ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
-                        : "border-zinc-700 bg-zinc-900/70 text-zinc-400 hover:border-zinc-600"
-                    }`}
-                  >
-                    {option.label}
-                  </button>
-                ))}
+            <div className="space-y-4">
+              <div>
+                <span className="studio-label">成片画幅</span>
+                <div className="flex gap-2">
+                  {(
+                    [
+                      { value: "portrait_1080p", label: "竖屏 1080×1920" },
+                      { value: "landscape_1080p", label: "横屏 1920×1080" },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => patch({ outputPreset: option.value })}
+                      className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                        form.outputPreset === option.value
+                          ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
+                          : "border-zinc-700 bg-zinc-900/70 text-zinc-400 hover:border-zinc-600"
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <span className="studio-label">原片语种（source_language）</span>
+                <div className="flex gap-2">
+                  {(
+                    [
+                      { value: "ko", label: "韩语（ko）" },
+                      { value: "ja", label: "日语（ja）" },
+                      { value: "auto", label: "自动检测（auto）" },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => patch({ sourceLanguage: option.value })}
+                      className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                        form.sourceLanguage === option.value
+                          ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
+                          : "border-zinc-700 bg-zinc-900/70 text-zinc-400 hover:border-zinc-600"
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                  决定转写语种与翻译提示词语境；成片始终只烧录中文字幕。
+                </p>
               </div>
             </div>
 
@@ -246,7 +280,7 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
 
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <span className="studio-label mb-0">专有名词表 glossary（韩文原词 → 中文译名）</span>
+              <span className="studio-label mb-0">专有名词表 glossary（原片词汇 → 中文译名）</span>
               <button
                 type="button"
                 onClick={addGlossaryRow}
@@ -258,7 +292,8 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
             </div>
             {form.glossary.length === 0 ? (
               <p className="rounded-lg border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-600">
-                可选。用于修正翻译阶段的专有名词，例如 <span className="font-mono">예능 → 综艺</span>
+                可选。用于修正翻译阶段的专有名词，例如{" "}
+                <span className="font-mono">예능 / ツッコミ → 综艺 / 吐槽</span>
               </p>
             ) : (
               <div className="space-y-1.5">
@@ -267,7 +302,7 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
                     <input
                       value={row.key}
                       onChange={(event) => updateGlossaryRow(row.id, "key", event.target.value)}
-                      placeholder="韩文原词"
+                      placeholder="原片词汇"
                       className="studio-input flex-1 font-mono text-xs"
                     />
                     <span className="text-zinc-600">→</span>

@@ -17,7 +17,7 @@ yt-dlp>=2025.1.1
 # 仅用 httpx，不引入任何重型云厂商 SDK。
 httpx>=0.27
 
-# ---- 模块 2：韩语转写（仅 Apple Silicon，asr.py 在隔离子进程内导入）----
+# ---- 模块 2：原片语种转写（ko/ja/auto，仅 Apple Silicon，asr.py 在隔离子进程内导入）----
 # 主服务进程不 import mlx_whisper，转写在独立 Python 子进程执行，
 # 子进程退出即向 macOS 归还全部统一内存；未安装时转写接口给出明确安装指引。
 mlx-whisper>=0.1.0

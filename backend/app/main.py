@@ -125,6 +125,7 @@ async def create_task(body: TaskCreate) -> TaskResponse:
         demucs_enabled=body.demucs_enabled,
         glossary=body.glossary,
         pause_for_trim=body.pause_for_trim,
+        source_language=body.source_language,
     )
     # 后台跑流水线，请求立即返回，进度经 SSE 推送。
     _orchestrator.spawn_pipeline(task.id)

@@ -4,7 +4,7 @@
  * - 实时监控：阶段推进 + 进度条 + 终端日志（StageMonitor / LogConsole）
  * - 片头片尾剪裁：TrimEditor（人工关卡 AWAITING_TRIM，裁掉片头/片尾广告）
  * - 二创配方：RemixStudio（所见即所得预览 + 保存配方）
- * - 字幕校对：SubtitleEditor（双语对照 + 1080p 渲染触发）
+ * - 字幕校对：SubtitleEditor（原文对照 + 1080p 渲染触发）
  * - 成片导出：ExportPanel（在线预览 / 下载 MP4 / 清理缓存）
  */
 

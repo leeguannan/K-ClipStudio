@@ -200,12 +200,11 @@ class _Layout:
 def _subtitle_reserved_height(style: SubtitleStyleConfig) -> int:
     """字幕从底部向上占用的像素高度上界。
 
-    ``margin_v`` 是字幕基线距底边的距离，字幕本身再向上延伸 ``font_size``；
-    双语模式下屏幕上会同时有两行，故按两倍字号估算。这个值用于检查顶部
-    标题是否会压到字幕、以及底部进度条是否会切字。
+    ``margin_v`` 是字幕基线距底边的距离，字幕本身再向上延伸 ``font_size``。
+    v3.0 起成片只排一行中文（双语对照已退役），故按单行字号估算。这个值用于
+    检查顶部标题是否会压到字幕、以及底部进度条是否会切字。
     """
-    rows = 2 if style.mode == "bilingual_zh_ko" else 1
-    return style.margin_v + style.font_size * rows
+    return style.margin_v + style.font_size
 
 
 # ---- 主类 ---------------------------------------------------------------

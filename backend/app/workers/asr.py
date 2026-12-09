@@ -1,11 +1,16 @@
-"""音频处理与韩语转写阶段（Stage: AUDIO_PROCESSING + TRANSCRIBING）。
+"""音频处理与语音转写阶段（Stage: AUDIO_PROCESSING + TRANSCRIBING）。
 
 两段式结构：
 1. :class:`AudioProcessor` 负责 ffmpeg 提取 16kHz 单声道 WAV，以及可选的
    demucs 人声分离（``--two-stems=vocals``），所有产物落在任务 workdir 内并
    在消费后立即删除；
-2. :class:`KoreanASR` 负责调用 mlx-whisper 做韩语转写，并把词级时间戳
-   切分/合并为 :class:`~app.schemas.SubtitleItem` 列表。
+2. :class:`KoreanASR` 负责调用 mlx-whisper 做**原片语种**转写，并把词级
+   时间戳切分/合并为 :class:`~app.schemas.SubtitleItem` 列表。
+
+语种支持（v3.0）：``ko`` 韩语 / ``ja`` 日语 / ``auto`` 由 whisper 自动检测。
+语种影响三处：① 传给 mlx-whisper 的 ``language`` 参数（``auto`` 时**不传**，
+让模型自行判定）；② 幻觉过滤的「含源语种文字」判定（韩文 + 日文假名 + 汉字，
+避免日综台词被当幻觉误删）；③ 片段文本的拼接规则（日语无词间空格）。
 
 内存安全铁律（16GB 统一内存的 M3）：
     mlx-whisper 加载 large-v3-turbo 后会长期占用数 GB 统一内存，且 Python
@@ -47,6 +52,10 @@ ProgressHook = Callable[[float, str], None]
 
 DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "ko"
+# auto = 由 whisper 自动检测语种（此时不向 mlx_whisper 传 language 参数）。
+LANGUAGE_AUTO = "auto"
+# 支持的原片语种白名单。
+SUPPORTED_LANGUAGES = ("ko", "ja", LANGUAGE_AUTO)
 
 # 单条字幕目标上限（规范硬性要求“尽量不超过 3.5 秒”）。
 MAX_SEGMENT_SECONDS = 3.5
@@ -64,17 +73,26 @@ _TIME_ROUND = 3
 # ---- Whisper 幻觉过滤阈值 ------------------------------------------------
 
 # no_speech_prob 超过该值，说明这一段大概率是 BGM / 掌声 / 纯静音被模型
-# “听”出了不存在的台词。配合“短片段或不含韩文”条件才丢弃，避免误伤长句。
+# “听”出了不存在的台词。配合“短片段或不含源语种文字”条件才丢弃，避免误伤长句。
 NO_SPEECH_PROB_THRESHOLD = 0.65
 # avg_logprob 低于该值，说明模型对该段的置信度极低（典型的幻觉段）。
 AVG_LOGPROB_THRESHOLD = -1.2
 # 段级文本在去除空白与标点后的字符数超过该值就不按“短片段”处理。
 SHORT_SEGMENT_MAX_CHARS = 24
-# 判定“孤立非韩文幻觉词”的时长与字符数上限（如片头的 Truck / MBC）。
+# 判定“孤立非源语种幻觉词”的时长与字符数上限（如片头的 Truck / MBC）。
 ISOLATED_HALLUCINATION_MAX_SECONDS = 0.8
 ISOLATED_HALLUCINATION_MAX_CHARS = 20
-# 韩文字符（音节 / 谚文字母 / 兼容字母）——只要含其一就视为“含韩文”。
-_HANGUL_RE = re.compile(r"[가-힣ᄀ-ᇿ㄰-㆏]")
+# 源语种文字字符：韩文（音节 / 谚文字母 / 兼容字母）+ 日文（平假名 / 片假名）
+# + 常用汉字。只要含其一就视为「含源语种文字」，不会被当成幻觉误删——
+# 日综台词若按纯韩文规则过滤，整句日文会被当成片头外文碎片丢掉。
+_SOURCE_TEXT_RE = re.compile(
+    "[가-힣ᄀ-ᇿ"
+    "㄰-㆏"
+    "぀-ゟ゠-ヿ"
+    "一-鿿]"
+)
+# 日文假名（平假名 / 片假名），用于判定片段是否按日文规则紧凑拼接。
+_KANA_RE = re.compile("[぀-ゟ゠-ヿ]")
 # 句末标点，用于判断词是否给句子收了尾。
 _SENTENCE_END_CHARS = ".?!…。？！"
 # 判断语流是否连贯的词间间隔上限（秒）。
@@ -124,10 +142,15 @@ kwargs = {}
 if initial_prompt.strip():
     kwargs["initial_prompt"] = initial_prompt
 
+# auto / 空串 = 由模型自动检测语种：此时**不传** language 参数
+# （传 None 会强制走多语种转写并输出英文标签，反而降低准确率）。
+language = (language or "").strip()
+if language and language != "auto":
+    kwargs["language"] = language
+
 result = mlx_whisper.transcribe(
     wav_path,
     path_or_hf_repo=model_name,
-    language=language,
     word_timestamps=True,
     condition_on_previous_text=False,
     **kwargs,
@@ -336,7 +359,7 @@ class AudioProcessor:
 
 
 class KoreanASR:
-    """韩语转写编排器：隔离子进程跑 mlx-whisper，主进程做字幕切分后处理。"""
+    """原片语种转写编排器：隔离子进程跑 mlx-whisper，主进程做字幕切分后处理。"""
 
     def __init__(
         self,
@@ -347,10 +370,22 @@ class KoreanASR:
         python_bin: str | None = None,
     ) -> None:
         self.model_name = model_name
+        # 实例级默认语种；单次调用可用 language 参数覆盖。
         self.language = language
         # 默认复用当前解释器，保证子进程与服务共享同一 venv（mlx_whisper 装在其中）。
         self.python_bin = python_bin or sys.executable
         self.audio = AudioProcessor(ffmpeg_bin=ffmpeg_bin, demucs_bin=demucs_bin)
+
+    def _resolve_language(self, language: str | None) -> str:
+        """确定本次转写使用的语种：显式参数 > 实例默认 > ``ko``。
+
+        非白名单值（空串、拼错、历史脏数据）一律回落到 ``ko``，绝不把非法
+        值透传给 mlx-whisper。
+        """
+        candidate = (language or self.language or DEFAULT_LANGUAGE).strip().lower()
+        if candidate not in SUPPORTED_LANGUAGES:
+            return DEFAULT_LANGUAGE
+        return candidate
 
     async def transcribe(
         self,
@@ -358,10 +393,12 @@ class KoreanASR:
         workdir: Path,
         demucs_enabled: bool = False,
         on_progress: ProgressHook | None = None,
+        language: str | None = None,
     ) -> list[SubtitleItem]:
-        """完整转写流程，返回 ``zh=""`` 的韩语字幕列表，id 从 0 递增。"""
+        """完整转写流程，返回 ``zh=""`` 的原文字幕列表，id 从 0 递增。"""
         workdir = Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
+        effective_language = self._resolve_language(language)
 
         # 登记本次产生的全部临时音频文件，finally 中无条件删除，失败也不留垃圾。
         temp_files: list[Path] = []
@@ -376,11 +413,13 @@ class KoreanASR:
                 wav = vocals
 
             raw_json = workdir / f".whisper_raw_{uuid.uuid4().hex}.json"
-            raw = await self._run_whisper_subprocess(wav, raw_json, on_progress)
-            items = build_subtitles(raw)
+            raw = await self._run_whisper_subprocess(
+                wav, raw_json, on_progress, language=effective_language
+            )
+            items = build_subtitles(raw, language=effective_language)
             if on_progress:
                 on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
-            logger.info("韩语转写完成: %d 条字幕", len(items))
+            logger.info("语音转写完成（语种 %s）: %d 条字幕", effective_language, len(items))
             return items
         finally:
             # 转写结束（成功或失败）立即删除临时 WAV，节省 512GB SSD 空间；
@@ -396,8 +435,9 @@ class KoreanASR:
         workdir: Path,
         on_progress: ProgressHook | None = None,
         initial_prompt: str | None = None,
+        language: str | None = None,
     ) -> list[SubtitleItem]:
-        """对**已准备好的** 16kHz WAV 直接转写，返回 ``zh=""`` 的韩语字幕。
+        """对**已准备好的** 16kHz WAV 直接转写，返回 ``zh=""`` 的原文字幕。
 
         与 :meth:`transcribe` 的差别只有一处：不再自行提取音频、也不删除
         输入 WAV——音频的生命周期由调用方（编排层）掌管。这样 AUDIO_PROCESSING
@@ -407,6 +447,9 @@ class KoreanASR:
         ``initial_prompt`` 会透传给 mlx-whisper，给出节目专名/频道/人名等先验，
         降低专有名词被音译成乱码的概率；为空则不传该参数。
 
+        ``language`` 指定原片语种（``ko`` / ``ja`` / ``auto``）；``auto`` 时
+        不向 mlx-whisper 传 language 参数，由模型自动检测。
+
         原始 whisper JSON 仍在 finally 中无条件删除。
         """
         workdir = Path(workdir)
@@ -414,17 +457,20 @@ class KoreanASR:
         wav_path = Path(wav_path)
         if not wav_path.is_file():
             raise ASRError(f"待转写的音频不存在: {wav_path}")
+        effective_language = self._resolve_language(language)
 
         raw_json: Path | None = None
         try:
             raw_json = workdir / f".whisper_raw_{uuid.uuid4().hex}.json"
             raw = await self._run_whisper_subprocess(
-                wav_path, raw_json, on_progress, initial_prompt=initial_prompt
+                wav_path, raw_json, on_progress,
+                initial_prompt=initial_prompt,
+                language=effective_language,
             )
-            items = build_subtitles(raw)
+            items = build_subtitles(raw, language=effective_language)
             if on_progress:
                 on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
-            logger.info("韩语转写完成: %d 条字幕", len(items))
+            logger.info("语音转写完成（语种 %s）: %d 条字幕", effective_language, len(items))
             return items
         finally:
             if raw_json is not None:
@@ -436,6 +482,7 @@ class KoreanASR:
         out_json: Path,
         on_progress: ProgressHook | None = None,
         initial_prompt: str | None = None,
+        language: str = DEFAULT_LANGUAGE,
     ) -> dict[str, Any]:
         """在独立 Python 子进程中执行 mlx-whisper，读回 JSON 转写结果。"""
         # 前置依赖探测：缺库直接给安装指引，避免起一个必然 ImportError 的子进程。
@@ -456,7 +503,7 @@ class KoreanASR:
             str(wav_path),
             str(out_json),
             self.model_name,
-            self.language,
+            language,
         ]
         prompt = (initial_prompt or "").strip()
         if prompt:
@@ -485,12 +532,15 @@ class KoreanASR:
 # ---- 纯函数后处理：词级时间戳 -> SubtitleItem（不依赖 mlx，可独立单测） ----
 
 
-def build_subtitles(raw: dict[str, Any]) -> list[SubtitleItem]:
+def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleItem]:
     """把 mlx-whisper 原始结果切分/合并为规范字幕条目。
 
     处理顺序：展开词级时间戳（跳过高静音概率/低置信度的幻觉段）→ 清洗无意义
     token 与连续重复幻觉 → 按自然停顿与 3.5 秒上限弹性断句 → 过短片段邻接
-    合并 → 丢弃孤立的非韩文幻觉词 → 构造 id 从 0 递增的 SubtitleItem。
+    合并 → 丢弃孤立的非源语种幻觉词 → 构造 id 从 0 递增的 SubtitleItem。
+
+    ``language`` 为原片语种（``ko`` / ``ja`` / ``auto``），决定片段文本的拼接
+    规则（日语无词间空格）；``auto`` 时按片段内容自动判别。
     """
     words = _extract_words(raw)
     cleaned = _dedupe_tokens(words)
@@ -499,7 +549,7 @@ def build_subtitles(raw: dict[str, Any]) -> list[SubtitleItem]:
 
     items: list[SubtitleItem] = []
     for seg in segments:
-        text = _compose_text(seg)
+        text = _compose_text(seg, language)
         if not text:
             continue
         start = round(seg[0]["start"], _TIME_ROUND)
@@ -508,8 +558,8 @@ def build_subtitles(raw: dict[str, Any]) -> list[SubtitleItem]:
         if end <= start:
             end = round(start + 0.05, _TIME_ROUND)
         # 片头 BGM / 掌声常被 whisper 听成孤立的外文词（Truck / MBC / Subtitles），
-        # 含韩文的片段（含中韩英混杂）一律保留。
-        if _is_non_korean_hallucination(text, end - start):
+        # 含源语种文字的片段（含中韩英混杂）一律保留。
+        if _is_non_source_hallucination(text, end - start):
             continue
         # id 用 len(items) 而非循环下标：过滤掉空段/幻觉段后编号依然严格连续。
         items.append(SubtitleItem(id=len(items), start=start, end=end, ko=text, zh=""))
@@ -521,17 +571,17 @@ def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
 
     段级幻觉过滤：``no_speech_prob >= 0.65``（大概率是静音/BGM）或
     ``avg_logprob <= -1.2``（模型对该段几乎没有把握）的片段，若同时属于
-    “短片段或不含韩文”，整段丢弃，不展开进词流。字段缺失时保持兼容，
+    “短片段或不含源语种文字”，整段丢弃，不展开进词流。字段缺失时保持兼容，
     不会误删旧测试数据。
     """
     words: list[dict[str, float | str]] = []
     for segment in raw.get("segments", []) or []:
         if _is_hallucination_segment(segment):
             continue
-        # 孤立的非韩文幻觉词（如片头 BGM 幻听出的 "Truck"）必须在进入词流
+        # 孤立的非源语种幻觉词（如片头 BGM 幻听出的 "Truck"）必须在进入词流
         # 之前丢弃：否则它会被"过短片段并入相邻片段"的合并规则粘到下一条
-        # 韩语句子上，最终条目含韩文反而逃过后置过滤。
-        if _is_isolated_non_korean_segment(segment):
+        # 真实台词上，条目含源语种文字反而逃过后置过滤。
+        if _is_isolated_non_source_segment(segment):
             continue
         seg_words = segment.get("words")
         if seg_words:
@@ -561,21 +611,21 @@ def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
 def _is_hallucination_segment(segment: dict[str, Any]) -> bool:
     """判断整段是否为 whisper 幻觉（静音/BGM 幻听），用于段级丢弃。
 
-    仅当“短片段或不含韩文”与“置信度异常”两个条件同时成立才丢弃：
+    仅当“短片段或不含源语种文字”与“置信度异常”两个条件同时成立才丢弃：
     长句即使 no_speech_prob 偏高也可能是真实台词的一部分。
     """
     text = str(segment.get("text") or "")
     if not text:
         return False
 
-    has_hangul = bool(_HANGUL_RE.search(text))
+    has_source_text = bool(_SOURCE_TEXT_RE.search(text))
     compact = "".join(
         ch
         for ch in text
         if not ch.isspace() and not unicodedata.category(ch).startswith("P")
     )
-    if len(compact) > SHORT_SEGMENT_MAX_CHARS and has_hangul:
-        # 既不短又含韩文 —— 按真实台词处理。
+    if len(compact) > SHORT_SEGMENT_MAX_CHARS and has_source_text:
+        # 既不短又含源语种文字 —— 按真实台词处理。
         return False
 
     no_speech_prob = segment.get("no_speech_prob")
@@ -593,15 +643,16 @@ def _is_hallucination_segment(segment: dict[str, Any]) -> bool:
     return False
 
 
-def _is_non_korean_hallucination(text: str, duration: float) -> bool:
-    """判断整条字幕是否为孤立的非韩文幻觉词。
+def _is_non_source_hallucination(text: str, duration: float) -> bool:
+    """判断整条字幕是否为孤立的非源语种幻觉词。
 
     典型场景：片头 BGM 被 whisper 听成 ``Truck`` / ``MBC`` / ``Subtitles``
-    这类 0~0.4 秒的外文碎片。只要片段含韩文（哪怕中韩英混杂）就一律保留。
+    这类 0~0.4 秒的外文碎片。只要片段含源语种文字（韩文 / 日文假名 / 汉字，
+    哪怕中韩英混杂）就一律保留。
     """
     if not text:
         return False
-    if _HANGUL_RE.search(text):
+    if _SOURCE_TEXT_RE.search(text):
         return False
     compact = "".join(text.split())
     if not compact:
@@ -612,21 +663,21 @@ def _is_non_korean_hallucination(text: str, duration: float) -> bool:
     )
 
 
-def _is_isolated_non_korean_segment(segment: dict[str, Any]) -> bool:
-    """判断整段是否为孤立的非韩文碎片（片头 BGM / 掌声幻听）。
+def _is_isolated_non_source_segment(segment: dict[str, Any]) -> bool:
+    """判断整段是否为孤立的非源语种碎片（片头 BGM / 掌声幻听）。
 
-    与 :func:`_is_non_korean_hallucination` 同源，但作用在 **词流展开之前**：
+    与 :func:`_is_non_source_hallucination` 同源，但作用在 **词流展开之前**：
     若等到最终条目才过滤，孤立外文碎片会先被“过短片段并入相邻片段”的
-    合并规则粘到下一条韩语句子上，条目含韩文反而逃过过滤。
+    合并规则粘到下一条真实台词上，条目含源语种文字反而逃过过滤。
 
-    只要段落里出现韩文（哪怕中韩英混杂）就一律保留。
+    只要段落里出现源语种文字（韩文 / 日文 / 汉字）就一律保留。
     """
     text = str(segment.get("text") or "")
     if not text:
         return False
     start = _to_float(segment.get("start"))
     end = _to_float(segment.get("end"))
-    return _is_non_korean_hallucination(text, max(0.0, end - start))
+    return _is_non_source_hallucination(text, max(0.0, end - start))
 
 
 def _dedupe_tokens(
@@ -744,15 +795,52 @@ def _ends_sentence(text: str) -> bool:
     return stripped[-1] in _SENTENCE_END_CHARS
 
 
-def _compose_text(seg: list[dict[str, float | str]]) -> str:
-    """拼接片段文本，并对整段由同一短语反复构成的残留幻觉做最终压缩。"""
+def _compose_text(seg: list[dict[str, float | str]], language: str = "ko") -> str:
+    """拼接片段文本，并对整段由同一短语反复构成的残留幻觉做最终压缩。
+
+    语种相关的拼接规则：韩语按空格分词（``" ".join``）；日语没有词间空格，
+    片段含假名时紧凑拼接（仅当相邻两侧都是 ASCII 字母数字才保留一个空格）。
+    """
     tokens = [str(w["word"]).strip() for w in seg if str(w["word"]).strip()]
     if not tokens:
         return ""
     if len(tokens) > 1 and all(_normalize_token(t) == _normalize_token(tokens[0])
                                for t in tokens):
         tokens = tokens[:1]
+    if _is_japanese_segment(tokens, language):
+        return _join_japanese_tokens(tokens)
     return " ".join(tokens)
+
+
+def _is_japanese_segment(tokens: list[str], language: str) -> bool:
+    """判定片段是否按日文规则拼接。
+
+    语种标记为 ``ja`` 或 ``auto`` 时才可能走日文规则；``ko`` 一律按韩语
+    （空格分隔）处理。片段必须**含假名**（平假名 / 片假名）才认定是日文——
+    纯英文台词（片头幻听、英文缩写）即使在 ja 任务里也必须保留词间空格。
+    """
+    if language not in ("ja", LANGUAGE_AUTO):
+        return False
+    return bool(_KANA_RE.search("".join(tokens)))
+
+
+def _join_japanese_tokens(tokens: list[str]) -> str:
+    """日语紧凑拼接：词块之间不插空格，除非相邻两侧都是 ASCII 字母数字。
+
+    例：``["今日は", "いい天気ですね"]`` -> ``"今日はいい天気ですね"``；
+    ``["OK", "OK"]`` -> ``"OK OK"``（英文缩写仍需分隔）。
+    """
+    parts: list[str] = [tokens[0]]
+    for prev, cur in zip(tokens, tokens[1:]):
+        if _is_ascii_word_char(prev[-1]) and _is_ascii_word_char(cur[0]):
+            parts.append(" ")
+        parts.append(cur)
+    return "".join(parts)
+
+
+def _is_ascii_word_char(ch: str) -> bool:
+    """判断字符是否为 ASCII 字母或数字（决定日文拼接时是否保留空格）。"""
+    return ch.isascii() and ch.isalnum()
 
 
 def _is_meaningless(token: str) -> bool:

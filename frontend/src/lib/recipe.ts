@@ -12,7 +12,6 @@ import type {
   FrameStyle,
   OutputPreset,
   RemixRecipe,
-  SubtitleMode,
   SubtitleStyleConfig,
 } from "../types/api";
 
@@ -33,7 +32,7 @@ export const DEFAULT_EFFECTS: EffectsConfig = {
 };
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
-  mode: "bilingual_zh_ko",
+  mode: "zh_only",
   font_size: 52,
   primary_color: "#FFFFFF",
   outline_color: "#000000",
@@ -61,7 +60,13 @@ export function normalizeRecipe(recipe: RemixRecipe | null | undefined): RemixRe
     output_preset: recipe.output_preset ?? DEFAULT_RECIPE.output_preset,
     frame: { ...DEFAULT_FRAME, ...(recipe.frame ?? {}) },
     effects: { ...DEFAULT_EFFECTS, ...(recipe.effects ?? {}) },
-    subtitle_style: { ...DEFAULT_SUBTITLE_STYLE, ...(recipe.subtitle_style ?? {}) },
+    subtitle_style: {
+      ...DEFAULT_SUBTITLE_STYLE,
+      ...(recipe.subtitle_style ?? {}),
+      // v3.0 起全局纯中文：后端历史任务可能返回 "bilingual_zh_ko"，前端一律
+      // 归一化为 "zh_only"，避免旧配方在 UI 里复活双语模式。
+      mode: "zh_only",
+    },
   };
 }
 
@@ -75,11 +80,6 @@ export const COLOR_PRESET_OPTIONS: { value: ColorPreset; label: string }[] = [
   { value: "none", label: "原色" },
   { value: "vivid", label: "鲜艳" },
   { value: "warm", label: "暖色" },
-];
-
-export const SUBTITLE_MODE_OPTIONS: { value: SubtitleMode; label: string }[] = [
-  { value: "bilingual_zh_ko", label: "双语对照" },
-  { value: "zh_only", label: "纯中文" },
 ];
 
 export const OUTPUT_PRESET_OPTIONS: {

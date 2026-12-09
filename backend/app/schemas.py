@@ -68,17 +68,23 @@ class EventType(str, Enum):
     FAILED = "failed"               # 任务失败收尾
 
 
-class SubtitleItem(BaseModel):
-    """单条双语字幕。
+# 原片语种：ko 韩语 / ja 日语 / auto 由 whisper 自动检测。
+# 该取值贯穿「转写语言参数 → 翻译提示词语境 → 幻觉过滤与拼接规则」。
+SourceLanguage = Literal["ko", "ja", "auto"]
 
-    ``ko`` 为韩语原文（屏幕字幕与转写产物），``zh`` 为中文译文。
+
+class SubtitleItem(BaseModel):
+    """单条字幕。
+
+    ``ko`` 为**原片语种的原文**（韩语 / 日语 / 其他，屏幕字幕与转写产物），
+    ``zh`` 为中文译文。字段名 ``ko`` 为历史契约，v3.0 起语义泛化为「原文」。
     审校阶段（AWAITING_REVIEW）允许整体替换字幕列表，故不做 frozen。
     """
 
     id: int = Field(..., ge=0, description="字幕条目序号，从 0 开始")
     start: float = Field(..., ge=0.0, description="起始时间，单位秒")
     end: float = Field(..., ge=0.0, description="结束时间，单位秒")
-    ko: str = Field(..., description="韩语原文")
+    ko: str = Field(..., description="原片原文（韩语 / 日语 / 其他语种）")
     zh: str = Field(default="", description="中文译文，翻译阶段前为空串")
 
     @field_validator("end")
@@ -117,13 +123,24 @@ class EffectsConfig(BaseModel):
 class SubtitleStyleConfig(BaseModel):
     """字幕渲染样式（M3 渲染模块消费，字段已冻结）。"""
 
-    mode: Literal["bilingual_zh_ko", "zh_only"] = Field(
-        default="bilingual_zh_ko", description="双语对照或仅中文"
+    mode: Literal["zh_only"] = Field(
+        default="zh_only", description="字幕渲染模式（v3.0 起仅纯中文）"
     )
     font_size: int = Field(default=52, ge=20, le=120, description="字号")
     primary_color: str = Field(default="#FFFFFF", description="字幕主色（十六进制）")
     outline_color: str = Field(default="#000000", description="字幕描边色（十六进制）")
     margin_v: int = Field(default=160, ge=0, le=500, description="底部垂直边距（像素）")
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _normalize_mode(cls, v: object) -> str:
+        """把历史双语模式（含空值 / 未知值）统一归一化为纯中文。
+
+        v3.0 移除了「中 + 外」双语对照渲染，旧配方 JSON（本地 SQLite 历史任务）
+        里仍可能存着 ``"bilingual_zh_ko"``。此处只做**读取期归一化**，不写回、
+        不删除任何历史数据；未知值同样收敛到纯中文，避免整份配方反序列化报错。
+        """
+        return "zh_only"
 
 
 class RemixRecipe(BaseModel):
@@ -201,7 +218,10 @@ class TaskCreate(BaseModel):
         description="下载完成后是否暂停等待人工剪裁去广告（auto_pipeline=True 时自动跳过）",
     )
     glossary: dict[str, str] = Field(
-        default_factory=dict, description="韩综专有名词映射表（韩文原词 → 中文译名）"
+        default_factory=dict, description="专有名词映射表（原片原词 → 中文译名）"
+    )
+    source_language: SourceLanguage = Field(
+        default="ko", description="原片语种：ko 韩语 / ja 日语 / auto 自动检测"
     )
 
 
@@ -224,6 +244,9 @@ class TaskResponse(BaseModel):
     demucs_enabled: bool = False
     pause_for_trim: bool = True
     glossary: dict[str, str] = Field(default_factory=dict)
+    source_language: SourceLanguage = Field(
+        default="ko", description="原片语种：ko 韩语 / ja 日语 / auto 自动检测"
+    )
 
     workdir: str | None = None
     source_path: str | None = None

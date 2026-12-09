@@ -14,8 +14,11 @@
 
 - **Pass 2（带上下文精翻，纯文本模型）**
   每批 25 条，用户提示词携带：与本批时间区间重叠的画面台账、前 5 句已译对照
-  （仅供参考）、本批待译字幕、后 3 句韩文预读（仅供理解断句与反转语气），
+  （仅供参考）、本批待译字幕、后 3 句原文预读（仅供理解断句与反转语气），
   构成「前 5 后 3」双向滑窗，显著改善跨句断裂与语体不一致。
+
+语种支持（v3.0）：``ko`` 韩语 / ``ja`` 日语 / ``auto`` 自动检测。语种只影响
+**提示词措辞**（该语种怎么称呼、术语表怎么描述），翻译目标恒为简体中文。
 
 安全铁律：**API Key 绝不出现在日志、异常文本或任何返回体中**；异常信息里的
 密钥一律经 :meth:`SubtitleTranslator._scrub` 脱敏。
@@ -36,7 +39,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ..schemas import SubtitleItem
+from ..schemas import SourceLanguage, SubtitleItem
 
 logger = logging.getLogger(__name__)
 
@@ -159,12 +162,16 @@ class SubtitleTranslator:
         workdir: Path | None = None,
         duration: float | None = None,
         video_meta: dict[str, Any] | None = None,
+        source_language: SourceLanguage = "ko",
     ) -> list[SubtitleItem]:
         """批译全部字幕，返回填充 ``zh`` 的新列表（不修改入参对象）。
 
         ``video_path`` 指向代理片或源片（Pass 1 抽帧用）；``workdir`` 是任务
         工作目录（关键帧临时目录落在这里，函数结束即清理）；``video_meta``
         是 yt-dlp 采集的标题/简介/标签等元数据。
+
+        ``source_language`` 指定原片语种（``ko`` / ``ja`` / ``auto``），只影响
+        提示词中对原片语言的称谓与术语表措辞，翻译目标恒为简体中文。
         """
         if not self.api_key:
             raise TranslatorError(
@@ -173,6 +180,7 @@ class SubtitleTranslator:
             )
         if not items:
             return []
+        language = _normalize_source_language(source_language)
         user_glossary = dict(glossary or {})
         # 先清空，避免上一次调用的残留被当成本次结果。
         self.last_fallback_ids = []
@@ -196,6 +204,7 @@ class SubtitleTranslator:
                 duration=duration,
                 video_meta=video_meta,
                 on_progress=on_progress,
+                source_language=language,
             )
             merged_glossary = {**auto_glossary, **user_glossary}
             if on_progress:
@@ -217,10 +226,11 @@ class SubtitleTranslator:
                     glossary=merged_glossary,
                     show_brief=brief,
                     scene_notes=scene_notes,
+                    source_language=language,
                 )
                 for item in batch:
                     zh = mapping.get(item.id)
-                    # 兜底：模型漏译/空串一律回退韩文原文，保证流程不崩。
+                    # 兜底：模型漏译/空串一律回退原片原文，保证流程不崩。
                     if zh:
                         item.zh = self._sanitize(zh)
                     else:
@@ -240,10 +250,10 @@ class SubtitleTranslator:
                 shutil.rmtree(keyframe_dir, ignore_errors=True)
 
         if fallback_ids:
-            # 静默兜底是本项目最忌讳的失败形态：字幕看起来"翻译完成"却仍是韩语。
+            # 静默兜底是本项目最忌讳的失败形态：字幕看起来"翻译完成"却仍是原片语言。
             # 必须留下显式痕迹，交由调用方广播到前端日志。
             logger.warning(
-                "翻译兜底：%d/%d 条未获得中文译文，已保留韩文原文（ids=%s）",
+                "翻译兜底：%d/%d 条未获得中文译文，已保留原片原文（ids=%s）",
                 len(fallback_ids), total, fallback_ids[:20],
             )
         self.last_fallback_ids = fallback_ids
@@ -261,6 +271,7 @@ class SubtitleTranslator:
         duration: float | None,
         video_meta: dict[str, Any] | None,
         on_progress: ProgressHook | None = None,
+        source_language: SourceLanguage = "ko",
     ) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
         """抽取关键帧并让视觉模型产出背景简报 / 术语表 / 画面台账。
 
@@ -285,6 +296,7 @@ class SubtitleTranslator:
                 frames=frames,
                 video_meta=meta,
                 subtitle_sample=sample,
+                source_language=source_language,
             )
         except _ImagesUnsupportedError:
             logger.warning("当前模型不支持图片输入，降级为纯文本摘要")
@@ -293,6 +305,7 @@ class SubtitleTranslator:
                     frames=[],
                     video_meta=meta,
                     subtitle_sample=sample,
+                    source_language=source_language,
                 )
             except TranslatorError:
                 logger.warning("百炼视觉摘要调用失败，翻译将以纯文本方式继续")
@@ -315,6 +328,7 @@ class SubtitleTranslator:
         frames: list[tuple[str, str]],
         video_meta: dict[str, Any],
         subtitle_sample: list[SubtitleItem],
+        source_language: SourceLanguage = "ko",
     ) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
         """向视觉模型请求背景简报 / 术语表 / 画面台账。"""
         content: list[dict[str, Any]] = []
@@ -322,13 +336,21 @@ class SubtitleTranslator:
             content.append({"type": "text", "text": label})
             content.append({"type": "image_url", "image_url": {"url": data_url}})
         content.append(
-            {"type": "text", "text": self._build_visual_text(video_meta, subtitle_sample)}
+            {
+                "type": "text",
+                "text": self._build_visual_text(
+                    video_meta, subtitle_sample, source_language
+                ),
+            }
         )
 
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": _VISUAL_SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": _visual_system_prompt(source_language),
+                },
                 {"role": "user", "content": content},
             ],
             "stream": False,
@@ -452,10 +474,15 @@ class SubtitleTranslator:
 
     @staticmethod
     def _build_visual_text(
-        video_meta: dict[str, Any], subtitle_sample: list[SubtitleItem]
+        video_meta: dict[str, Any],
+        subtitle_sample: list[SubtitleItem],
+        source_language: SourceLanguage = "ko",
     ) -> str:
         """拼装 Pass 1 的文本部分：视频元数据 + 抽样字幕。"""
-        lines: list[str] = ["以下是该韩综视频的元数据与字幕抽样，请据此建立全局理解。"]
+        profile = _language_profile(source_language)
+        lines: list[str] = [
+            f"以下是该{profile['content']}视频的元数据与字幕抽样，请据此建立全局理解。"
+        ]
         title = str(video_meta.get("title") or "").strip()
         if title:
             lines.append(f"标题：{title}")
@@ -469,7 +496,7 @@ class SubtitleTranslator:
         if isinstance(tags, list) and tags:
             lines.append("标签：" + "、".join(str(t) for t in tags[:15]))
         if subtitle_sample:
-            lines.append("字幕抽样（韩文原文）：")
+            lines.append(f"字幕抽样（{profile['script']}原文）：")
             for item in subtitle_sample:
                 lines.append(f"[{item.id}] {item.ko}")
         return "\n".join(lines)
@@ -486,11 +513,12 @@ class SubtitleTranslator:
         glossary: dict[str, str],
         show_brief: str,
         scene_notes: list[dict[str, Any]],
+        source_language: SourceLanguage = "ko",
     ) -> dict[int, str]:
         """翻译单批（含双向滑窗上下文），返回 ``{id: 译文}``。
 
         批内重试耗尽仍不完整时，**保留匹配条数最多的那次结果**，只把真正缺失
-        的 id 交由调用方回退韩文原文——绝不因为一条缺失就丢掉整批 24 条成果。
+        的 id 交由调用方回退原片原文——绝不因为一条缺失就丢掉整批 24 条成果。
         """
         required_ids = {item.id for item in batch}
         retry_hint: str | None = None
@@ -500,6 +528,7 @@ class SubtitleTranslator:
             messages = self._build_batch_messages(
                 batch, context, lookahead, glossary, show_brief, scene_notes,
                 retry_hint=retry_hint,
+                source_language=source_language,
             )
             payload = {
                 "model": self.text_model,
@@ -539,7 +568,7 @@ class SubtitleTranslator:
             )
 
         logger.error(
-            "翻译批次 %s 重试 %d 次后仍不完整，缺失条目回退韩文原文",
+            "翻译批次 %s 重试 %d 次后仍不完整，缺失条目回退原片原文",
             sorted(required_ids), self.max_retries,
         )
         return best_mapping
@@ -553,9 +582,10 @@ class SubtitleTranslator:
         show_brief: str,
         scene_notes: list[dict[str, Any]],
         retry_hint: str | None = None,
+        source_language: SourceLanguage = "ko",
     ) -> list[dict[str, str]]:
         """构造 Pass 2 的 system/user 消息（含画面台账与前后双向滑窗）。"""
-        system = _BATCH_SYSTEM_PROMPT.replace(
+        system = _batch_system_prompt(source_language).replace(
             "__BRIEF_BLOCK__", self._format_brief(show_brief)
         ).replace("__GLOSSARY_BLOCK__", self._format_glossary(glossary))
 
@@ -576,10 +606,13 @@ class SubtitleTranslator:
         user_lines.append("请翻译以下字幕（仅输出这些 id 的 JSON）：")
         user_lines.extend(f"[{item.id}] {item.ko}" for item in batch)
 
-        # 4) 后 3 句韩文预读（仅供理解断句与反转语气，严禁输出）
+        # 4) 后 3 句原文预读（仅供理解断句与反转语气，严禁输出）
         if lookahead:
             user_lines.append("")
-            user_lines.append("以下是紧接着的后续韩文原文（仅供理解断句与反转语气，严禁翻译或输出）：")
+            user_lines.append(
+                "以下是紧接着的后续原文"
+                "（仅供理解断句与反转语气，严禁翻译或输出）："
+            )
             user_lines.extend(f"[{item.id}] {item.ko}" for item in lookahead)
 
         if retry_hint:
@@ -602,7 +635,7 @@ class SubtitleTranslator:
     def _format_glossary(glossary: dict[str, str]) -> str:
         if not glossary:
             return ""
-        lines = "\n".join(f"- {ko} => {zh}" for ko, zh in glossary.items())
+        lines = "\n".join(f"- {term} => {zh}" for term, zh in glossary.items())
         return f"\n\n专有名词表（必须使用表中译名，不得另译）：\n{lines}"
 
     @staticmethod
@@ -836,40 +869,86 @@ class SubtitleTranslator:
 
 # ---- 提示词 ---------------------------------------------------------------
 
-_VISUAL_SYSTEM_PROMPT = """你是韩综内容策划与字幕译者助理，负责在批量翻译前为整集建立「剧情背景 + 术语表 + 画面台账」。
+# 语种档案：只影响提示词里对原片语言的称谓与措辞，翻译目标恒为简体中文。
+_LANGUAGE_PROFILES: dict[str, dict[str, str]] = {
+    "ko": {
+        "role": "资深韩综字幕翻译",
+        "task": "为中国观众翻译韩语综艺字幕",
+        "content": "韩综",
+        "script": "韩文",
+    },
+    "ja": {
+        "role": "资深日综字幕翻译",
+        "task": "为中国观众翻译日语综艺字幕",
+        "content": "日综",
+        "script": "日文",
+    },
+    "auto": {
+        "role": "资深综艺字幕翻译",
+        "task": "为中国观众翻译原片语种（韩语或日语）的综艺字幕",
+        "content": "综艺",
+        "script": "原片",
+    },
+}
+
+
+def _normalize_source_language(language: str | None) -> str:
+    """把语种参数归一到受支持的取值（ko / ja / auto），非法值回落 ``ko``。"""
+    candidate = str(language or "").strip().lower()
+    if candidate not in _LANGUAGE_PROFILES:
+        return "ko"
+    return candidate
+
+
+def _language_profile(language: str | None) -> dict[str, str]:
+    """取（归一后的）语种档案。"""
+    return _LANGUAGE_PROFILES[_normalize_source_language(language)]
+
+
+_VISUAL_SYSTEM_PROMPT_TEMPLATE = """你是{content}内容策划与字幕译者助理，负责在批量翻译前为整集建立「剧情背景 + 术语表 + 画面台账」。
 
 你将看到若干张按时间顺序抽取的关键帧（每张前面有 [mm:ss] 时间标签），以及该视频的标题、简介、标签与部分字幕抽样。
 
 请输出**一个 JSON 对象**，只包含以下三个字段：
-{
+{{
   "show_brief": "150~250 字的整集背景说明：节目类型、主要人物关系与称呼/语气（例如谁对谁用敬语或平语、喜剧角色反差人设）、说话人身份、笑点与语气基调",
-  "auto_glossary": {"韩文原词": "中文译名"},
-  "scene_notes": [{"start": 0.0, "end": 60.0, "note": "该时间段的画面场景、人物动作，以及画面上出现的韩文花字或人名条"}]
-}
+  "auto_glossary": {{"{script}原词": "中文译名"}},
+  "scene_notes": [{{"start": 0.0, "end": 60.0, "note": "该时间段的画面场景、人物动作，以及画面上出现的{script}花字或人名条"}}]
+}}
 
 要求：
 1. 只输出 JSON，不要输出解释、markdown 代码块或多余文字；
 2. auto_glossary 只收录反复出现、且直译会出错的专有名词（人名、节目专属称呼、梗、店名、绰号）；
-3. scene_notes 的 start/end 为该画面台账覆盖的秒数区间，画面里的韩文花字请原样抄录；
+3. scene_notes 的 start/end 为该画面台账覆盖的秒数区间，画面里的{script}花字请原样抄录；
 4. 若某个字段没有可用信息，输出空字符串或空对象即可。""".strip()
 
-_BATCH_SYSTEM_PROMPT = """你是资深韩综字幕翻译，为中国观众翻译韩语综艺字幕。
+_BATCH_SYSTEM_PROMPT_TEMPLATE = """你是{role}，{task}。
 
 翻译风格要求：
 1. 地道口语化、会接梗，符合中国网友的表达习惯，杜绝翻译腔与机翻味；
 2. 译文长度贴合原句节奏，适合屏幕字幕快速阅读，不要自行扩写或加戏；
 3. 敬语、语气词按中文口语习惯自然转化，不要逐字硬翻；
 4. 结合全片背景简报与画面提示理解说话人、花字与反转语境；
-5. 跨行连句自然分配：相邻两条韩文原文若明显是同一句话被时间轴拆成两行，
+5. 跨行连句自然分配：相邻两条{script}原文若明显是同一句话被时间轴拆成两行，
    请结合前后窗口语境，按中文自然阅读断句把意思顺畅分配到对应两行，
    避免每行硬凑成割裂的短句；
-6. 容忍并纠偏语音听写同音误差：韩文原文可能存在少量本地语音转写造成的
+6. 容忍并纠偏语音听写同音误差：{script}原文可能存在少量本地语音转写造成的
    同音/近音错别字，请结合全片背景简报、术语表与画面花字理解真实语义后意译，
    切勿按错字字面意思硬翻；
-7. 输出严格的 JSON 对象，形如 {"translations": [{"id": 整数, "zh": "中文译文"}]}，
+7. 输出严格的 JSON 对象，形如 {{"translations": [{{"id": 整数, "zh": "中文译文"}}]}}，
    只翻译本批字幕，不要输出上文、后文、解释、注释或 markdown 代码块。
 __BRIEF_BLOCK__
 __GLOSSARY_BLOCK__""".strip()
+
+
+def _visual_system_prompt(language: str | None) -> str:
+    """按语种生成 Pass 1 的 system 提示词。"""
+    return _VISUAL_SYSTEM_PROMPT_TEMPLATE.format(**_language_profile(language))
+
+
+def _batch_system_prompt(language: str | None) -> str:
+    """按语种生成 Pass 2 的 system 提示词（不含简报/术语表区块）。"""
+    return _BATCH_SYSTEM_PROMPT_TEMPLATE.format(**_language_profile(language))
 
 
 # ---- 小工具 ---------------------------------------------------------------

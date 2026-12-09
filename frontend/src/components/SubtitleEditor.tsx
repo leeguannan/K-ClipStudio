@@ -1,5 +1,5 @@
 /**
- * 双语字幕校对台：左侧代理预览流（挂载实时字幕），右侧「韩文原文 / 中文译文」对照表。
+ * 字幕校对台：左侧代理预览流（挂载实时字幕），右侧「原片原文 / 中文译文」对照表。
  *
  * 所改即所见：
  * - 画面字幕直接渲染当前 subtitles（即用户正在编辑的草稿），右侧改一个字，画面同步更新；
@@ -9,8 +9,8 @@
  * - 「时间」列可直接改起止时间：± 按钮微调、直接输入时间码、或「设为此刻」取当前播放位置；
  *   起止时间被改动后，画面叠加层按新的时间轴重新命中（暂停态同样立即生效）；
  * - 「+ 新增字幕」展开内联录入卡片（不用弹窗，免得盖住左侧画面）：
- *   可补写缺失台词、片名与屏幕花字；韩文可留空，纯中文条目也能落表；
- * - 韩文原文与中文译文两列都可编辑；每行序号下方可删除单条。
+ *   可补写缺失台词、片名与屏幕花字；原文可留空，纯中文条目也能落表；
+ * - 原片原文与中文译文两列都可编辑；每行序号下方可删除单条。
  *   增删后 id 统一重排为 0..n，保证「按 id 定位行」不错位。
  *
  * 降级策略：
@@ -64,7 +64,7 @@ export interface SubtitleEditorProps {
 }
 
 /**
- * 字幕表列宽：序号 / 时间 / 韩文 / 中文。
+ * 字幕表列宽：序号 / 时间 / 原文 / 中文。
  *
  * 必须自带 `grid`：`grid-cols-*` 只写 `grid-template-columns`，不写 `display: grid`
  * 的话整块仍是普通流式布局，四个单元格会挤成一行，序号与时间粘成「000:08.7」。
@@ -74,8 +74,6 @@ const GRID_COLUMNS =
 
 /** 逻辑画布基准宽度（竖屏 1080）：字幕字号按视频显示宽度等比缩放，与成片比例一致。 */
 const LOGICAL_CANVAS_WIDTH = 1080;
-/** 韩文字号相对中文主字号的缩放比，与后端 ASS 编译一致（ko_font_scale）。 */
-const KO_FONT_SCALE = 0.72;
 /**
  * 叠加层距视频底部的距离：必须让开原生控制条。
  *
@@ -364,7 +362,7 @@ function NewSubtitleForm({
     return applyField(field, roundTenth(current), "direct");
   };
 
-  /** 韩文与中文至少填一项，纯空白提交没有意义。 */
+  /** 原文字词与中文至少填一项，纯空白提交没有意义。 */
   const canSubmit = ko.trim().length > 0 || zh.trim().length > 0;
 
   return (
@@ -404,7 +402,7 @@ function NewSubtitleForm({
           onChange={(event) => setKo(event.target.value)}
           rows={2}
           spellCheck={false}
-          placeholder="可选：韩文原文或屏幕花字（纯中文片名可留空）"
+          placeholder="可选：原片台词或花字（纯中文片名可留空）"
           className="studio-input resize-y"
         />
         <textarea
@@ -427,7 +425,7 @@ function NewSubtitleForm({
             插入字幕表
           </button>
           {canSubmit ? null : (
-            <p className="text-[11px] text-zinc-500">韩文与中文至少填写一项</p>
+            <p className="text-[11px] text-zinc-500">原文字词与中文至少填写一项</p>
           )}
         </div>
       </div>
@@ -457,7 +455,7 @@ export function SubtitleEditor({
   const [selectedId, setSelectedId] = useState<number | null>(null);
   /** 当前播放命中的字幕行 id。 */
   const [playingId, setPlayingId] = useState<number | null>(null);
-  /** 画面字幕显示开关，默认开启（便于与原片自带韩字对照）。 */
+  /** 画面字幕显示开关，默认开启（便于与原片自带字幕对照）。 */
   const [overlayOn, setOverlayOn] = useState(true);
   /** 是否正在播放：只决定要不要跑 requestAnimationFrame 轮询。 */
   const [isPlaying, setIsPlaying] = useState(false);
@@ -595,7 +593,7 @@ export function SubtitleEditor({
     );
   };
 
-  /** 编辑韩文原文：按 id 替换单条，允许留空（纯中文片名 / 花字条目）。 */
+  /** 编辑原片原文：按 id 替换单条，允许留空（纯中文片名 / 花字条目）。 */
   const handleKoChange = (item: SubtitleItem, value: string) => {
     onSubtitlesChange(
       subtitles.map((s) => (s.id === item.id ? { ...s, ko: value } : s)),
@@ -717,10 +715,6 @@ export function SubtitleEditor({
   );
   const scale = frameWidth > 0 ? frameWidth / LOGICAL_CANVAS_WIDTH : 0;
   const zhFontSize = Math.max(12, Math.round(style.font_size * scale));
-  const koFontSize = Math.max(
-    10,
-    Math.round(style.font_size * KO_FONT_SCALE * scale),
-  );
   const strokeWidth = Math.max(1, Math.round(zhFontSize * 0.08));
   const overlayBottom = OVERLAY_BOTTOM;
 
@@ -730,12 +724,8 @@ export function SubtitleEditor({
     return subtitles.find((item) => item.id === playingId) ?? null;
   }, [subtitles, playingId]);
 
-  /** 译文缺失时回退韩文原文，与后端 ASS 编译行为一致。 */
+  /** 译文缺失时回退原片原文，与后端 ASS 编译行为一致。 */
   const overlayText = activeSubtitle ? activeSubtitle.zh || activeSubtitle.ko : "";
-  const showKo =
-    Boolean(activeSubtitle?.zh) &&
-    style.mode === "bilingual_zh_ko" &&
-    Boolean(activeSubtitle?.ko);
 
   /** 描边 + 投影：亮画面压得住，暗画面也不糊。 */
   const outlineText = {
@@ -749,7 +739,7 @@ export function SubtitleEditor({
   return (
     <section className="studio-panel p-4">
       <header className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-zinc-100">双语字幕校对</h2>
+        <h2 className="text-sm font-semibold text-zinc-100">中文字幕校对</h2>
         <div className="flex items-center gap-3 text-xs text-zinc-400">
           <span>{subtitles.length} 条字幕</span>
           <span>总时长 {formatSeconds(totalDuration)}</span>
@@ -819,18 +809,6 @@ export function SubtitleEditor({
                     >
                       {overlayText}
                     </p>
-                    {showKo ? (
-                      <p
-                        className="m-0 mt-0.5 font-semibold leading-tight"
-                        style={{
-                          fontSize: koFontSize,
-                          color: style.primary_color,
-                          ...outlineText,
-                        }}
-                      >
-                        {activeSubtitle?.ko}
-                      </p>
-                    ) : null}
                   </div>
                 </div>
               ) : null}
@@ -879,7 +857,7 @@ export function SubtitleEditor({
                 >
                   <span>序号</span>
                   <span>时间</span>
-                  <span>韩文原文</span>
+                  <span>原文（对照/可编辑）</span>
                   <span>中文译文（可编辑）</span>
                 </div>
 

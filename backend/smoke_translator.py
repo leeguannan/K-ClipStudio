@@ -6,7 +6,7 @@ v2.0 起翻译链路彻底去 Ollama 化：``SubtitleTranslator`` 走阿里云�
 - **Pass 1（看片摘要）**：本地 ffmpeg 抽至多 20 张关键帧 + yt-dlp 元数据 +
   抽样字幕 → 视觉模型产出 ``show_brief`` / ``auto_glossary`` / ``scene_notes``；
 - **Pass 2（双向滑窗精译）**：每批 25 条，提示词携带画面台账 + 前 5 句已译 +
-  本批待译 + 后 3 句韩文预读。
+  本批待译 + 后 3 句原文预读。
 
 本脚本用 **Mock HTTP 响应**把以下铁律固化成断言（离线，不发任何网络请求）：
 
@@ -19,8 +19,10 @@ v2.0 起翻译链路彻底去 Ollama 化：``SubtitleTranslator`` 走阿里云�
 6. 模型不支持图片输入时自动降级为纯文本摘要，不卡死流水线；
 7. Pass 2 提示词确实携带「前 5 后 3」双向滑窗与 ``scene_notes`` 画面台账；
 8. 输出兼容 ``zh`` / ``text`` / ``translation`` 三种字段名；批内部分成功时
-   **保留已译条目**，只把缺失 id 回退韩文并记入 ``last_fallback_ids``；
-9. ``401/403/404`` 不重试直接失败；``429`` 与 ``5xx`` 退避重试。
+   **保留已译条目**，只把缺失 id 回退原文并记入 ``last_fallback_ids``；
+9. ``401/403/404`` 不重试直接失败；``429`` 与 ``5xx`` 退避重试；
+10. 原片语种 ``ko`` / ``ja`` / ``auto`` 只切换提示词语境（韩综 / 日综 / 原片），
+    翻译目标恒为简体中文；非法语种回落 ``ko``。
 
 用法::
 
@@ -451,7 +453,7 @@ async def check_sliding_window_and_scene_notes() -> None:
         # 只输出「本批」id：取提示词中「请翻译以下字幕」段落里的 id。
         text = (payload.get("messages") or [{}, {}])[1].get("content", "")
         head = text.split("请翻译以下字幕（仅输出这些 id 的 JSON）：")[1]
-        head = head.split("以下是紧接着的后续韩文原文")[0]
+        head = head.split("以下是紧接着的后续原文")[0]
         batch_ids = []
         for row in head.splitlines():
             row = row.strip()
@@ -478,7 +480,7 @@ async def check_sliding_window_and_scene_notes() -> None:
         if "请翻译以下字幕（仅输出这些 id 的 JSON）：" not in text:
             return []
         head = text.split("请翻译以下字幕（仅输出这些 id 的 JSON）：")[1]
-        head = head.split("以下是紧接着的后续韩文原文")[0]
+        head = head.split("以下是紧接着的后续原文")[0]
         ids: list[int] = []
         for row in head.splitlines():
             row = row.strip()
@@ -494,7 +496,7 @@ async def check_sliding_window_and_scene_notes() -> None:
     if target is not None:
         text = mock.user_text(target)
         ctx_part = text.split("以下是前序已完成译文")[1].split("请翻译以下字幕")[0]
-        look_part = text.split("以下是紧接着的后续韩文原文")[1]
+        look_part = text.split("以下是紧接着的后续原文")[1]
         ctx_ids = [
             int(line.strip()[1 : line.strip().index("]")])
             for line in ctx_part.splitlines()
@@ -506,7 +508,7 @@ async def check_sliding_window_and_scene_notes() -> None:
             if line.strip().startswith("[") and "]" in line
         ]
         check("前文窗口为 5 条已译", len(ctx_ids) == 5, str(ctx_ids))
-        check("后文窗口为 3 条韩文预读", len(look_ids) == 3, str(look_ids))
+        check("后文窗口为 3 条原文预读", len(look_ids) == 3, str(look_ids))
         check(
             "已译上下文带 ko => zh 形式",
             "=>" in ctx_part,
@@ -560,7 +562,7 @@ async def check_field_alias_and_partial_success() -> None:
         out = await translator2.translate(_make_items(3))
     check("部分成功：已译条目保留", out[0].zh == "第一条", out[0].zh)
     check(
-        "部分成功：缺失条目回退韩文原文",
+        "部分成功：缺失条目回退原文",
         out[1].zh == "한국어 문장 2" and out[2].zh == "한국어 문장 3",
         str([(o.id, o.zh) for o in out]),
     )
@@ -909,6 +911,75 @@ async def check_prompt_contracts() -> None:
         )
 
 
+async def _capture_prompts(language: str) -> tuple[str, str]:
+    """跑一遍翻译并返回 ``(Pass1 system, Pass2 system)`` 提示词。"""
+    translator = SubtitleTranslator(
+        api_key=FAKE_KEY,
+        base_url=FAKE_BASE_URL,
+        batch_size=2,
+        context_size=2,
+        lookahead_size=1,
+    )
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        return _ok(json.dumps({"translations": [{"id": 1, "zh": "你好"}]}, ensure_ascii=False))
+
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        await translator.translate(_make_items(2), source_language=language)  # type: ignore[arg-type]
+    pass1 = mock.by_stage("pass1")
+    pass2 = mock.by_stage("pass2")
+    return (
+        mock.system_text(pass1[0]) if pass1 else "",
+        mock.system_text(pass2[0]) if pass2 else "",
+    )
+
+
+async def check_source_language_prompts() -> None:
+    """原片语种只切换提示词语境，翻译目标恒为简体中文。"""
+    ko_p1, ko_p2 = await _capture_prompts("ko")
+    ja_p1, ja_p2 = await _capture_prompts("ja")
+    auto_p1, auto_p2 = await _capture_prompts("auto")
+
+    check("韩语档：Pass 1 称「韩综 / 韩文」", "韩综" in ko_p1 and "韩文" in ko_p1, ko_p1[:120])
+    check("韩语档：Pass 2 为资深韩综字幕翻译", "资深韩综字幕翻译" in ko_p2, ko_p2[:120])
+
+    check("日语档：Pass 1 称「日综 / 日文」", "日综" in ja_p1 and "日文" in ja_p1, ja_p1[:120])
+    check("日语档：Pass 2 为资深日综字幕翻译", "资深日综字幕翻译" in ja_p2, ja_p2[:120])
+    check("日语档：Pass 2 用「日文原文」措辞", "日文原文" in ja_p2, ja_p2[:200])
+
+    check("自动档：Pass 1 称「综艺 / 原片」", "综艺" in auto_p1 and "原片" in auto_p1, auto_p1[:120])
+    check("自动档：Pass 2 用「原片原文」措辞", "原片原文" in auto_p2, auto_p2[:200])
+    check(
+        "自动档：Pass 2 交代原片语种可能是韩语或日语",
+        "韩语或日语" in auto_p2,
+        auto_p2[:200],
+    )
+
+    for label, p2 in (("韩语", ko_p2), ("日语", ja_p2), ("自动", auto_p2)):
+        check(
+            f"{label}档：输出目标恒为中文译文",
+            '"zh": "中文译文"' in p2 and "不要自行扩写" in p2,
+            p2[:200],
+        )
+        check(
+            f"{label}档：不出现逆向翻译目标",
+            "翻译成韩语" not in p2 and "翻译成日语" not in p2,
+            p2[:200],
+        )
+
+    check(
+        "非法 / 空语种回落 ko，大写 JA 归一为 ja",
+        translator_mod._normalize_source_language("xx") == "ko"
+        and translator_mod._normalize_source_language(None) == "ko"
+        and translator_mod._normalize_source_language("") == "ko"
+        and translator_mod._normalize_source_language("JA") == "ja",
+        "ko/ja/auto 归一化",
+    )
+
+
 async def main() -> int:
     await check_missing_api_key()
     await check_no_key_leak()
@@ -923,6 +994,7 @@ async def main() -> int:
     await check_model_not_found()
     await check_text_model_not_found()
     await check_prompt_contracts()
+    await check_source_language_prompts()
     await check_orchestrator_broadcast()
     if "--live" in sys.argv:
         await check_live()

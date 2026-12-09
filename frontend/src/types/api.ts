@@ -12,6 +12,7 @@
  * - TaskCreate / TaskResponse     → TaskCreate / TaskResponse
  * - TrimRequest                   → TrimRequest
  * - TaskEvent（seq=-1 为实时帧）   → TaskEvent
+ * - SourceLanguage                → SourceLanguage
  *
  * 本文件是前端唯一的后端契约入口，任何组件都不得自行声明同义结构。
  */
@@ -41,7 +42,10 @@ export type TaskEventType =
 export type OutputPreset = "portrait_1080p" | "landscape_1080p";
 export type FrameStyle = "blur_bg" | "solid_bg" | "none";
 export type ColorPreset = "none" | "vivid" | "warm";
-export type SubtitleMode = "bilingual_zh_ko" | "zh_only";
+export type SubtitleMode = "zh_only";
+
+/** 原片语种：ko 韩语 / ja 日语 / auto 由 whisper 自动检测。 */
+export type SourceLanguage = "ko" | "ja" | "auto";
 
 export interface SubtitleItem {
   id: number;
@@ -97,6 +101,8 @@ export interface TaskCreate {
   glossary: Record<string, string>;
   /** 下载完成后是否暂停等待人工剪裁去广告（auto_pipeline=true 时后端自动跳过） */
   pause_for_trim: boolean;
+  /** 原片语种：ko 韩语 / ja 日语 / auto 自动检测 */
+  source_language?: SourceLanguage;
 }
 
 /**
@@ -135,6 +141,8 @@ export interface TaskResponse {
   glossary: Record<string, string>;
   /** 下载完成后是否暂停等待人工剪裁去广告 */
   pause_for_trim: boolean;
+  /** 原片语种：ko 韩语 / ja 日语 / auto 自动检测 */
+  source_language?: SourceLanguage;
   workdir: string | null;
   source_path: string | null;
   proxy_path: string | null;

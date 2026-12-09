@@ -36,6 +36,12 @@ FFPROBE = "/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
 FAILED: list[str] = []
 PUBLISHED: list[dict] = []
 
+# 日语场景的桩译文（照抄真实百炼会产出的中文，用于断言 ASS 只烧录中文）。
+_JA_ZH = {
+    "今日はいい天気ですね": "今天天气真好",
+    "キムチ": "泡菜",
+}
+
 
 def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"{'PASS' if ok else 'FAIL'}  {name}{'  -> ' + detail if detail else ''}")
@@ -49,15 +55,28 @@ class StubASR:
     def __init__(self) -> None:
         self.audio = AudioProcessor(ffmpeg_bin=FFMPEG)
         self.last_initial_prompt: str | None = None
+        self.last_language: str | None = None
 
     async def transcribe_audio(
-        self, wav_path, workdir, on_progress=None, initial_prompt: str | None = None
+        self,
+        wav_path,
+        workdir,
+        on_progress=None,
+        initial_prompt: str | None = None,
+        language: str | None = None,
     ):
         assert Path(wav_path).is_file(), f"转写输入 WAV 不存在：{wav_path}"
-        # 编排层会注入 initial_prompt（标题/频道/术语表拼装，长度上限 160）。
+        # 编排层会注入 initial_prompt（标题/频道/术语表拼装，长度上限 160）
+        # 与 language（原片语种 ko / ja / auto）。
         self.last_initial_prompt = initial_prompt
+        self.last_language = language
         if on_progress:
             on_progress(50.0, "转写中")
+        if language == "ja":
+            return [
+                SubtitleItem(id=1, start=0.0, end=2.0, ko="今日はいい天気ですね", zh=""),
+                SubtitleItem(id=2, start=2.0, end=4.0, ko="キムチ", zh=""),
+            ]
         return [
             SubtitleItem(id=1, start=0.0, end=2.0, ko="안녕하세요", zh=""),
             SubtitleItem(id=2, start=2.0, end=4.0, ko="김치", zh=""),
@@ -65,13 +84,17 @@ class StubASR:
 
 
 class StubTranslator:
+    def __init__(self) -> None:
+        self.last_source_language: str | None = None
+
     async def translate(self, items, glossary=None, on_progress=None, **kwargs):
         # **kwargs：真实翻译器新增 video_path/workdir/duration/video_meta 等
         # 看图精翻入参，桩必须原样吞掉，否则编排层一改签名冒烟就红。
+        self.last_source_language = kwargs.get("source_language")
         glossary = glossary or {}
         out = []
         for item in items:
-            zh = glossary.get(item.ko, f"[{item.ko}]")
+            zh = glossary.get(item.ko) or _JA_ZH.get(item.ko) or f"[{item.ko}]"
             out.append(item.model_copy(update={"zh": zh}))
         if on_progress:
             on_progress(100.0, "翻译完成")
@@ -140,6 +163,7 @@ async def seed_task(
     proxy: Path,
     auto_pipeline: bool,
     pause_for_trim: bool = False,
+    source_language: str = "ko",
 ) -> None:
     await db.create_task(
         task_id=task_id,
@@ -151,6 +175,7 @@ async def seed_task(
         demucs_enabled=False,
         glossary={"김치": "泡菜"},
         pause_for_trim=pause_for_trim,
+        source_language=source_language,
     )
     await db.update_task(
         task_id,
@@ -479,6 +504,60 @@ async def main() -> None:
         "D9 幂等：重跑音频阶段不二次剪裁（时长仍落区间、applied 仍为 True）",
         plan_after.get("applied") is True and 2.5 <= retry_duration <= 3.6,
         f"duration={retry_duration:.3f}s plan={plan_after}",
+    )
+
+    # ---------- 场景 E：日语原片（source_language="ja"）----------
+    # 语种从任务一路透传到听译与翻译；成片 ASS 只烧录中文单行。
+    task_e = "pipe-ja"
+    workdir_e = TMP / "workspace" / "tasks" / task_e
+    workdir_e.mkdir(parents=True, exist_ok=True)
+    proxy_e = workdir_e / "proxy_480p.mp4"
+    proxy_e.write_bytes(source.read_bytes())
+    await seed_task(
+        db, task_e, workdir_e, source, proxy_e,
+        auto_pipeline=True, source_language="ja",
+    )
+
+    PUBLISHED.clear()
+    await orch.run_pipeline(task_e)
+    task = await db.get_task(task_e)
+    assert task is not None
+    check(
+        "E1 日语任务一路到 COMPLETED",
+        task.status == TaskStatus.COMPLETED,
+        f"status={task.status.value} error={task.error}",
+    )
+    check(
+        "E2 任务落库保留 source_language='ja'",
+        task.source_language == "ja",
+        task.source_language,
+    )
+    check(
+        "E3 语种透传到听译（language='ja'）",
+        orch._stub_asr.last_language == "ja",
+        str(orch._stub_asr.last_language),
+    )
+    check(
+        "E4 语种透传到翻译（source_language='ja'）",
+        orch._stub_translator.last_source_language == "ja",
+        str(orch._stub_translator.last_source_language),
+    )
+    check(
+        "E5 日语原文已译成中文并落库",
+        len(task.subtitles) == 2
+        and task.subtitles[0].ko == "今日はいい天気ですね"
+        and task.subtitles[0].zh == "今天天气真好",
+        str([(s.ko, s.zh) for s in task.subtitles]),
+    )
+    ass_path = workdir_e / "subs.ass"
+    ass_text = ass_path.read_text(encoding="utf-8-sig") if ass_path.is_file() else ""
+    check(
+        "E6 ASS 只烧录中文单行（不含日文原文、无 \\N 硬换行）",
+        bool(ass_text)
+        and "今天天气真好" in ass_text
+        and "今日はいい天気ですね" not in ass_text
+        and "\\N" not in ass_text,
+        ass_text[-300:],
     )
 
     await db.close()
