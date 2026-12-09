@@ -1,0 +1,504 @@
+"""音频处理与韩语转写阶段（Stage: AUDIO_PROCESSING + TRANSCRIBING）。
+
+两段式结构：
+1. :class:`AudioProcessor` 负责 ffmpeg 提取 16kHz 单声道 WAV，以及可选的
+   demucs 人声分离（``--two-stems=vocals``），所有产物落在任务 workdir 内并
+   在消费后立即删除；
+2. :class:`KoreanASR` 负责调用 mlx-whisper 做韩语转写，并把词级时间戳
+   切分/合并为 :class:`~app.schemas.SubtitleItem` 列表。
+
+内存安全铁律（16GB 统一内存的 M3）：
+    mlx-whisper 加载 large-v3-turbo 后会长期占用数 GB 统一内存，且 Python
+    进程内 ``del`` / gc 无法保证 MLX 缓冲区即时归还。因此转写**永远在独立
+    Python 子进程**中执行（:data:`_WHISPER_RUNNER` 经 stdin 喂给
+    ``sys.executable -``），JSON 结果落盘后由主进程读回；子进程一旦退出，
+    macOS 立即回收其全部统一内存，主服务进程自身从不 import mlx_whisper。
+
+与 downloader 同构：重依赖（mlx_whisper / demucs）均不在模块顶层导入，
+缺失时抛出带安装指引的 :class:`ASRError` 而非裸 ImportError，使本模块在仅
+安装 ffmpeg 的环境下仍可被导入、对纯函数后处理逻辑做单测。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import logging
+import shutil
+import sys
+import unicodedata
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from ..schemas import SubtitleItem
+
+logger = logging.getLogger(__name__)
+
+# 同步进度回调：percent 为 0-100，负值表示总量未知的 indeterminate 进度；
+# message 为人类可读阶段说明。语义与 downloader.ProgressHook 保持一致，
+# 回调内部若需跨线程，由调用方（orchestrator）负责桥接回事件循环。
+ProgressHook = Callable[[float, str], None]
+
+# ---- 默认值与切分常量 -----------------------------------------------------
+
+DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
+DEFAULT_LANGUAGE = "ko"
+
+# 单条字幕目标上限（规范硬性要求“尽量不超过 3.5 秒”）。
+MAX_SEGMENT_SECONDS = 3.5
+# 词间停顿达到该阈值视为自然句读，优先在此断句。
+PAUSE_GAP_SECONDS = 0.5
+# 短于该时长的片段在合并 pass 中尝试与邻接片段合并。
+MIN_SEGMENT_SECONDS = 0.7
+# 时间戳保留精度，与 media_info 的三位小数风格一致。
+_TIME_ROUND = 3
+
+# 提取 WAV 的固定文件名与 demucs 工作目录名（都在任务 workdir 内）。
+_WAV_NAME = "audio_16k.wav"
+_VOCALS_NAME = "vocals_16k.wav"
+_DEMUCS_DIR = "demucs_stems"
+
+
+class ASRError(RuntimeError):
+    """音频/转写阶段的统一异常类型，便于 orchestrator 区分失败来源。"""
+
+
+# ---- 独立子进程内执行的转写脚本 -------------------------------------------
+# 说明：
+# - 通过 ``python -`` 从 stdin 执行，argv 依次为 wav 路径 / 输出 JSON 路径 /
+#   模型 repo / 语言代码（见 KoreanASR._run_whisper_subprocess）；
+# - 只在子进程内 import mlx_whisper，主服务进程永不加载该库；
+# - condition_on_previous_text=False 切断段间自回归，是抑制重复幻觉最有效的
+#   运行期开关；词级重复与静音幻觉再由主进程后处理兜底；
+# - 结果写入指定 JSON 文件而非 stdout，避免 mlx/tqdm 的日志污染解析。
+_WHISPER_RUNNER = r'''
+import json
+import sys
+
+import mlx_whisper
+
+wav_path, out_json, model_name, language = sys.argv[1:5]
+result = mlx_whisper.transcribe(
+    wav_path,
+    path_or_hf_repo=model_name,
+    language=language,
+    word_timestamps=True,
+    condition_on_previous_text=False,
+)
+with open(out_json, "w", encoding="utf-8") as fh:
+    json.dump(result, fh, ensure_ascii=False)
+'''
+
+
+class AudioProcessor:
+    """ffmpeg 音频提取与可选 demucs 人声分离，全部以隔离子进程执行。"""
+
+    def __init__(
+        self,
+        ffmpeg_bin: str = "ffmpeg",
+        demucs_bin: str = "demucs",
+    ) -> None:
+        self.ffmpeg_bin = ffmpeg_bin
+        self.demucs_bin = demucs_bin
+
+    async def extract_wav(
+        self,
+        source_path: Path,
+        workdir: Path,
+        on_progress: ProgressHook | None = None,
+    ) -> Path:
+        """从源视频提取 16kHz 单声道 16-bit PCM WAV（whisper 标准输入）。"""
+        source_path = Path(source_path)
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        if not source_path.is_file():
+            raise ASRError(f"源视频不存在: {source_path}")
+        if shutil.which(self.ffmpeg_bin) is None:
+            raise ASRError(f"未找到 ffmpeg 可执行文件: {self.ffmpeg_bin}")
+
+        wav_path = workdir / _WAV_NAME
+        # -vn 丢弃视频流；-ac 1 单声道；-ar 16000 16kHz；pcm_s16le 无损 PCM，
+        # 避免压缩编码在转写前引入额外 artifacts。
+        cmd = [
+            self.ffmpeg_bin,
+            "-y",
+            "-i",
+            str(source_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            str(wav_path),
+        ]
+        if on_progress:
+            on_progress(-1.0, "正在提取 16kHz 单声道音频")
+        await self._run_ffmpeg_like(cmd, workdir, label="ffmpeg 音频提取")
+        if not wav_path.is_file() or wav_path.stat().st_size == 0:
+            raise ASRError(f"音频提取失败或输出为空: {wav_path}")
+        if on_progress:
+            on_progress(10.0, "音频提取完成")
+        logger.info("16kHz WAV 提取完成: %s", wav_path)
+        return wav_path
+
+    async def separate_vocals(
+        self,
+        wav_path: Path,
+        workdir: Path,
+        on_progress: ProgressHook | None = None,
+    ) -> Path:
+        """demucs 人声分离，返回 16kHz 单声道人声音轨，临时 stems 立即删除。
+
+        demucs 输出结构为 ``<out>/<model>/<track_stem>/{vocals,no_vocals}.wav``，
+        其中 model/track 目录取决于 demucs 版本与输入文件名，故用 rglob 定位
+        ``vocals.wav``；拿到人声后整体删除 stems 目录（含伴奏 no_vocals.wav），
+        再用 ffmpeg 统一转回 16kHz 单声道，保证转写输入规格一致。
+        """
+        wav_path = Path(wav_path)
+        workdir = Path(workdir)
+        if not wav_path.is_file():
+            raise ASRError(f"待分离音频不存在: {wav_path}")
+
+        stems_root = workdir / _DEMUCS_DIR
+        if stems_root.exists():
+            shutil.rmtree(stems_root, ignore_errors=True)
+        stems_root.mkdir(parents=True, exist_ok=True)
+
+        # 优先 PATH 中的 demucs 可执行文件；缺失时回退当前解释器 -m demucs，
+        # 兼容只在 venv 内安装、未暴露 console_script 的环境。
+        demucs_cmd: list[str]
+        if shutil.which(self.demucs_bin):
+            demucs_cmd = [self.demucs_bin]
+        else:
+            if importlib.util.find_spec("demucs") is None:
+                raise ASRError(
+                    "未找到 demucs，请在需要人声分离时执行 "
+                    "pip install demucs（会引入 torch，仅 demucs_enabled=True 时需要）"
+                )
+            demucs_cmd = [sys.executable, "-m", "demucs"]
+
+        cmd = demucs_cmd + [
+            "--two-stems=vocals",
+            "-o",
+            str(stems_root),
+            str(wav_path),
+        ]
+        if on_progress:
+            on_progress(-1.0, "demucs 正在分离人声轨")
+        try:
+            await self._run_ffmpeg_like(cmd, workdir, label="demucs 人声分离")
+            vocals = next(stems_root.rglob("vocals.wav"), None)
+            if vocals is None or not vocals.is_file():
+                raise ASRError("demucs 结束但未定位到 vocals.wav 人声音轨")
+
+            vocals_16k = workdir / _VOCALS_NAME
+            convert_cmd = [
+                self.ffmpeg_bin,
+                "-y",
+                "-i",
+                str(vocals),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(vocals_16k),
+            ]
+            await self._run_ffmpeg_like(convert_cmd, workdir, label="人声轨规格归一")
+        finally:
+            # 铁律：分离结束立即删除伴奏与整个临时 stems 目录，释放硬盘空间。
+            shutil.rmtree(stems_root, ignore_errors=True)
+
+        if not vocals_16k.is_file() or vocals_16k.stat().st_size == 0:
+            raise ASRError(f"人声轨归一失败或输出为空: {vocals_16k}")
+        if on_progress:
+            on_progress(14.0, "人声分离完成，临时 stems 已清理")
+        logger.info("demucs 人声分离完成: %s", vocals_16k)
+        return vocals_16k
+
+    async def _run_ffmpeg_like(
+        self, cmd: list[str], workdir: Path, label: str
+    ) -> tuple[str, str]:
+        """统一的子进程执行器：非零退出即归一化为 ASRError 并保留尾部日志。"""
+        logger.debug("%s: %s", label, " ".join(cmd))
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(workdir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await proc.communicate()
+        if proc.returncode != 0:
+            tail = stderr_b.decode("utf-8", "replace")[-800:]
+            raise ASRError(
+                f"{label}失败(退出码 {proc.returncode}): {' '.join(cmd)}\n{tail}"
+            )
+        return (
+            stdout_b.decode("utf-8", "replace"),
+            stderr_b.decode("utf-8", "replace"),
+        )
+
+
+class KoreanASR:
+    """韩语转写编排器：隔离子进程跑 mlx-whisper，主进程做字幕切分后处理。"""
+
+    def __init__(
+        self,
+        model_name: str = DEFAULT_MODEL,
+        language: str = DEFAULT_LANGUAGE,
+        ffmpeg_bin: str = "ffmpeg",
+        demucs_bin: str = "demucs",
+        python_bin: str | None = None,
+    ) -> None:
+        self.model_name = model_name
+        self.language = language
+        # 默认复用当前解释器，保证子进程与服务共享同一 venv（mlx_whisper 装在其中）。
+        self.python_bin = python_bin or sys.executable
+        self.audio = AudioProcessor(ffmpeg_bin=ffmpeg_bin, demucs_bin=demucs_bin)
+
+    async def transcribe(
+        self,
+        source_path: Path,
+        workdir: Path,
+        demucs_enabled: bool = False,
+        on_progress: ProgressHook | None = None,
+    ) -> list[SubtitleItem]:
+        """完整转写流程，返回 ``zh=""`` 的韩语字幕列表，id 从 0 递增。"""
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+
+        # 登记本次产生的全部临时音频文件，finally 中无条件删除，失败也不留垃圾。
+        temp_files: list[Path] = []
+        raw_json: Path | None = None
+        try:
+            wav = await self.audio.extract_wav(source_path, workdir, on_progress)
+            temp_files.append(wav)
+
+            if demucs_enabled:
+                vocals = await self.audio.separate_vocals(wav, workdir, on_progress)
+                temp_files.append(vocals)
+                wav = vocals
+
+            raw_json = workdir / f".whisper_raw_{uuid.uuid4().hex}.json"
+            raw = await self._run_whisper_subprocess(wav, raw_json, on_progress)
+            items = build_subtitles(raw)
+            if on_progress:
+                on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
+            logger.info("韩语转写完成: %d 条字幕", len(items))
+            return items
+        finally:
+            # 转写结束（成功或失败）立即删除临时 WAV，节省 512GB SSD 空间；
+            # 子进程此刻已退出，其占用的统一内存已由 macOS 回收。
+            for path in temp_files:
+                path.unlink(missing_ok=True)
+            if raw_json is not None:
+                raw_json.unlink(missing_ok=True)
+
+    async def _run_whisper_subprocess(
+        self,
+        wav_path: Path,
+        out_json: Path,
+        on_progress: ProgressHook | None = None,
+    ) -> dict[str, Any]:
+        """在独立 Python 子进程中执行 mlx-whisper，读回 JSON 转写结果。"""
+        # 前置依赖探测：缺库直接给安装指引，避免起一个必然 ImportError 的子进程。
+        if importlib.util.find_spec("mlx_whisper") is None:
+            raise ASRError(
+                "未安装 mlx_whisper，请先执行 pip install -r backend/requirements.txt"
+            )
+        if not Path(wav_path).is_file():
+            raise ASRError(f"送入转写的 WAV 不存在: {wav_path}")
+
+        if on_progress:
+            on_progress(-1.0, f"启动隔离转写子进程（模型 {self.model_name}）")
+        proc = await asyncio.create_subprocess_exec(
+            self.python_bin,
+            "-",  # 从 stdin 读取转写脚本
+            str(wav_path),
+            str(out_json),
+            self.model_name,
+            self.language,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr_b = await proc.communicate(input=_WHISPER_RUNNER.encode("utf-8"))
+        if proc.returncode != 0:
+            raise ASRError(
+                "mlx-whisper 子进程异常退出"
+                f"(退出码 {proc.returncode}): "
+                f"{stderr_b.decode('utf-8', 'replace')[-800:]}"
+            )
+        if not out_json.is_file():
+            raise ASRError("转写子进程未产出 JSON 结果文件")
+        try:
+            return json.loads(out_json.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ASRError(f"转写结果 JSON 无法解析: {exc}") from exc
+
+
+# ---- 纯函数后处理：词级时间戳 -> SubtitleItem（不依赖 mlx，可独立单测） ----
+
+
+def build_subtitles(raw: dict[str, Any]) -> list[SubtitleItem]:
+    """把 mlx-whisper 原始结果切分/合并为规范字幕条目。
+
+    处理顺序：展开词级时间戳 → 清洗无意义 token 与连续重复幻觉 → 按自然停顿
+    与 3.5 秒上限切句 → 过短片段邻接合并 → 构造 id 从 0 递增的 SubtitleItem。
+    """
+    words = _extract_words(raw)
+    cleaned = _dedupe_tokens(words)
+    segments = _split_segments(cleaned)
+    segments = _merge_short_segments(segments)
+
+    items: list[SubtitleItem] = []
+    for idx, seg in enumerate(segments):
+        text = _compose_text(seg)
+        if not text:
+            continue
+        start = round(seg[0]["start"], _TIME_ROUND)
+        end = round(seg[-1]["end"], _TIME_ROUND)
+        # 防御：极端情况下词级 end==start，补 50ms 满足 SubtitleItem 校验。
+        if end <= start:
+            end = round(start + 0.05, _TIME_ROUND)
+        items.append(SubtitleItem(id=idx, start=start, end=end, ko=text, zh=""))
+    return items
+
+
+def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
+    """从 segments 展开词级时间戳；缺失 words 时回退到段级文本。"""
+    words: list[dict[str, float | str]] = []
+    for segment in raw.get("segments", []) or []:
+        seg_words = segment.get("words")
+        if seg_words:
+            for w in seg_words:
+                token = str(w.get("word", "")).strip()
+                if not token:
+                    continue
+                start = _to_float(w.get("start"))
+                end = _to_float(w.get("end"))
+                if start < 0 or end < 0:
+                    continue
+                words.append({"word": token, "start": start, "end": max(end, start)})
+        else:
+            # 回退路径：word_timestamps 不可用时，整段作为一个词块参与切分。
+            token = str(segment.get("text", "")).strip()
+            if token:
+                words.append(
+                    {
+                        "word": token,
+                        "start": _to_float(segment.get("start")),
+                        "end": max(_to_float(segment.get("end")), 0.0),
+                    }
+                )
+    return words
+
+
+def _dedupe_tokens(
+    words: list[dict[str, float | str]],
+) -> list[dict[str, float | str]]:
+    """清洗无意义 token，并压缩连续重复的幻觉词。"""
+    kept: list[dict[str, float | str]] = []
+    for w in words:
+        token = str(w["word"]).strip()
+        if _is_meaningless(token):
+            continue
+        # 连续相同 token（归一化后）只保留首次出现，时间戳扩展到最后一次，
+        # 直接吞掉 whisper 常见的“네 네 네 …”“감사합니다 감사합니다 …”幻觉。
+        if kept and _normalize_token(token) == _normalize_token(str(kept[-1]["word"])):
+            kept[-1]["end"] = w["end"]
+            continue
+        kept.append({"word": token, "start": w["start"], "end": w["end"]})
+    return kept
+
+
+def _split_segments(
+    words: list[dict[str, float | str]],
+) -> list[list[dict[str, float | str]]]:
+    """按自然停顿与 3.5 秒上限把词流切成候选片段。"""
+    if not words:
+        return []
+
+    segments: list[list[dict[str, float | str]]] = []
+    current: list[dict[str, float | str]] = [words[0]]
+
+    for w in words[1:]:
+        seg_start = float(current[0]["start"])
+        gap = float(w["start"]) - float(current[-1]["end"])
+        # 优先在自然句读停顿处断句；累计时长触顶也在词边界强制断句。
+        if gap >= PAUSE_GAP_SECONDS or (
+            float(w["end"]) - seg_start >= MAX_SEGMENT_SECONDS
+        ):
+            segments.append(current)
+            current = [w]
+        else:
+            current.append(w)
+    segments.append(current)
+    return segments
+
+
+def _merge_short_segments(
+    segments: list[list[dict[str, float | str]]],
+) -> list[list[dict[str, float | str]]]:
+    """合并过短片段：与邻接片段合并后不超过 3.5 秒即吸收，避免碎片字幕。"""
+    if len(segments) <= 1:
+        return segments
+
+    merged: list[list[dict[str, float | str]]] = [segments[0]]
+    for seg in segments[1:]:
+        prev = merged[-1]
+        prev_dur = float(prev[-1]["end"]) - float(prev[0]["start"])
+        combined_dur = float(seg[-1]["end"]) - float(prev[0]["start"])
+        if prev_dur < MIN_SEGMENT_SECONDS and combined_dur <= MAX_SEGMENT_SECONDS:
+            merged[-1] = prev + seg
+        else:
+            merged.append(seg)
+    return merged
+
+
+def _compose_text(seg: list[dict[str, float | str]]) -> str:
+    """拼接片段文本，并对整段由同一短语反复构成的残留幻觉做最终压缩。"""
+    tokens = [str(w["word"]).strip() for w in seg if str(w["word"]).strip()]
+    if not tokens:
+        return ""
+    if len(tokens) > 1 and all(_normalize_token(t) == _normalize_token(tokens[0])
+                               for t in tokens):
+        tokens = tokens[:1]
+    return " ".join(tokens)
+
+
+def _is_meaningless(token: str) -> bool:
+    """空白、纯标点、纯符号（含 ♪/♫ 等音乐符号，Unicode 类别 So/Sk）视为无意义。
+
+    韩文正常音节的类别为 Lo（Letter other），不会被符号规则误伤。
+    """
+    stripped = token.strip()
+    if not stripped:
+        return True
+    return all(
+        unicodedata.category(ch).startswith(("P", "S"))
+        or ch.isspace()
+        for ch in stripped
+    )
+
+
+def _normalize_token(token: str) -> str:
+    """重复判定用的归一化：去首尾空白与句读标点，便于比较词干。"""
+    return token.strip().strip(".,!?~…·、。！？").casefold()
+
+
+def _to_float(value: object) -> float:
+    """宽松浮点解析，非法/缺失值归零（由上层时间约束兜底）。"""
+    try:
+        return max(0.0, float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0

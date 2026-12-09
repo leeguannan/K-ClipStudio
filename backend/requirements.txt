@@ -1,4 +1,4 @@
-# K-ClipStudio 后端依赖（模块 1：核心底座 + 视频采集）
+# K-ClipStudio 后端依赖（模块 1：核心底座 + 视频采集；模块 2：听译与字幕）
 # 安装：pip install -r backend/requirements.txt
 # 系统二进制 ffmpeg / ffprobe 不走 pip，macOS 用 brew install ffmpeg。
 
@@ -13,8 +13,15 @@ pydantic>=2.9
 # yt_dlp 在 downloader 内延迟导入，未安装时下载接口给出明确安装指引。
 yt-dlp>=2025.1.1
 
-# ---- ollama 能力探测的 HTTP 客户端 ----
+# ---- HTTP 客户端：ollama 能力探测 + 翻译阶段 /api/chat 调用 ----
 httpx>=0.27
 
-# ---- 可选：转写阶段（模块 2+）才需要，模块 1 不导入，按需手动安装 ----
-# mlx-whisper>=0.1.0   # Apple Silicon 本地语音转写，能力探测缺失时仅报 false
+# ---- 模块 2：韩语转写（仅 Apple Silicon，asr.py 在隔离子进程内导入）----
+# 主服务进程不 import mlx_whisper，转写在独立 Python 子进程执行，
+# 子进程退出即向 macOS 归还全部统一内存；未安装时转写接口给出明确安装指引。
+mlx-whisper>=0.1.0
+
+# ---- 模块 2 可选：demucs 人声分离（默认关闭，demucs_enabled=True 才需要）----
+# 会拉入 torch 等重依赖（约数 GB），仅高噪环境按需手动安装：
+# pip install demucs
+# demucs 以隔离子进程方式调用，结束后立即删除伴奏与临时 stems 目录。
