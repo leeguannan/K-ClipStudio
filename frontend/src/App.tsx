@@ -71,6 +71,7 @@ export default function App() {
   const [subtitleState, setSubtitleState] = useState<ActionState>(IDLE_ACTION);
   const [renderState, setRenderState] = useState<ActionState>(IDLE_ACTION);
   const [clearState, setClearState] = useState<ActionState>(IDLE_ACTION);
+  const [trimState, setTrimState] = useState<ActionState>(IDLE_ACTION);
   /** 删除任务的结果提示（成功或失败）。 */
   const [deleteNotice, setDeleteNotice] = useState<{
     kind: "success" | "error";
@@ -308,6 +309,28 @@ export default function App() {
     }
   }, [selectedTask, applyTaskUpdate, loadTasks]);
 
+  // ---- 人工剪裁关卡 -----------------------------------------------------
+
+  const handleTrim = useCallback(
+    async (body: { skip?: boolean; start?: number | null; end?: number | null }) => {
+      if (!selectedTask) return;
+      setTrimState(pendingAction("正在提交剪裁范围…"));
+      try {
+        const updated = await api.trimTask(selectedTask.id, body);
+        applyTaskUpdate(updated);
+        setTrimState(
+          successAction(body.skip ? "已确认保留全片，进入听译" : "剪裁范围已提交，开始裁剪并进入听译"),
+        );
+        void loadTasks(true);
+      } catch (cause) {
+        setTrimState(
+          errorAction(describeError(cause, "剪裁提交失败（POST /api/tasks/{id}/trim）")),
+        );
+      }
+    },
+    [selectedTask, applyTaskUpdate, loadTasks],
+  );
+
   // ---- 删除任务 ---------------------------------------------------------
 
   const handleRequestDelete = useCallback((task: TaskResponse) => {
@@ -432,6 +455,11 @@ export default function App() {
                   run: () => void handleClearCache(),
                   pending: clearState.status === "pending",
                   state: clearState,
+                },
+                trim: {
+                  run: (body) => void handleTrim(body),
+                  pending: trimState.status === "pending",
+                  state: trimState,
                 },
               }}
             />

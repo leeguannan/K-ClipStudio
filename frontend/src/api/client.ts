@@ -6,7 +6,8 @@
  *           POST /api/tasks/{id}/retry、DELETE /api/tasks/{id}/cache、
  *           GET /api/system/capabilities、
  *           PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
- *           POST /api/tasks/{id}/render、GET /api/tasks/{id}/media/proxy、
+ *           POST /api/tasks/{id}/trim、POST /api/tasks/{id}/render、
+ *           GET /api/tasks/{id}/media/proxy、
  *           GET /api/tasks/{id}/download、DELETE /api/tasks/{id}
  * 调用方仍须据 ApiError.status 优雅降级（如任务运行中返回 409、产物缺失返回 404）。
  */
@@ -19,6 +20,7 @@ import type {
   TaskCreate,
   TaskDeleteResult,
   TaskResponse,
+  TrimRequest,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -130,6 +132,19 @@ export const api = {
     return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/subtitles`, {
       method: "PUT",
       body: JSON.stringify({ subtitles }),
+    });
+  },
+
+  /**
+   * 确认剪裁范围（或跳过剪裁保留全片）。
+   *
+   * 后端只落盘剪裁计划并推进状态，物理裁剪在随后的音频处理阶段执行，
+   * 因此本请求立即返回，不会阻塞在 ffmpeg 上。
+   */
+  trimTask(taskId: string, body: TrimRequest): Promise<TaskResponse> {
+    return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/trim`, {
+      method: "POST",
+      body: JSON.stringify(body),
     });
   },
 

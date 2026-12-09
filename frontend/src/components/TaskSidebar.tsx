@@ -82,7 +82,9 @@ export function TaskSidebar({
                                 ? "bg-rose-400"
                                 : task.status === "AWAITING_REVIEW"
                                   ? "bg-amber-400"
-                                  : "bg-sky-400"
+                                  : task.status === "AWAITING_TRIM"
+                                    ? "bg-amber-400"
+                                    : "bg-sky-400"
                           }`}
                         />
                         <span className="min-w-0 flex-1">

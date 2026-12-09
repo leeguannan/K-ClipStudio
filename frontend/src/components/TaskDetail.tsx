@@ -1,18 +1,20 @@
 /**
- * 任务详情工作区：四个标签页共享同一份任务上下文。
+ * 任务详情工作区：五个标签页共享同一份任务上下文。
  *
  * - 实时监控：阶段推进 + 进度条 + 终端日志（StageMonitor / LogConsole）
+ * - 片头片尾剪裁：TrimEditor（人工关卡 AWAITING_TRIM，裁掉片头/片尾广告）
  * - 二创配方：RemixStudio（所见即所得预览 + 保存配方）
  * - 字幕校对：SubtitleEditor（双语对照 + 1080p 渲染触发）
  * - 成片导出：ExportPanel（在线预览 / 下载 MP4 / 清理缓存）
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Captions,
   Clapperboard,
   MonitorPlay,
   Rocket,
+  Scissors,
 } from "lucide-react";
 
 import { ExportPanel } from "./ExportPanel";
@@ -20,6 +22,7 @@ import { LogConsole } from "./LogConsole";
 import { RemixStudio } from "./RemixStudio";
 import { StageMonitor } from "./StageMonitor";
 import { SubtitleEditor } from "./SubtitleEditor";
+import { TrimEditor } from "./TrimEditor";
 import type { TaskMonitor } from "../hooks/useTaskMonitor";
 import type { RemixRecipe, SubtitleItem, TaskResponse } from "../types/api";
 import type { ActionState } from "../types/ui";
@@ -37,13 +40,19 @@ export interface TaskDetailProps {
     saveSubtitles: { run: () => void; pending: boolean; state: ActionState };
     render: { run: () => void; pending: boolean; state: ActionState };
     clearCache: { run: () => void; pending: boolean; state: ActionState };
+    trim: {
+      run: (body: { skip?: boolean; start?: number | null; end?: number | null }) => void;
+      pending: boolean;
+      state: ActionState;
+    };
   };
 }
 
-type TabKey = "monitor" | "recipe" | "subtitles" | "export";
+type TabKey = "monitor" | "trim" | "recipe" | "subtitles" | "export";
 
 const TABS: { key: TabKey; label: string; icon: typeof MonitorPlay }[] = [
   { key: "monitor", label: "实时监控", icon: MonitorPlay },
+  { key: "trim", label: "片头片尾剪裁", icon: Scissors },
   { key: "recipe", label: "二创配方", icon: Clapperboard },
   { key: "subtitles", label: "字幕校对", icon: Captions },
   { key: "export", label: "成片导出", icon: Rocket },
@@ -60,10 +69,24 @@ export function TaskDetail({
 }: TaskDetailProps) {
   const [tab, setTab] = useState<TabKey>("monitor");
 
-  // 切换任务时回到监控页，避免停留在上一个任务的校对/导出上下文。
+  // 切换任务时回到监控页；进入人工剪裁关卡时自动切到剪裁页。
+  // 两个维度都要覆盖：任务 ID 切换（可能切到另一个待剪裁任务）与状态流转。
+  const wasTrimmingRef = useRef(false);
+  const lastTaskIdRef = useRef(task.id);
   useEffect(() => {
-    setTab("monitor");
-  }, [task.id]);
+    const taskChanged = lastTaskIdRef.current !== task.id;
+    lastTaskIdRef.current = task.id;
+    if (task.status === "AWAITING_TRIM") {
+      wasTrimmingRef.current = true;
+      setTab("trim");
+      return;
+    }
+    // 提交剪裁（或跳过全片）后回到监控页，继续观看听译进度。
+    if (wasTrimmingRef.current || taskChanged) {
+      wasTrimmingRef.current = false;
+      setTab("monitor");
+    }
+  }, [task.id, task.status]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -101,6 +124,15 @@ export function TaskDetail({
               <LogConsole events={monitor.events} onClear={monitor.clearEvents} />
             </div>
           </div>
+        ) : null}
+
+        {tab === "trim" ? (
+          <TrimEditor
+            task={task}
+            onSubmit={actions.trim.run}
+            pending={actions.trim.pending}
+            state={actions.trim.state}
+          />
         ) : null}
 
         {tab === "recipe" ? (

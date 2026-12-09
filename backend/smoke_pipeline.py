@@ -11,6 +11,7 @@ SQLite 落库、SSE 事件落库顺序。
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -24,8 +25,8 @@ os.environ["KCLIP_WORKSPACE"] = str(TMP / "workspace")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.db import Database  # noqa: E402
-from app.orchestrator import Orchestrator  # noqa: E402
-from app.schemas import SubtitleItem, TaskStatus  # noqa: E402
+from app.orchestrator import Orchestrator, TaskConflictError  # noqa: E402
+from app.schemas import SubtitleItem, TaskStatus, TrimRequest  # noqa: E402
 from app.workers.asr import AudioProcessor  # noqa: E402
 from app.workers.downloader import VideoDownloader  # noqa: E402
 
@@ -138,6 +139,7 @@ async def seed_task(
     source: Path,
     proxy: Path,
     auto_pipeline: bool,
+    pause_for_trim: bool = False,
 ) -> None:
     await db.create_task(
         task_id=task_id,
@@ -148,6 +150,7 @@ async def seed_task(
         auto_pipeline=auto_pipeline,
         demucs_enabled=False,
         glossary={"김치": "泡菜"},
+        pause_for_trim=pause_for_trim,
     )
     await db.update_task(
         task_id,
@@ -158,6 +161,37 @@ async def seed_task(
         proxy_path=str(proxy),
         media_info={"duration": 5.0, "width": 640, "height": 360},
     )
+
+
+async def wait_for_status(
+    db: Database,
+    task_id: str,
+    targets: tuple[TaskStatus, ...],
+    timeout: float = 90.0,
+) -> TaskResponse | None:
+    """轮询任务状态直到进入目标状态之一（超时返回最后读到的任务）。"""
+    deadline = asyncio.get_running_loop().time() + timeout
+    task = None
+    while True:
+        task = await db.get_task(task_id)
+        if task is not None and task.status in targets:
+            return task
+        if asyncio.get_running_loop().time() > deadline:
+            return task
+        await asyncio.sleep(0.2)
+
+
+async def _expect_conflict(
+    orch: "TestOrchestrator", task_id: str, body: "TrimRequest | None" = None
+) -> bool:
+    """提交剪裁时若抛出 TaskConflictError 则返回 True。"""
+    try:
+        await orch.confirm_trim(
+            task_id, body if body is not None else TrimRequest(skip=True)
+        )
+    except TaskConflictError:
+        return True
+    return False
 
 
 async def main() -> None:
@@ -221,9 +255,12 @@ async def main() -> None:
         str([p["current_stage"] for p in stage_events]),
     )
     check(
-        "A4 已完成阶段：下载/音频/转写/翻译",
+        "A4 已完成阶段：下载/剪裁关卡/音频/转写/翻译",
         {s.value for s in task.completed_stages}
-        == {"DOWNLOADING", "AUDIO_PROCESSING", "TRANSCRIBING", "TRANSLATING"},
+        == {
+            "DOWNLOADING", "AWAITING_TRIM", "AUDIO_PROCESSING",
+            "TRANSCRIBING", "TRANSLATING",
+        },
         str([s.value for s in task.completed_stages]),
     )
     check(
@@ -310,11 +347,11 @@ async def main() -> None:
     check(
         # COMPLETED 是终态 status（_complete 直接 return），不进 completed_stages；
         # 前端 StageMonitor 的 done = completed.has(stage) || isDone 也印证这点。
-        "C2 六个处理阶段全部完成",
+        "C2 七个处理阶段全部完成",
         {s.value for s in task.completed_stages}
         == {
-            "DOWNLOADING", "AUDIO_PROCESSING", "TRANSCRIBING", "TRANSLATING",
-            "AWAITING_REVIEW", "RENDERING",
+            "DOWNLOADING", "AWAITING_TRIM", "AUDIO_PROCESSING", "TRANSCRIBING",
+            "TRANSLATING", "AWAITING_REVIEW", "RENDERING",
         },
         str([s.value for s in task.completed_stages]),
     )
@@ -331,6 +368,117 @@ async def main() -> None:
         "C4 自动模式不落「等待人工」提示",
         not any("等待人工校对" in p["message"] for p in PUBLISHED),
         str([p["message"] for p in PUBLISHED if p["type"] == "log"]),
+    )
+
+    # ---------- 场景 D：人工剪裁去广告（pause_for_trim=True）----------
+    # 真实 ffmpeg 剪裁闭环：停在 AWAITING_TRIM → 提交剪裁区间 → 物理裁剪
+    # → 代理片重建 → 听译 → AWAITING_REVIEW，且 retry 绝不二次剪裁。
+    task_d = "pipe-trim"
+    workdir_d = TMP / "workspace" / "tasks" / task_d
+    workdir_d.mkdir(parents=True, exist_ok=True)
+    # 剪裁会原地覆盖源片，必须用独立副本，不能污染其他场景共用的 source.mp4。
+    source_d = TMP / "source_d.mp4"
+    source_d.write_bytes(source.read_bytes())
+    proxy_d = workdir_d / "proxy_480p.mp4"
+    proxy_d.write_bytes(source.read_bytes())
+    await seed_task(
+        db, task_d, workdir_d, source_d, proxy_d,
+        auto_pipeline=False, pause_for_trim=True,
+    )
+
+    PUBLISHED.clear()
+    await orch.run_pipeline(task_d)
+    task = await db.get_task(task_d)
+    assert task is not None
+    check(
+        "D1 下载后停在 AWAITING_TRIM",
+        task.status == TaskStatus.AWAITING_TRIM
+        and task.current_stage == TaskStatus.AWAITING_TRIM,
+        f"status={task.status.value}",
+    )
+    check(
+        "D2 剪裁关卡不占用重计算锁（_running 已释放）",
+        task_d not in orch._running,
+        str(list(orch._running)),
+    )
+    check(
+        "D3 剪裁关卡等待人工，不越级进入听译",
+        not any(
+            p["current_stage"] in ("AUDIO_PROCESSING", "TRANSCRIBING")
+            for p in PUBLISHED
+            if p["type"] == "stage_change"
+        ),
+        str([p["current_stage"] for p in PUBLISHED if p["type"] == "stage_change"]),
+    )
+    check(
+        "D4 保留片段不足 1 秒被拒（409）",
+        await _expect_conflict(orch, task_d, TrimRequest(start=1.0, end=1.5)),
+        "期望 TaskConflictError: 保留片段时长不能少于 1 秒",
+    )
+    check(
+        "D4b 非待剪裁态任务提交剪裁被拒（409）",
+        await _expect_conflict(orch, task_a),
+        "期望 TaskConflictError: 仅待剪裁状态可提交剪裁",
+    )
+
+    # 提交剪裁区间 1.0s ~ 4.0s（5s 素材 → 保留 3s）
+    await orch.confirm_trim(task_d, TrimRequest(start=1.0, end=4.0))
+    task = await wait_for_status(
+        db, task_d, (TaskStatus.AWAITING_REVIEW, TaskStatus.FAILED), timeout=120.0
+    )
+    assert task is not None
+    check(
+        "D5 提交剪裁后跑到 AWAITING_REVIEW",
+        task.status == TaskStatus.AWAITING_REVIEW,
+        f"status={task.status.value} error={task.error}",
+    )
+
+    plan_path = workdir_d / "trim_plan.json"
+    plan_data = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else {}
+    check(
+        "D6 剪裁计划已落盘且 applied=True（幂等标记）",
+        plan_data.get("applied") is True
+        and abs(float(plan_data.get("start", -1)) - 1.0) < 0.01
+        and abs(float(plan_data.get("end", -1)) - 4.0) < 0.01,
+        str(plan_data),
+    )
+
+    source_after = Path(task.source_path) if task.source_path else None
+    proxy_after = Path(task.proxy_path) if task.proxy_path else None
+    if source_after and source_after.is_file():
+        _, _, src_duration = ffprobe_size(source_after)
+        check(
+            "D7 裁后源片时长落在 2.5s ~ 3.6s",
+            2.5 <= src_duration <= 3.6,
+            f"duration={src_duration:.3f}s",
+        )
+    else:
+        check("D7 裁后源片时长落在 2.5s ~ 3.6s", False, f"源片不存在: {source_after}")
+    if proxy_after and proxy_after.is_file():
+        _, _, proxy_duration = ffprobe_size(proxy_after)
+        check(
+            "D8 代理片已按裁后源片重建（时长同样落区间）",
+            2.5 <= proxy_duration <= 3.6,
+            f"duration={proxy_duration:.3f}s",
+        )
+    else:
+        check("D8 代理片已按裁后源片重建（时长同样落区间）", False, f"代理片不存在: {proxy_after}")
+
+    # 幂等验证：手动再跑一次音频处理阶段，绝不能二次剪裁。
+    await orch._stage_audio_processing(task_d)
+    task_retry = await db.get_task(task_d)
+    assert task_retry is not None
+    plan_after = json.loads(plan_path.read_text(encoding="utf-8"))
+    src_path_retry = Path(task_retry.source_path) if task_retry.source_path else None
+    retry_duration = (
+        ffprobe_size(src_path_retry)[2]
+        if src_path_retry and src_path_retry.is_file()
+        else -1.0
+    )
+    check(
+        "D9 幂等：重跑音频阶段不二次剪裁（时长仍落区间、applied 仍为 True）",
+        plan_after.get("applied") is True and 2.5 <= retry_duration <= 3.6,
+        f"duration={retry_duration:.3f}s plan={plan_after}",
     )
 
     await db.close()

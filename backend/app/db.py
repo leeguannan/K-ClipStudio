@@ -27,7 +27,7 @@ _JSON_DICT_FIELDS = ("media_info", "glossary")
 _JSON_MODEL_FIELDS = ("recipe",)
 _DATETIME_FIELDS = ("created_at", "updated_at")
 _STATUS_FIELDS = ("status", "current_stage")
-_BOOL_FIELDS = ("auto_pipeline", "demucs_enabled")
+_BOOL_FIELDS = ("auto_pipeline", "demucs_enabled", "pause_for_trim")
 
 # 进程重启时需要被判定为“僵尸态”的运行中阶段（终态/排队/待审不在此列）。
 _INTERRUPTED_STATUSES: tuple[TaskStatus, ...] = (
@@ -100,6 +100,7 @@ class Database:
                 completed_stages TEXT NOT NULL DEFAULT '[]',
                 auto_pipeline    INTEGER NOT NULL DEFAULT 0,
                 demucs_enabled   INTEGER NOT NULL DEFAULT 0,
+                pause_for_trim   INTEGER NOT NULL DEFAULT 1,
                 glossary         TEXT NOT NULL DEFAULT '{}',
                 workdir          TEXT,
                 source_path      TEXT,
@@ -145,6 +146,8 @@ class Database:
                 "ALTER TABLE tasks ADD COLUMN auto_pipeline INTEGER NOT NULL DEFAULT 0",
             "demucs_enabled":
                 "ALTER TABLE tasks ADD COLUMN demucs_enabled INTEGER NOT NULL DEFAULT 0",
+            "pause_for_trim":
+                "ALTER TABLE tasks ADD COLUMN pause_for_trim INTEGER NOT NULL DEFAULT 1",
             "glossary":
                 "ALTER TABLE tasks ADD COLUMN glossary TEXT NOT NULL DEFAULT '{}'",
         }
@@ -164,6 +167,7 @@ class Database:
         auto_pipeline: bool = False,
         demucs_enabled: bool = False,
         glossary: dict[str, str] | None = None,
+        pause_for_trim: bool = True,
     ) -> TaskResponse:
         now = datetime.now(timezone.utc).isoformat()
         # 创建即固化一份带全部安全默认值的强类型配方，后续模块只读/改这份结构。
@@ -176,12 +180,12 @@ class Database:
                 """
                 INSERT INTO tasks (
                     id, source_url, cookies_path, title, status, progress, current_stage,
-                    completed_stages, auto_pipeline, demucs_enabled, glossary,
+                    completed_stages, auto_pipeline, demucs_enabled, pause_for_trim, glossary,
                     workdir, media_info, subtitles, recipe,
                     error, created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, NULL, ?, 0, NULL,
-                    '[]', ?, ?, ?,
+                    '[]', ?, ?, ?, ?,
                     ?, '{}', '[]', ?,
                     NULL, ?, ?
                 )
@@ -193,6 +197,7 @@ class Database:
                     TaskStatus.QUEUED.value,
                     int(auto_pipeline),
                     int(demucs_enabled),
+                    int(bool(pause_for_trim)),
                     json.dumps(glossary, ensure_ascii=False),
                     workdir,
                     recipe.model_dump_json(),
@@ -419,6 +424,12 @@ class Database:
             completed_stages=completed,
             auto_pipeline=bool(row["auto_pipeline"]),
             demucs_enabled=bool(row["demucs_enabled"]),
+            # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。
+            pause_for_trim=(
+                bool(row["pause_for_trim"])
+                if "pause_for_trim" in row.keys()
+                else True
+            ),
             glossary=json.loads(row["glossary"] or "{}"),
             workdir=row["workdir"],
             source_path=row["source_path"],

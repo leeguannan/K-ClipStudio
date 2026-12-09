@@ -24,6 +24,7 @@ export interface StageMonitorProps {
 const STAGE_LABELS: Record<TaskStatus, string> = {
   QUEUED: "排队",
   DOWNLOADING: "下载采集",
+  AWAITING_TRIM: "剪裁去广告",
   AUDIO_PROCESSING: "音频处理",
   TRANSCRIBING: "语音转写",
   TRANSLATING: "翻译",
@@ -112,7 +113,7 @@ export function StageMonitor({
             />
           </div>
           <p className="mt-1.5 text-[11px] text-zinc-600">
-            进度为当前阶段的相对进度（下载 → 音频 → 转写 → 翻译 → 校对 → 渲染）。
+            进度为当前阶段的相对进度（下载 → 剪裁 → 音频 → 转写 → 翻译 → 校对 → 渲染）。
           </p>
         </div>
       </div>
@@ -177,6 +178,14 @@ export function StageMonitor({
               </button>
             </div>
           </div>
+        </div>
+      ) : null}
+
+      {task.status === "AWAITING_TRIM" ? (
+        <div className="rounded-xl border border-amber-800/70 bg-amber-950/30 p-4 text-xs leading-relaxed text-amber-200/90">
+          流水线已暂停在<b className="mx-1">待剪裁去广告</b>阶段：请前往「片头片尾剪裁」页，
+          标记要保留的连续区间（可裁掉片头/片尾广告）后确认进入听译；
+          不需要剪裁时直接点「无需剪裁，保留全片继续」即可秒过。
         </div>
       ) : null}
 

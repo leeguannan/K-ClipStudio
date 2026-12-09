@@ -28,6 +28,11 @@ from app.schemas import TaskStatus  # noqa: E402
 FAILED: list[str] = []
 TASK_ID = "smoke-task-0001"
 WORKDIR = TMP / "workspace" / "tasks" / TASK_ID
+TRIM_TASK_ID = "smoke-task-trim-0001"
+TRIM_WORKDIR = TMP / "workspace" / "tasks" / TRIM_TASK_ID
+TRIM_SKIP_TASK_ID = "smoke-task-trim-0002"
+TRIM_SKIP_WORKDIR = TMP / "workspace" / "tasks" / TRIM_SKIP_TASK_ID
+TRIM_DURATION = 10.0
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -61,7 +66,44 @@ async def seed() -> None:
     await db.close()
 
 
+async def seed_trim_tasks() -> None:
+    """写入两条「待剪裁」任务，用于 trim 路由的状态码自检。
+
+    源片用一个真实存在的空壳文件即可——路由自检只校验状态码、计划落盘与
+    阶段推进，物理剪裁由 smoke_pipeline.py 场景 D 覆盖。
+    """
+    db = Database()
+    await db.connect()
+    for task_id, workdir in (
+        (TRIM_TASK_ID, TRIM_WORKDIR),
+        (TRIM_SKIP_TASK_ID, TRIM_SKIP_WORKDIR),
+    ):
+        workdir.mkdir(parents=True, exist_ok=True)
+        fake_source = workdir / "source.mp4"
+        fake_source.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096)
+        await db.create_task(
+            task_id=task_id,
+            source_url="https://example.invalid/video",
+            workdir=str(workdir),
+            cookies_path=None,
+            output_preset="portrait_1080p",
+            auto_pipeline=False,
+            demucs_enabled=False,
+            pause_for_trim=True,
+        )
+        await db.update_task(
+            task_id,
+            status=TaskStatus.AWAITING_TRIM,
+            current_stage=TaskStatus.AWAITING_TRIM,
+            progress=100.0,
+            source_path=str(fake_source),
+            media_info={"duration": TRIM_DURATION, "width": 1920, "height": 1080},
+        )
+    await db.close()
+
+
 asyncio.run(seed())
+asyncio.run(seed_trim_tasks())
 
 RECIPE = {
     "output_preset": "landscape_1080p",
@@ -210,6 +252,90 @@ with TestClient(app) as client:
         and "attachment" not in (r.headers.get("content-disposition") or ""),
         f"got {r.status_code} cd={r.headers.get('content-disposition')!r}",
     )
+
+    # --- 6) POST /trim（人工剪裁关卡）---
+    # 路由自检只关心「状态码 + 剪裁计划落盘 + 阶段推进」，不真的跑流水线，
+    # 因此把 spawn_pipeline 换成记录器；物理剪裁闭环由 smoke_pipeline.py 场景 D 覆盖。
+    from app import main as main_mod
+
+    orch = main_mod._orchestrator
+    spawned: list[str] = []
+    original_spawn = orch.spawn_pipeline
+
+    def _record_spawn(task_id: str) -> None:
+        spawned.append(task_id)
+
+    orch.spawn_pipeline = _record_spawn  # type: ignore[method-assign]
+    try:
+        # 不存在的任务 → 404
+        r = client.post("/api/tasks/nope/trim", json={"skip": True})
+        check(
+            "POST /api/tasks/nope/trim → 404",
+            r.status_code == 404,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+
+        # 非待剪裁状态（种子任务是 AWAITING_REVIEW）→ 409
+        r = client.post(f"/api/tasks/{TASK_ID}/trim", json={"skip": True})
+        check(
+            "POST /api/tasks/{id}/trim → 409（非待剪裁态）",
+            r.status_code == 409 and "仅待剪裁状态可提交剪裁" in r.text,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+
+        # 保留区间不足 1 秒 → 409
+        r = client.post(
+            f"/api/tasks/{TRIM_TASK_ID}/trim", json={"start": 1.0, "end": 1.5}
+        )
+        check(
+            "POST /api/tasks/{id}/trim → 409（保留片段不足 1 秒）",
+            r.status_code == 409 and "保留片段时长不能少于 1 秒" in r.text,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+
+        # 正常提交保留区间 → 200 + 计划落盘 + 推进到 AUDIO_PROCESSING
+        r = client.post(
+            f"/api/tasks/{TRIM_TASK_ID}/trim", json={"start": 1.0, "end": 4.0}
+        )
+        check(
+            "POST /api/tasks/{id}/trim → 200（提交保留区间）",
+            r.status_code == 200,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+        if r.status_code == 200:
+            body = r.json()
+            check(
+                "提交剪裁后推进到 AUDIO_PROCESSING 并已放行流水线",
+                body["current_stage"] == "AUDIO_PROCESSING"
+                and body["status"] == "QUEUED"
+                and spawned == [TRIM_TASK_ID],
+                f"stage={body['current_stage']} status={body['status']} spawned={spawned}",
+            )
+            plan_file = TRIM_WORKDIR / "trim_plan.json"
+            plan = json.loads(plan_file.read_text("utf-8")) if plan_file.is_file() else {}
+            check(
+                "trim_plan.json 已落盘且 applied=False（物理剪裁前）",
+                plan.get("start") == 1.0
+                and plan.get("end") == 4.0
+                and plan.get("applied") is False,
+                str(plan),
+            )
+
+        # 跳过剪裁保留全片 → 200 + 不留剪裁计划
+        r = client.post(f"/api/tasks/{TRIM_SKIP_TASK_ID}/trim", json={"skip": True})
+        check(
+            "POST /api/tasks/{id}/trim → 200（跳过剪裁保留全片）",
+            r.status_code == 200,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+        if r.status_code == 200:
+            check(
+                "跳过剪裁不残留 trim_plan.json",
+                not (TRIM_SKIP_WORKDIR / "trim_plan.json").exists(),
+                str(list(TRIM_SKIP_WORKDIR.glob("trim_plan.json"))),
+            )
+    finally:
+        orch.spawn_pipeline = original_spawn  # type: ignore[method-assign]
 
     # --- capabilities：新增滤镜字段 ---
     r = client.get("/api/system/capabilities")

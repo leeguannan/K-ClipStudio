@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 from dataclasses import asdict, dataclass, field
@@ -38,6 +39,23 @@ _FORMAT_SELECTOR = (
 )
 _PROXY_HEIGHT = 480
 _PROXY_V_BITRATE = "1500k"
+
+# ffmpeg 候选路径：与 workers/renderer.py 的 _FFMPEG_CANDIDATE_PATHS 保持一致，
+# macOS 上 homebrew 默认的 ffmpeg 与 ffmpeg-full 是两个不同的安装，前者路径不同，
+# 剪裁只依赖编码能力（不需要 drawtext/ass），因此按「路径存在即可用」探测。
+_FFMPEG_CANDIDATE_PATHS = (
+    "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+)
+
+# 剪裁时的视频质量档：硬编用 -q:v（量化器），软编用 -crf + -preset。
+# 严禁把两套参数混用：videotoolbox 收到 -crf 会直接报错。
+_TRIM_VT_Q = "68"
+_TRIM_X264_CRF = "18"
+_TRIM_X264_PRESET = "veryfast"
+_TRIM_AUDIO_BITRATE = "192k"
 
 # 富元数据抽取上限：简介截断字符数、保留标签条数。
 _DESCRIPTION_LIMIT = 1500
@@ -89,6 +107,8 @@ class VideoDownloader:
         self.ffmpeg_bin = ffmpeg_bin
         self.ffprobe_bin = ffprobe_bin
         self._videotoolbox_ok: bool | None = None
+        # 二进制路径 → 编码器选择的缓存（不同 ffmpeg 能力可能不同）。
+        self._encoder_cache: dict[str, str] = {}
 
     # ---- 公开原子能力 ---------------------------------------------------
 
@@ -185,6 +205,104 @@ class VideoDownloader:
             raise DownloaderError(f"代理片生成失败或为空: {proxy_path}")
         logger.info("代理片生成完成: %s (encoder=%s)", proxy_path, encoder)
         return proxy_path
+
+    async def trim_video(
+        self,
+        source_path: Path,
+        output_path: Path,
+        start: float,
+        end: float,
+        *,
+        has_audio: bool = True,
+        duration: float | None = None,
+        on_progress: ProgressHook | None = None,
+    ) -> Path:
+        """精准裁剪出 ``[start, end]`` 区间的视频片段（去广告用）。
+
+        **为什么不用 ``-c copy``**：YouTube MP4 的关键帧间隔常达 2~5 秒，
+        直接无损切片会把片头几秒的关键帧一起切进来，造成开头黑屏、音画
+        不同步，甚至把正片第一句话截掉。因此这里统一采用「精准寻址 +
+        重编码」：``-ss`` 放在 ``-i`` 之前定位起点，配合 ``-t`` 截取时长，
+        视频重编码到 h264_videotoolbox（不可用回退 libx264）。
+
+        ``duration`` 为源片总时长（用于把终点夹到片长以内）；裁剪输出时长
+        恒为 ``end - start``。
+        """
+        source_path = Path(source_path)
+        output_path = Path(output_path)
+        if not source_path.is_file():
+            raise DownloaderError(f"待剪裁的源视频不存在: {source_path}")
+
+        if duration is not None and duration > 0:
+            end = min(end, duration)
+        if start < 0:
+            start = 0.0
+        clip_len = end - start
+        if clip_len <= 0:
+            raise DownloaderError(
+                f"剪裁区间非法: start={start:.3f}s end={end:.3f}s（终点须晚于起点）"
+            )
+
+        ffmpeg = self._resolve_ffmpeg()
+        encoder = await self._select_encoder_for(ffmpeg)
+        if encoder == "libx264":
+            logger.warning("h264_videotoolbox 不可用，回退 libx264 软编剪裁")
+
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-ss",
+            f"{start:.3f}",
+            "-i",
+            str(source_path),
+            "-t",
+            f"{clip_len:.3f}",
+            "-map",
+            "0:v:0",
+        ]
+        if has_audio:
+            cmd += ["-map", "0:a?", "-c:a", "aac", "-b:a", _TRIM_AUDIO_BITRATE]
+        else:
+            cmd += ["-an"]
+        cmd += ["-c:v", encoder]
+        if encoder == "h264_videotoolbox":
+            cmd += ["-q:v", _TRIM_VT_Q]
+        else:
+            cmd += ["-crf", _TRIM_X264_CRF, "-preset", _TRIM_X264_PRESET]
+        cmd += [
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ]
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        # 先写临时文件：ffmpeg 中途失败时不会留下半截产物覆盖真实源片。
+        # 注意临时名必须保留原扩展名（*.part.mp4 而非 *.mp4.part）：
+        # ffmpeg 靠扩展名推断封装格式，`.part` 结尾会直接报
+        # "Unable to find a suitable output format"。
+        tmp_path = output_path.with_name(f".{output_path.stem}.part{output_path.suffix}")
+        tmp_path.unlink(missing_ok=True)
+        try:
+            await self._run_with_progress(
+                cmd + [str(tmp_path)], clip_len, on_progress, prefix="剪裁"
+            )
+            if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+                raise DownloaderError(f"剪裁产物生成失败或为空: {tmp_path}")
+            tmp_path.replace(output_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        logger.info(
+            "剪裁完成: %s -> %s (%.3fs ~ %.3fs, encoder=%s)",
+            source_path, output_path, start, end, encoder,
+        )
+        return output_path
 
     # ---- yt-dlp 阻塞实现（工作线程内执行） ------------------------------
 
@@ -326,6 +444,34 @@ class VideoDownloader:
         )
 
     # ---- ffmpeg 编码器探测与进度 ---------------------------------------
+
+    def _resolve_ffmpeg(self) -> str:
+        """解析一个可用的 ffmpeg 路径。
+
+        候选顺序与 workers/renderer.py 的 ``_FFMPEG_CANDIDATE_PATHS`` 一致
+        （ffmpeg-full 优先），剪裁只用编码能力、不需要 drawtext/ass，因此
+        「路径存在且可执行」即可采用；全部落空时回退 ``shutil.which(self.ffmpeg_bin)``。
+        """
+        for candidate in _FFMPEG_CANDIDATE_PATHS:
+            if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        found = shutil.which(self.ffmpeg_bin)
+        if found:
+            return found
+        raise DownloaderError(f"未找到 ffmpeg 可执行文件: {self.ffmpeg_bin}")
+
+    async def _select_encoder_for(self, ffmpeg_bin: str) -> str:
+        """探测指定 ffmpeg 是否支持 h264_videotoolbox，不可用回退 libx264。
+
+        结果按二进制路径缓存，避免同一路径重复拉起进程。
+        """
+        cached = self._encoder_cache.get(ffmpeg_bin)
+        if cached is not None:
+            return cached
+        stdout, _ = await self._run([ffmpeg_bin, "-hide_banner", "-encoders"])
+        encoder = "h264_videotoolbox" if "h264_videotoolbox" in stdout else "libx264"
+        self._encoder_cache[ffmpeg_bin] = encoder
+        return encoder
 
     async def _select_encoder(self) -> str:
         """探测 h264_videotoolbox 是否可用，结果缓存；失败回退 libx264。"""

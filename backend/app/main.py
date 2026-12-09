@@ -17,6 +17,7 @@
 模块 5 补齐的端点（对齐前端 api/client.ts）：
     PUT    /api/tasks/{task_id}/recipe     保存二创配方（人工校对）
     PUT    /api/tasks/{task_id}/subtitles  整体替换字幕（人工校对）
+    POST   /api/tasks/{task_id}/trim       确认剪裁范围（去广告，人工剪裁关卡）
     POST   /api/tasks/{task_id}/render     触发渲染（从 RENDERING 阶段续跑）
     GET    /api/tasks/{task_id}/media/proxy 480p 代理视频（内联预览，支持 Range）
     GET    /api/tasks/{task_id}/download   1080p 成片（内联预览 + 另存）
@@ -40,7 +41,13 @@ from .orchestrator import (
     TaskConflictError,
     TaskNotFoundError,
 )
-from .schemas import RemixRecipe, SubtitlesUpdate, TaskCreate, TaskResponse
+from .schemas import (
+    RemixRecipe,
+    SubtitlesUpdate,
+    TaskCreate,
+    TaskResponse,
+    TrimRequest,
+)
 from .workers.downloader import VideoDownloader
 
 # 启动装配前加载仓库根目录（及 backend/）的 .env：终端显式传入的环境变量
@@ -117,6 +124,7 @@ async def create_task(body: TaskCreate) -> TaskResponse:
         auto_pipeline=body.auto_pipeline,
         demucs_enabled=body.demucs_enabled,
         glossary=body.glossary,
+        pause_for_trim=body.pause_for_trim,
     )
     # 后台跑流水线，请求立即返回，进度经 SSE 推送。
     _orchestrator.spawn_pipeline(task.id)
@@ -209,6 +217,21 @@ async def update_task_subtitles(
     """整体替换字幕（人工校对阶段）；请求体形状为 {"subtitles": [...]}。"""
     try:
         return await _orchestrator.update_subtitles(task_id, body.subtitles)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.post("/api/tasks/{task_id}/trim", response_model=TaskResponse)
+async def trim_task(task_id: str, body: TrimRequest) -> TaskResponse:
+    """确认剪裁范围（或跳过剪裁保留全片），放行进入听译阶段。
+
+    只落盘剪裁计划与状态推进，物理裁剪在随后的 AUDIO_PROCESSING 阶段执行，
+    因此本请求立即返回，不阻塞在 ffmpeg 上。
+    """
+    try:
+        return await _orchestrator.confirm_trim(task_id, body)
     except TaskNotFoundError:
         raise _not_found(task_id) from None
     except TaskConflictError as exc:

@@ -29,6 +29,8 @@ const emptyForm = () => ({
   outputPreset: "portrait_1080p" as OutputPreset,
   autoPipeline: false,
   demucsEnabled: false,
+  // 习惯 1：默认开启下载后暂停剪裁去广告；全自动流水线下由后端自动跳过。
+  pauseForTrim: true,
   glossary: [] as GlossaryRow[],
 });
 
@@ -106,6 +108,8 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
         auto_pipeline: form.autoPipeline,
         demucs_enabled: form.demucsEnabled,
         glossary,
+        // 全自动流水线开启时剪裁节点无意义，显式置 false 交给后端跳过。
+        pause_for_trim: form.autoPipeline ? false : form.pauseForTrim,
       });
       onClose();
     } catch (cause) {
@@ -211,6 +215,32 @@ export function NewTaskDialog({ open, onClose, onSubmit }: NewTaskDialogProps) {
                   className="h-4 w-4 accent-[#ffd400]"
                 />
               </label>
+              <label
+                className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
+                  form.autoPipeline
+                    ? "cursor-not-allowed border-zinc-800 bg-zinc-900/30 opacity-60"
+                    : "cursor-pointer border-zinc-700 bg-zinc-900/70"
+                }`}
+              >
+                <span className="text-xs text-zinc-300">
+                  pause_for_trim
+                  <span className="ml-1.5 text-[10px] text-zinc-500">
+                    下载后暂停剪裁去广告（推荐）
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={form.pauseForTrim && !form.autoPipeline}
+                  disabled={form.autoPipeline}
+                  onChange={(event) => patch({ pauseForTrim: event.target.checked })}
+                  className="h-4 w-4 accent-[#ffd400]"
+                />
+              </label>
+              {form.autoPipeline ? (
+                <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                  全自动流水线开启时将自动跳过剪裁节点，保持全自动直出语义。
+                </p>
+              ) : null}
             </div>
           </div>
 

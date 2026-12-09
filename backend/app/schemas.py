@@ -20,7 +20,7 @@ def _utcnow() -> datetime:
 
 
 class TaskStatus(str, Enum):
-    """任务生命周期的九个状态。
+    """任务生命周期的十个状态。
 
     继承 ``str`` 使其可直接 JSON 序列化、可与字符串直接比较。
     顺序即流水线的阶段推进顺序（QUEUED → … → COMPLETED/FAILED）。
@@ -28,6 +28,7 @@ class TaskStatus(str, Enum):
 
     QUEUED = "QUEUED"
     DOWNLOADING = "DOWNLOADING"
+    AWAITING_TRIM = "AWAITING_TRIM"
     AUDIO_PROCESSING = "AUDIO_PROCESSING"
     TRANSCRIBING = "TRANSCRIBING"
     TRANSLATING = "TRANSLATING"
@@ -41,6 +42,7 @@ class TaskStatus(str, Enum):
 # orchestrator 据此驱动状态机与断点重试，禁止在别处硬编码该顺序。
 PIPELINE_STAGES: tuple[TaskStatus, ...] = (
     TaskStatus.DOWNLOADING,
+    TaskStatus.AWAITING_TRIM,
     TaskStatus.AUDIO_PROCESSING,
     TaskStatus.TRANSCRIBING,
     TaskStatus.TRANSLATING,
@@ -153,6 +155,18 @@ class SubtitlesUpdate(BaseModel):
     )
 
 
+class TrimRequest(BaseModel):
+    """人工剪裁去广告的请求体（AWAITING_TRIM 阶段提交）。
+
+    ``skip=True`` 表示用户决定保留全片、跳过剪裁直接进入听译；
+    否则用 ``start`` / ``end`` 标定要保留的单段连续区间（秒）。
+    """
+
+    skip: bool = Field(default=False, description="True 则跳过剪裁、保留全片直接听译")
+    start: float | None = Field(default=None, ge=0.0, description="保留起点（秒）")
+    end: float | None = Field(default=None, gt=0.0, description="保留终点（秒）")
+
+
 class TaskEvent(BaseModel):
     """事件总线上的单条事件，也是 SSE 推送给前端的载荷。"""
 
@@ -182,6 +196,10 @@ class TaskCreate(BaseModel):
     demucs_enabled: bool = Field(
         default=False, description="是否启用高噪环境下的 demucs 人声分离"
     )
+    pause_for_trim: bool = Field(
+        default=True,
+        description="下载完成后是否暂停等待人工剪裁去广告（auto_pipeline=True 时自动跳过）",
+    )
     glossary: dict[str, str] = Field(
         default_factory=dict, description="韩综专有名词映射表（韩文原词 → 中文译名）"
     )
@@ -204,6 +222,7 @@ class TaskResponse(BaseModel):
 
     auto_pipeline: bool = False
     demucs_enabled: bool = False
+    pause_for_trim: bool = True
     glossary: dict[str, str] = Field(default_factory=dict)
 
     workdir: str | None = None

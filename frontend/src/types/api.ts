@@ -2,7 +2,7 @@
  * 与后端 `backend/app/schemas.py` 一一对应的强类型镜像。
  *
  * 契约来源冻结：backend/app/schemas.py
- * - TaskStatus（9 态）            → TaskStatus
+ * - TaskStatus（10 态）           → TaskStatus
  * - EventType（6 类 SSE 事件）     → TaskEventType
  * - SubtitleItem                  → SubtitleItem
  * - FrameConfig                   → FrameConfig
@@ -10,15 +10,17 @@
  * - SubtitleStyleConfig           → SubtitleStyleConfig
  * - RemixRecipe                   → RemixRecipe
  * - TaskCreate / TaskResponse     → TaskCreate / TaskResponse
+ * - TrimRequest                   → TrimRequest
  * - TaskEvent（seq=-1 为实时帧）   → TaskEvent
  *
  * 本文件是前端唯一的后端契约入口，任何组件都不得自行声明同义结构。
  */
 
-/** 任务生命周期九态（与 schemas.TaskStatus 完全一致）。 */
+/** 任务生命周期十态（与 schemas.TaskStatus 完全一致）。 */
 export type TaskStatus =
   | "QUEUED"
   | "DOWNLOADING"
+  | "AWAITING_TRIM"
   | "AUDIO_PROCESSING"
   | "TRANSCRIBING"
   | "TRANSLATING"
@@ -93,6 +95,20 @@ export interface TaskCreate {
   auto_pipeline: boolean;
   demucs_enabled: boolean;
   glossary: Record<string, string>;
+  /** 下载完成后是否暂停等待人工剪裁去广告（auto_pipeline=true 时后端自动跳过） */
+  pause_for_trim: boolean;
+}
+
+/**
+ * POST /api/tasks/{id}/trim 请求体（与 schemas.TrimRequest 一致）。
+ *
+ * `skip=true` 表示保留全片直接进入听译；否则用 `start`/`end`（秒）标记
+ * 要保留的连续区间 `[start, end]`。
+ */
+export interface TrimRequest {
+  skip?: boolean;
+  start?: number | null;
+  end?: number | null;
 }
 
 /** SSE 单帧载荷。`seq === -1` 是不落盘的实时进度帧。 */
@@ -117,6 +133,8 @@ export interface TaskResponse {
   auto_pipeline: boolean;
   demucs_enabled: boolean;
   glossary: Record<string, string>;
+  /** 下载完成后是否暂停等待人工剪裁去广告 */
+  pause_for_trim: boolean;
   workdir: string | null;
   source_path: string | null;
   proxy_path: string | null;
@@ -200,6 +218,7 @@ export interface TaskDeleteResult {
 /** 流水线规范推进顺序（与 schemas.PIPELINE_STAGES 一致，下载是首阶段）。 */
 export const PIPELINE_STAGES: readonly TaskStatus[] = [
   "DOWNLOADING",
+  "AWAITING_TRIM",
   "AUDIO_PROCESSING",
   "TRANSCRIBING",
   "TRANSLATING",

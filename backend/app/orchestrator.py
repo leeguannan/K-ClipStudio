@@ -13,9 +13,13 @@
 
 阶段流水线（模块 5 起全链路落地）::
 
-    DOWNLOADING → AUDIO_PROCESSING → TRANSCRIBING → TRANSLATING
-                 → AWAITING_REVIEW → RENDERING → COMPLETED
+    DOWNLOADING → AWAITING_TRIM → AUDIO_PROCESSING → TRANSCRIBING → TRANSLATING
+                → AWAITING_REVIEW → RENDERING → COMPLETED
 
+- ``AWAITING_TRIM`` 是**人工剪裁关卡**：下载完成后暂停，让用户标记要保留的
+  单段连续区间（裁掉片头/片尾广告）；不占用重计算锁，落库后退出协程，等
+  前端提交 ``/api/tasks/{id}/trim`` 再由 ``AUDIO_PROCESSING`` 继续；任务开了
+  ``auto_pipeline`` 或关掉了 ``pause_for_trim`` 时则跳过该关卡直接继续；
 - ``AWAITING_REVIEW`` 是**人工关卡**：不占用重计算锁，落库后退出协程，
   等前端提交校对结果再由 ``/api/tasks/{id}/render`` 驱动 ``RENDERING``；
   任务本身开了 ``auto_pipeline`` 时则跳过人工等待直接进渲染；
@@ -46,6 +50,7 @@ from .schemas import (
     SubtitleItem,
     TaskResponse,
     TaskStatus,
+    TrimRequest,
 )
 from .workers.asr import DEFAULT_MODEL as DEFAULT_ASR_MODEL
 from .workers.asr import KoreanASR
@@ -85,6 +90,17 @@ _KEEP_ON_CACHE_CLEAR = "out_1080p.mp4"
 _ASR_INPUT_WAV = "asr_input.wav"
 _ASS_FILE = "subs.ass"
 _OUTPUT_FILE = _KEEP_ON_CACHE_CLEAR
+
+# 人工剪裁关卡的落盘计划文件（workdir 内）。``applied`` 字段是**幂等护栏**：
+# 物理剪裁完成后置 true，后续任何环节失败点 retry 都不会重复剪裁第二次。
+_TRIM_PLAN_FILE = "trim_plan.json"
+# 剪裁后替换源片时使用的中间文件与最终文件名。
+_TRIM_TEMP_SOURCE = ".trimmed_source.mp4"
+_TRIMMED_SOURCE_NAME = "source_trimmed.mp4"
+# 保留区间最短时长（秒）：低于该值视为误操作，直接拒绝。
+_TRIM_MIN_KEEP_SECONDS = 1.0
+# 判定「接近全片」的容差（秒）：起终点与片长/片首的差值小于它即视为不剪。
+_TRIM_FULL_TOLERANCE = 0.2
 
 # mlx-whisper initial_prompt 的最大长度（字符）。提示词过长会挤占模型对
 # 音频本身的注意力，反而拉低转写质量——专名先验只需要一点点。
@@ -202,6 +218,7 @@ class Orchestrator:
         auto_pipeline: bool = False,
         demucs_enabled: bool = False,
         glossary: dict[str, str] | None = None,
+        pause_for_trim: bool = True,
     ) -> TaskResponse:
         task_id = uuid.uuid4().hex[:12]
         workdir = self.tasks_root / task_id
@@ -215,6 +232,7 @@ class Orchestrator:
             auto_pipeline=auto_pipeline,
             demucs_enabled=demucs_enabled,
             glossary=glossary,
+            pause_for_trim=pause_for_trim,
         )
         await self._publish(task_id, EventType.LOG, "任务已创建，进入队列")
         return task
@@ -268,6 +286,39 @@ class Orchestrator:
         start_index = ordered.index(stage)
 
         for current in ordered[start_index:]:
+            if current == TaskStatus.AWAITING_TRIM:
+                # 人工剪裁关卡：严禁持 _heavy_lock（等人剪裁时不该占着全局串行锁）。
+                task = await self._require_task(task_id)
+                if task.auto_pipeline or not task.pause_for_trim:
+                    # 全自动流水线或用户显式关闭剪裁节点：直接放行进入听译。
+                    # 注意**不能**先落 AWAITING_TRIM 状态——前端收到该状态会自动
+                    # 切到「片头片尾剪裁」标签页，秒过也不该打扰用户。
+                    await self.db.update_task(task_id, current_stage=current)
+                    await self._publish(
+                        task_id, EventType.STAGE_CHANGE,
+                        f"进入阶段 {current.value}", {"stage": current.value},
+                    )
+                    await self._mark_stage_done(task_id, current)
+                    continue
+                # 与 AWAITING_REVIEW 同理，顺序铁律——先落库再广播：前端收到
+                # SSE 后会立刻拉任务详情，若广播早于落库，详情接口会读到旧
+                # status，造成状态倒退。
+                await self.db.update_task(
+                    task_id,
+                    status=TaskStatus.AWAITING_TRIM,
+                    current_stage=TaskStatus.AWAITING_TRIM,
+                    progress=100.0,
+                )
+                await self._publish(
+                    task_id, EventType.STAGE_CHANGE,
+                    f"进入阶段 {current.value}", {"stage": current.value},
+                )
+                await self._publish(
+                    task_id, EventType.LOG,
+                    "下载完成，等待人工标记剪裁保留范围（或直接全片继续）",
+                )
+                return
+
             if current == TaskStatus.AWAITING_REVIEW:
                 # 人工关卡：严禁持 _heavy_lock（等人校对时不该占着全局串行锁）。
                 # 顺序铁律——先落库再广播：前端收到 SSE 后会立刻拉任务详情，
@@ -400,61 +451,246 @@ class Orchestrator:
             raise StageNotImplementedError(stage.value)
 
     async def _stage_audio_processing(self, task_id: str) -> None:
-        """提取 16kHz 标准音频（可选 demucs 人声分离），产出 ``asr_input.wav``。"""
+        """裁剪去广告（若有人工剪裁计划）+ 提取 16kHz 标准音频。
+
+        顺序铁律：**先兑现人工剪裁计划，再提音频**——剪裁计划未落地时
+        绝不能走断点复用，否则会把裁前原片的音频当成成品复用，字幕时间轴
+        与成片整体错位。
+        """
         task = await self._require_task(task_id)
         workdir = self._workdir_of(task_id, task)
         asr_input = workdir / _ASR_INPUT_WAV
 
+        await self.db.update_task(
+            task_id, status=TaskStatus.AUDIO_PROCESSING, progress=0.0
+        )
+
+        # 剪裁计划快照（断点判定必须用**剪裁前**的状态）：计划存在且尚未
+        # applied 时，本阶段绝不能走断点复用——否则会把裁前原片的音频当成
+        # 成品复用，字幕时间轴与成片整体错位。
+        plan_snapshot = self._read_trim_plan(workdir)
+        trim_pending = plan_snapshot is not None and not plan_snapshot.get("applied")
+
+        # 人工剪裁计划兑现（幂等）：applied=True 表示已裁过，绝不重复裁。
+        new_source = await self._apply_trim_plan(task_id, task, workdir)
+        if new_source is not None:
+            # 裁后源片路径已变（source_trimmed.mp4），重取任务再提音频。
+            task = await self._require_task(task_id)
+
         # 断点复用：阶段已完成且标准化音频仍在盘，直接复用，不重跑 ffmpeg。
-        if TaskStatus.AUDIO_PROCESSING in task.completed_stages and asr_input.is_file():
+        if (
+            not trim_pending
+            and TaskStatus.AUDIO_PROCESSING in task.completed_stages
+            and asr_input.is_file()
+        ):
             await self._publish(
                 task_id, EventType.LOG,
                 "标准音频已就绪，断点跳过音频处理阶段",
             )
             return
 
-        await self.db.update_task(
-            task_id, status=TaskStatus.AUDIO_PROCESSING, progress=0.0
+        # 剪裁与代理片重建占掉阶段前 40% 进度，音频提取走 40% ~ 100%。
+        # 计划已完全落地（proxy_ready）时本阶段只剩提音频，从 0% 起算。
+        span = (
+            (0.0, 100.0)
+            if plan_snapshot is not None and plan_snapshot.get("proxy_ready")
+            else (40.0, 100.0)
+            if plan_snapshot is not None
+            else (0.0, 100.0)
         )
-        await self._prepare_audio_input(task_id, task, workdir)
+        await self._prepare_audio_input(task_id, task, workdir, span=span)
         await self.db.update_task(task_id, progress=100.0)
         await self._publish_progress(
             task_id, "标准音频就绪", {"progress": 100.0, "stage": TaskStatus.AUDIO_PROCESSING.value},
         )
 
-    async def _prepare_audio_input(
+    # ---- 人工剪裁计划的物理兑现 ----------------------------------------
+
+    @staticmethod
+    def _read_trim_plan(workdir: Path) -> dict[str, Any] | None:
+        """读取人工剪裁计划；不存在或损坏时返回 None。"""
+        plan_path = workdir / _TRIM_PLAN_FILE
+        if not plan_path.is_file():
+            return None
+        try:
+            data = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.warning("剪裁计划 %s 解析失败，按无剪裁处理", plan_path)
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def _apply_trim_plan(
         self, task_id: str, task: TaskResponse, workdir: Path
+    ) -> Path | None:
+        """兑现人工剪裁计划：裁原片 → 重建代理片 → 回写媒体信息。
+
+        **幂等护栏**：计划文件里的 ``applied`` 落盘为 true 后，任何环节失败
+        再点 retry 都只会重建代理片，**绝不会重复剪裁第二次**。
+
+        返回**路径发生变化**时的新源片路径（仅非 mp4 源片会变），其余情况
+        返回 None 表示源片路径未变、调用方无需重取任务。
+        """
+        plan = self._read_trim_plan(workdir)
+        if plan is None:
+            return None
+
+        source = Path(task.source_path) if task.source_path else None
+        media_info = task.media_info or {}
+        duration = float(media_info.get("duration") or 0.0)
+        has_audio = bool(media_info.get("has_audio", True))
+        on_progress = self._stage_progress(task_id, TaskStatus.AUDIO_PROCESSING)
+        # 本轮源片路径是否变化（仅非 mp4 源片会变）：决定调用方要不要重取任务。
+        path_changed = False
+
+        # ---- 第一步：物理裁剪（仅一次） ----
+        if not plan.get("applied"):
+            if source is None or not source.is_file():
+                raise TaskConflictError("源视频不存在，无法执行剪裁")
+            start = float(plan.get("start") or 0.0)
+            end = float(plan.get("end") or 0.0)
+            if end - start < _TRIM_MIN_KEEP_SECONDS:
+                raise TaskConflictError("保留片段时长不能少于 1 秒")
+
+            await self._publish(
+                task_id, EventType.LOG,
+                f"正在裁剪保留片段 {start:.1f}s ~ {end:.1f}s",
+                {"trim_start": start, "trim_end": end},
+            )
+            tmp_out = workdir / _TRIM_TEMP_SOURCE
+            await self.downloader.trim_video(
+                source_path=source,
+                output_path=tmp_out,
+                start=start,
+                end=end,
+                has_audio=has_audio,
+                duration=duration or None,
+                on_progress=self._span_hook(on_progress, 0.0, 25.0),
+            )
+
+            # 落点决策：原片不是 mp4（如 webm）时另起 source_trimmed.mp4；
+            # 本身就是 mp4 则原子覆盖回原路径，避免留下两份同源文件。
+            if source.suffix.lower() == ".mp4":
+                new_source = source
+                tmp_out.replace(new_source)
+            else:
+                new_source = workdir / _TRIMMED_SOURCE_NAME
+                tmp_out.replace(new_source)
+                await self.db.update_task(task_id, source_path=str(new_source))
+                path_changed = True
+
+            # 幂等标记先落盘：即使后续代理片重建失败，retry 也不会二次裁剪。
+            plan["applied"] = True
+            self._write_trim_plan(workdir, plan)
+
+            if new_source != source:
+                source.unlink(missing_ok=True)
+            source = new_source
+            await self._publish(
+                task_id, EventType.LOG,
+                f"剪裁完成，保留片段已就位：{source.name}",
+                {"trimmed_source": str(source)},
+            )
+
+        # ---- 第二步：代理片重建（与裁剪解耦，可重复执行） ----
+        if not plan.get("proxy_ready"):
+            if source is None or not source.is_file():
+                raise TaskConflictError("裁剪后的源视频不存在，无法重建代理片")
+            proxy_path = workdir / "proxy_480p.mp4"
+            await self.downloader.make_proxy(
+                source_path=source,
+                proxy_path=proxy_path,
+                duration=None,
+                on_progress=self._span_hook(on_progress, 25.0, 40.0),
+            )
+            new_media = await self.downloader.probe(source)
+            await self.db.update_task(
+                task_id,
+                source_path=str(source),
+                proxy_path=str(proxy_path),
+                media_info=new_media.to_dict(),
+            )
+            # 富元数据里的时长同步更新（供翻译阶段上下文使用）。
+            meta_path = workdir / "video_meta.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(meta, dict):
+                        meta["duration"] = new_media.duration
+                        meta_path.write_text(
+                            json.dumps(meta, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                except (OSError, json.JSONDecodeError):
+                    logger.warning("更新 video_meta.json 时长失败（不影响主流程）")
+            # 裁后原片的旧音频作废：删掉可能残留的 asr_input.wav。
+            (workdir / _ASR_INPUT_WAV).unlink(missing_ok=True)
+            plan["proxy_ready"] = True
+            self._write_trim_plan(workdir, plan)
+
+        # 仅在源片路径真的变了时才让调用方重取任务（mp4 原地覆盖路径不变）。
+        return source if path_changed else None
+
+    @staticmethod
+    def _write_trim_plan(workdir: Path, plan: dict[str, Any]) -> None:
+        """原子写回剪裁计划（先写临时文件再替换，避免半截 JSON）。"""
+        plan_path = workdir / _TRIM_PLAN_FILE
+        tmp_path = plan_path.with_name(plan_path.name + ".part")
+        tmp_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        tmp_path.replace(plan_path)
+
+    @staticmethod
+    def _span_hook(hook, lo: float, hi: float):
+        """把 worker 的 0~100 百分比映射到阶段内的 [lo, hi] 区间。"""
+
+        def _inner(percent: float, message: str) -> None:
+            if percent is None or percent < 0:
+                hook(lo, message)
+            else:
+                hook(lo + (hi - lo) * min(float(percent), 100.0) / 100.0, message)
+
+        return _inner
+
+    async def _prepare_audio_input(
+        self, task_id: str, task: TaskResponse, workdir: Path,
+        span: tuple[float, float] = (0.0, 100.0),
     ) -> Path:
         """产出标准化转写输入 ``asr_input.wav``，返回其路径。
 
         流程：ffmpeg 提取 16kHz 单声道 → 需要时 demucs 分离人声 → 统一改名到
         ``asr_input.wav`` 并删除多余中间音频（只保留一份转写输入）。
+
+        ``span`` 为该步骤在阶段内的进度区间（起, 止）：有人工剪裁时剪裁已
+        占用前段进度，音频提取需从区间起点开始接力。
         """
         source = Path(task.source_path) if task.source_path else None
         if source is None or not source.is_file():
             raise TaskConflictError("源视频不存在，无法提取音频")
 
+        lo, hi = span
+        wav_end = lo + (hi - lo) * 0.60
+        vocal_end = lo + (hi - lo) * 0.95
+
         asr_input = workdir / _ASR_INPUT_WAV
         on_progress = self._stage_progress(task_id, TaskStatus.AUDIO_PROCESSING)
 
         wav = await self.asr.audio.extract_wav(
-            source, workdir, self._milestone_hook(on_progress, 0.0, 60.0)
+            source, workdir, self._milestone_hook(on_progress, lo, wav_end)
         )
         if wav.resolve() != asr_input.resolve():
             wav.replace(asr_input)
 
         if task.demucs_enabled:
             vocals = await self.asr.audio.separate_vocals(
-                asr_input, workdir, self._milestone_hook(on_progress, 60.0, 95.0)
+                asr_input, workdir, self._milestone_hook(on_progress, wav_end, vocal_end)
             )
             if vocals.resolve() != asr_input.resolve():
                 vocals.replace(asr_input)
             # 铁律：人声轨就位后立刻删掉伴奏中间 WAV，只保留一份转写输入。
             (workdir / "audio_16k.wav").unlink(missing_ok=True)
         else:
-            self._stage_progress(task_id, TaskStatus.AUDIO_PROCESSING)(
-                95.0, "音频规格归一完成"
-            )
+            on_progress(vocal_end, "音频规格归一完成")
         return asr_input
 
     def _build_asr_prompt(self, task: TaskResponse, workdir: Path) -> str:
@@ -719,6 +955,83 @@ class Orchestrator:
             progress=0.0,
         )
         await self._publish(task_id, EventType.LOG, "已触发渲染")
+        self.spawn_pipeline(task_id)
+        refreshed = await self.db.get_task(task_id)
+        assert refreshed is not None
+        return refreshed
+
+    # ---- 人工剪裁关卡 ---------------------------------------------------
+
+    async def confirm_trim(self, task_id: str, body: TrimRequest) -> TaskResponse:
+        """确认剪裁范围（或跳过剪裁保留全片），放行进入听译阶段。
+
+        只做**计划落盘与状态推进**，真正的物理剪裁在 ``_stage_audio_processing``
+        开头执行——那一步才持有重计算锁，HTTP 请求不阻塞等待 ffmpeg。
+
+        幂等护栏：剪裁计划写入 ``workdir/trim_plan.json``，其中 ``applied``
+        字段在物理剪裁完成后置 true，后续任何环节失败点 retry 都不会重复剪裁。
+        """
+        task = await self.db.get_task(task_id)
+        if task is None:
+            raise TaskNotFoundError(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，无法提交剪裁")
+        if task.status != TaskStatus.AWAITING_TRIM:
+            raise TaskConflictError("仅待剪裁状态可提交剪裁")
+
+        if not task.source_path or not Path(task.source_path).is_file():
+            raise TaskConflictError("源视频已被清理，无法剪裁，请重新下载后再试")
+
+        media_info = task.media_info or {}
+        duration = float(media_info.get("duration") or 0.0)
+        if duration <= 0:
+            raise TaskConflictError("源视频时长未知，无法剪裁")
+
+        workdir = self._workdir_of(task_id, task)
+        plan_path = workdir / _TRIM_PLAN_FILE
+
+        eff_start = 0.0 if body.start is None else max(0.0, float(body.start))
+        eff_end = duration if body.end is None else min(duration, float(body.end))
+
+        if not body.skip and (
+            eff_start > _TRIM_FULL_TOLERANCE
+            or eff_end < duration - _TRIM_FULL_TOLERANCE
+        ):
+            if eff_end - eff_start < _TRIM_MIN_KEEP_SECONDS:
+                raise TaskConflictError("保留片段时长不能少于 1 秒")
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            plan_path.write_text(
+                json.dumps(
+                    {
+                        "start": round(eff_start, 3),
+                        "end": round(eff_end, 3),
+                        "applied": False,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            await self._publish(
+                task_id, EventType.LOG,
+                f"已确认剪裁范围 {eff_start:.1f}s ~ {eff_end:.1f}s，准备裁剪并进入听译",
+                {"trim_start": round(eff_start, 3), "trim_end": round(eff_end, 3)},
+            )
+        else:
+            # 跳过剪裁或与全片无实质差异：清掉可能残留的旧计划，确保不误剪。
+            plan_path.unlink(missing_ok=True)
+            await self._publish(
+                task_id, EventType.LOG, "已确认保留全片，跳过剪裁直接进入听译",
+            )
+
+        await self._mark_stage_done(task_id, TaskStatus.AWAITING_TRIM)
+        await self.db.update_task(
+            task_id,
+            status=TaskStatus.QUEUED,
+            current_stage=TaskStatus.AUDIO_PROCESSING,
+            error=None,
+            progress=0.0,
+        )
         self.spawn_pipeline(task_id)
         refreshed = await self.db.get_task(task_id)
         assert refreshed is not None

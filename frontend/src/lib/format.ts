@@ -28,6 +28,7 @@ export function formatBytes(bytes: number): string {
 const STATUS_LABELS: Record<TaskStatus, string> = {
   QUEUED: "排队中",
   DOWNLOADING: "下载采集",
+  AWAITING_TRIM: "待剪裁去广告",
   AUDIO_PROCESSING: "音频处理",
   TRANSCRIBING: "语音转写",
   TRANSLATING: "翻译中",
@@ -49,6 +50,9 @@ export function statusBadgeClass(status: TaskStatus): string {
     case "FAILED":
       return "border-rose-800/70 bg-rose-950/60 text-rose-300";
     case "AWAITING_REVIEW":
+      return "border-amber-800/70 bg-amber-950/60 text-amber-300";
+    case "AWAITING_TRIM":
+      // 人工关卡：与「待人工校对」同属醒目琥珀色，一眼可辨「在等你操作」。
       return "border-amber-800/70 bg-amber-950/60 text-amber-300";
     case "QUEUED":
       return "border-zinc-700 bg-zinc-800/60 text-zinc-400";

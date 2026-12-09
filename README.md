@@ -1,7 +1,7 @@
 # K-ClipStudio
 
 韩语长视频 → 中文二创成片工作台。针对 macOS Apple Silicon（M3 / 16GB / 512GB）调优的
-**下载 → 音频 → 转写 → 翻译 → 人工校对 → 渲染** 全链路流水线。
+**下载 → 人工剪裁去广告 → 音频 → 转写 → 翻译 → 人工校对 → 渲染** 全链路流水线。
 
 - 后端：FastAPI + SQLite + SSE 实时进度
 - 前端：React 19 + Vite + Tailwind（监控与二创控制台）
@@ -89,12 +89,13 @@ pnpm dev
 
 ---
 
-## 三、流水线七阶段
+## 三、流水线八阶段
 
 | 阶段 | 做什么 | 关键产物 |
 | --- | --- | --- |
 | `DOWNLOADING` | yt-dlp 采集源视频 + 生成 480p 代理 | `proxy_480p.mp4` |
-| `AUDIO_PROCESSING` | ffmpeg 抽 16kHz 单声道音频；`demucs_enabled` 时先分离人声 | `asr_input.wav` |
+| `AWAITING_TRIM` | **待剪裁去广告**：下载完成后停下等人工标记保留区间 `[start, end]`，裁掉片头/片尾广告；**不占用重计算锁** | `trim_plan.json`（剪裁计划） |
+| `AUDIO_PROCESSING` | 按剪裁计划物理裁剪源片并重建代理片（幂等，只裁一次）→ ffmpeg 抽 16kHz 单声道音频；`demucs_enabled` 时先分离人声 | `asr_input.wav` |
 | `TRANSCRIBING` | 隔离子进程跑 mlx_whisper 出韩语字幕，**结束后立即删除临时 WAV** | `subtitles`（韩文） |
 | `TRANSLATING` | 百炼看图精翻：Pass 1 抽关键帧 + 元数据出背景简报/术语表/画面台账，Pass 2 按「前 5 后 3」双向滑窗批译 | `subtitles`（中韩双语） |
 | `AWAITING_REVIEW` | 人工校对字幕与二创配方；**不占用重计算锁**，任务在此挂起 | — |
@@ -104,6 +105,12 @@ pnpm dev
 - **进度语义**：任务进度是**当前阶段的相对进度**（0-100），每阶段各自从 0 起算。
 - **人工介入**：默认 `auto_pipeline=false`，流水线在 `AWAITING_REVIEW` 停下；
   校对后点「渲染」即从 `RENDERING` 续跑。`auto_pipeline=true` 时跳过等待直接出片。
+- **剪裁关卡**：新建任务默认 `pause_for_trim=true`（下载后停在 `AWAITING_TRIM`），
+  在「片头片尾剪裁」标签页拖动保留区间后点「确认剪裁并开始听译」，
+  或点「无需剪裁，保留全片继续」秒过。`auto_pipeline=true` 时**自动跳过**剪裁关卡。
+  物理裁剪在 `AWAITING_TRIM` 之后、`AUDIO_PROCESSING` 开头执行（精准寻址重编码，
+  不用 `-c copy`，避免关键帧偏移导致黑屏/音画不同步），裁完重建代理片保证时间轴对齐；
+  `trim_plan.json` 的 `applied` 标记保证重试时**不会重复裁剪**。
 - **失败即真失败**：任一阶段异常都会把任务置 `FAILED` 并保留 `current_stage`，
   绝不伪造产物、绝不自动跳过。可用「重试」从失败阶段断点续跑。
 
@@ -144,11 +151,11 @@ pnpm dev
 backend/app/
   main.py            FastAPI 入口与全部 HTTP 端点
   env.py             极简 .env 加载器（标准库，终端环境变量优先）
-  orchestrator.py    七阶段状态机（_heavy_lock 串行化重计算阶段）
+  orchestrator.py    八阶段状态机（_heavy_lock 串行化重计算阶段）
   db.py              SQLite 任务库
   schemas.py         前后端共享契约（Pydantic）
   workers/
-    downloader.py    yt-dlp 采集 + 代理视频 + 富元数据
+    downloader.py    yt-dlp 采集 + 代理视频 + 精准剪裁 + 富元数据
     asr.py           音频抽取 / demucs 分离 / mlx_whisper 隔离转写
     translator.py    百炼看图精翻（Pass 1 摘要 + Pass 2 双向滑窗批译）
     ass_builder.py   ASS 字幕生成
@@ -175,7 +182,7 @@ cd frontend && pnpm run build
 # 后端冒烟（全部走临时目录，不污染 data/）
 cd backend
 .venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities（含 cloud_llm 脱敏校验）
-.venv/bin/python smoke_pipeline.py  # 七阶段状态机 + 成片渲染
+.venv/bin/python smoke_pipeline.py  # 八阶段状态机 + 成片渲染 + 剪裁闭环
 .venv/bin/python smoke_translator.py # 百炼看图精翻离线自检（Mock 端点，不发网络请求）
 .venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
 ```
