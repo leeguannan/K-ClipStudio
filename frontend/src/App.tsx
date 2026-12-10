@@ -311,6 +311,30 @@ export default function App() {
     }
   }, [selectedTask, applyTaskUpdate, monitor, loadTasks]);
 
+  /**
+   * 带登录态的断点重试：先把登录态提交给后端（后端落库并从失败阶段续跑）。
+   *
+   * 用于下载阶段的反爬拦截——补上 cookies.txt 路径或浏览器规格即可续跑，
+   * 已完成阶段的产物直接复用。
+   */
+  const handleRetryWithLogin = useCallback(
+    async (login: string) => {
+      if (!selectedTask) return;
+      setRetryPending(true);
+      try {
+        const updated = await api.retryTask(selectedTask.id, login);
+        applyTaskUpdate(updated);
+        monitor.reconnect();
+        void loadTasks(true);
+      } catch (cause) {
+        setTasksError(describeError(cause, "带登录态断点重试失败"));
+      } finally {
+        setRetryPending(false);
+      }
+    },
+    [selectedTask, applyTaskUpdate, monitor, loadTasks],
+  );
+
   const handleSaveRecipe = useCallback(async () => {
     if (!selectedTask || !recipe) return;
     setRecipeState(pendingAction("正在保存配方…"));
@@ -534,6 +558,10 @@ export default function App() {
               ttsConfigured={ttsConfigured}
               actions={{
                 retry: { run: () => void handleRetry(), pending: retryPending },
+                retryWithLogin: {
+                  run: (login: string) => void handleRetryWithLogin(login),
+                  pending: retryPending,
+                },
                 saveRecipe: {
                   run: () => void handleSaveRecipe(),
                   pending: recipeState.status === "pending",

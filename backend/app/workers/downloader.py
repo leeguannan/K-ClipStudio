@@ -1,11 +1,22 @@
 """视频采集阶段（Stage: DOWNLOADING）。
 
 职责：
-1. 用 yt-dlp 下载不超过 1080p 的 MP4（可选 cookies.txt），通过 progress_hooks
-   实时回传下载百分比；
+1. 用 yt-dlp 下载不超过 1080p 的 MP4，通过 progress_hooks 实时回传下载百分比；
 2. 用 ffprobe 提取宽高 / FPS / 时长 / 编码等媒体信息；
 3. 用 h264_videotoolbox 硬编快速生成 480p 代理文件 proxy_480p.mp4，供前端
    低开销预览与听音；硬编不可用时回退 libx264 软编并显式告警。
+
+登录态（cookie）来源支持两种写法，由 ``cookies_path`` 承载：
+- **cookies.txt 绝对路径**：形如 ``/Users/you/cookies.txt``，文件存在即按
+  cookies.txt 处理；
+- **浏览器规格**：形如 ``chrome:/Users/you/Library/Application Support/Google/
+  Chrome Dev``（语法与 yt-dlp 的 ``--cookies-from-browser
+  BROWSER[+KEYRING][:PROFILE][::CONTAINER]`` 一致），由 yt-dlp 直接读取浏览器
+  已登录的 cookie 库——这是 YouTube 等站点的反爬拦截（Sign in to confirm
+  you're not a bot）的标准解法，且无需在磁盘上留存凭据。
+
+反爬拦截还需要 yt-dlp 的 EJS JS 挑战求解组件（``remote_components=ejs:github``），
+由环境变量 ``KCLIP_YTDLP_EJS`` 控制，默认开启；关闭后仅能使用本地已缓存的组件。
 
 yt_dlp 采用函数内延迟导入：本模块顶层不依赖 yt_dlp，使其在仅安装 ffmpeg 的
 环境下仍可被导入、对 ffprobe/proxy 逻辑做单测；下载能力在 requirements 安装
@@ -20,9 +31,12 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +75,410 @@ _TRIM_AUDIO_BITRATE = "192k"
 _DESCRIPTION_LIMIT = 1500
 _TAG_LIMIT = 15
 
+# ---- 登录态（cookie）解析 ------------------------------------------------
+#
+# `cookies_path` 承载两种写法（与 yt-dlp 的 CLI 语义保持一致）：
+#   1. cookies.txt 绝对路径  —— /Users/you/cookies.txt
+#   2. 浏览器规格 BROWSER[+KEYRING][:PROFILE][::CONTAINER]
+#      —— chrome:/Users/you/Library/Application Support/Google/Chrome Dev
+#
+# 浏览器规格的正则与 yt_dlp/__init__.py:397-409 的 CLI 解析完全同源
+# （fullmatch 语义）：浏览器名不含 `+`/`:`；keyring 用 `+` 分隔；
+# profile 用单个 `:`（其后不能再跟 `:`）；container 用 `::`。
+_BROWSER_SPEC_RE = re.compile(
+    r"(?P<name>[^+:]+)"
+    r"(?:\s*\+\s*(?P<keyring>[^:]+))?"
+    r"(?:\s*:\s*(?!:)(?P<profile>.+?))?"
+    r"(?:\s*::\s*(?P<container>.+))?"
+)
+
+# yt_dlp 未安装时的兜底白名单（与 yt_dlp.cookies.SUPPORTED_BROWSERS /
+# SUPPORTED_KEYRINGS 一致）；yt_dlp 可导入时以它的白名单为准。
+_FALLBACK_BROWSERS = (
+    "brave", "chrome", "chromium", "edge", "firefox",
+    "opera", "safari", "vivaldi", "whale",
+)
+# keyring 名称仅在 Linux 上有意义（macOS 走系统钥匙串，无需指定）。
+_FALLBACK_KEYRINGS = ("BASICTEXT", "GNOMEKEYRING", "KWALLET", "KWALLET5", "KWALLET6")
+
+# Chromium 系浏览器在 macOS 上的默认配置目录（用户未指定 PROFILE 时的兜底）。
+# 与 yt_dlp/cookies.py:_get_chromium_based_browser_settings 的 darwin 分支一致。
+_DARWIN_CHROMIUM_DIRS = {
+    "brave": "~/Library/Application Support/BraveSoftware/Brave-Browser",
+    "chrome": "~/Library/Application Support/Google/Chrome",
+    "chromium": "~/Library/Application Support/Chromium",
+    "edge": "~/Library/Application Support/Microsoft Edge",
+    "opera": "~/Library/Application Support/com.operasoftware.Opera",
+    "vivaldi": "~/Library/Application Support/Vivaldi",
+    "whale": "~/Library/Application Support/Naver/Whale",
+}
+
+# ---- 反爬（bot 校验）识别与退避重试 ---------------------------------------
+#
+# YouTube 等站点会对匿名/高频请求返回 "Sign in to confirm you're not a bot"。
+# 该报错是**限流触发的间歇性失败**（实测同参数连跑可过），因此正确对策是
+# 带退避重试，而不是降级 client（降级只会静默拿到 360p）。
+# 注意：yt-dlp 报错里的弯引号（you’re）与直引号（you're）两种写法都要匹配。
+_ANTI_BOT_MARKERS = (
+    "sign in to confirm you're not a bot",
+    "sign in to confirm you’re not a bot",
+    "this helps protect our community",
+)
+
+# 退避重试间隔（秒）。两次重试，总计最多 3 次尝试。
+_DOWNLOAD_BACKOFF = (3.0, 9.0)
+
+# EJS（yt-dlp 的 JS 挑战求解组件）开关环境变量。
+_EJS_ENV = "KCLIP_YTDLP_EJS"
+
+# Chromium 系浏览器：cookie 库是配置目录下的 SQLite 文件（不是 cookies.txt）。
+_CHROMIUM_BASED_BROWSERS = frozenset(
+    {"brave", "chrome", "chromium", "edge", "opera", "vivaldi", "whale"}
+)
+
+# Chromium 系 cookie 库在配置根下的常见相对路径（新版带 Network 子目录）。
+# 先按这些快路径命中，命中不了再退回 os.walk 扫描（兼容自定义 profile 名）。
+_COOKIE_DB_RELATIVE_PATHS = (
+    "Default/Network/Cookies",
+    "Default/Cookies",
+    "Profile 1/Network/Cookies",
+    "Profile 1/Cookies",
+)
+
+# JS 运行时最低版本，与 yt_dlp/utils/_jsruntime.py 的 MIN 常量保持一致。
+_JS_RUNTIME_MIN_VERSION = {"deno": (2, 3, 0), "node": (22, 0, 0)}
+# JS 运行时候选绝对路径：服务进程（尤其由守护进程拉起时）的 PATH 常不含
+# homebrew，必须显式兜底，否则 EJS 挑战求解会因找不到运行时而静默失效。
+_JS_RUNTIME_CANDIDATE_PATHS = {
+    "deno": ("/opt/homebrew/bin/deno", "/usr/local/bin/deno"),
+    "node": ("/opt/homebrew/bin/node", "/usr/local/bin/node"),
+}
+
+# 浏览器规格首段（浏览器名）到「配置根目录」的发现规则：用于扫描本机已装
+# 浏览器并找出真正带 cookie 库的实例（本机默认的 Google/Chrome 只是空壳，
+# 真实 cookie 库在 Chrome Dev 等实例下）。
+_BROWSER_DISCOVERY_ROOTS: tuple[tuple[str, str], ...] = (
+    ("~/Library/Application Support/Google", "chrome"),
+    ("~/Library/Application Support/Microsoft Edge", "edge"),
+    ("~/Library/Application Support/BraveSoftware", "brave"),
+    ("~/Library/Application Support/Chromium", "chromium"),
+    ("~/Library/Application Support/Vivaldi", "vivaldi"),
+    ("~/Library/Application Support/com.operasoftware.Opera", "opera"),
+    ("~/Library/Application Support/Naver/Whale", "whale"),
+)
+
+# cookie 库相对配置根的搜索深度上限（Default/Network/Cookies 在 3 层内）。
+_COOKIE_DB_SEARCH_DEPTH = 5
+
 
 class DownloaderError(RuntimeError):
     """采集阶段的统一异常类型，便于 orchestrator 区分失败来源。"""
+
+
+def _supported_browsers() -> tuple[str, ...]:
+    """yt-dlp 支持的浏览器名；yt_dlp 未安装时退回内置白名单。"""
+    try:
+        from yt_dlp.cookies import SUPPORTED_BROWSERS
+
+        return tuple(sorted(SUPPORTED_BROWSERS))
+    except Exception:  # pragma: no cover - yt_dlp 未安装的环境
+        return tuple(sorted(_FALLBACK_BROWSERS))
+
+
+def _supported_keyrings() -> tuple[str, ...]:
+    """yt-dlp 支持的 keyring 名（仅 Linux 有意义，macOS 走系统钥匙串）。"""
+    try:
+        from yt_dlp.cookies import SUPPORTED_KEYRINGS
+
+        return tuple(sorted(SUPPORTED_KEYRINGS))
+    except Exception:  # pragma: no cover - yt_dlp 未安装的环境
+        return tuple(sorted(_FALLBACK_KEYRINGS))
+
+
+def _looks_like_path(value: str) -> bool:
+    """判断字符串是否像绝对/相对路径（含路径分隔符）。"""
+    return os.sep in value or (os.altsep is not None and os.altsep in value)
+
+
+def _parse_browser_spec(text: str) -> LoginSource:
+    """解析浏览器规格 ``BROWSER[+KEYRING][:PROFILE][::CONTAINER]``。"""
+    match = _BROWSER_SPEC_RE.fullmatch(text)
+    if match is None:
+        raise DownloaderError(
+            f"无法解析浏览器规格: {text}"
+            "（格式应为 BROWSER[+KEYRING][:PROFILE][::CONTAINER]，"
+            "例如 chrome:/Users/you/Library/Application Support/Google/Chrome Dev）"
+        )
+    browser = (match.group("name") or "").strip().lower()
+    keyring = (match.group("keyring") or "").strip().upper() or None
+    profile = (match.group("profile") or "").strip() or None
+    container = (match.group("container") or "").strip() or None
+    if profile and _looks_like_path(profile):
+        profile = str(Path(profile).expanduser())
+    return LoginSource(
+        kind="browser",
+        raw=text,
+        browser=browser,
+        profile=profile,
+        keyring=keyring,
+        container=container,
+    )
+
+
+def _parse_login_source(raw: str | None) -> LoginSource | None:
+    """把 ``cookies_path`` 解析成登录态来源。
+
+    判定顺序：先看首段（到 ``+``/``:`` 之前）是否命中浏览器名——命中即按
+    浏览器规格处理，否则按 cookies.txt 文件路径处理。空值返回 ``None``。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    head = re.split(r"[+:]", text, maxsplit=1)[0].strip().lower()
+    if head in _supported_browsers():
+        return _parse_browser_spec(text)
+    return LoginSource(kind="file", raw=text, file_path=Path(text).expanduser())
+
+
+def _chromium_search_root(browser: str, profile: str | None) -> Path | None:
+    """按 yt-dlp 语义推导 Chromium 系浏览器的 cookie 库搜索根。
+
+    yt-dlp 的规则是：profile 为路径 → 直接作为搜索根；profile 为名字 →
+    拼在默认配置根下；不指定 profile → 用默认配置根。本机默认的
+    ``Google/Chrome`` 只是空壳目录，因此必须显式带 profile 路径。
+    """
+    base_raw = _DARWIN_CHROMIUM_DIRS.get(browser)
+    if base_raw is None:
+        return None
+    base = Path(base_raw).expanduser()
+    if not profile:
+        return base
+    candidate = Path(profile).expanduser()
+    if candidate.is_absolute() or _looks_like_path(profile):
+        return candidate
+    return base / profile
+
+
+def _find_cookie_db(root: Path, max_depth: int = _COOKIE_DB_SEARCH_DEPTH) -> Path | None:
+    """在搜索根下查找 Chromium cookie 库（``Cookies`` 文件）。
+
+    先走常见相对路径快查（避免每次都全量扫描），再退回 ``os.walk``，
+    以兼容自定义 profile 名。注意 ``os.walk`` 默认不跟随符号链接，
+    因此指向真实实例的软链目录不会被误判为可用——这与 yt-dlp 的
+    ``_find_files`` 语义一致。
+    """
+    if not root.is_dir():
+        return None
+    for relative in _COOKIE_DB_RELATIVE_PATHS:
+        candidate = root / relative
+        if candidate.is_file():
+            return candidate
+    root_depth = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        depth = len(Path(dirpath).parts) - root_depth
+        if depth >= max_depth:
+            dirnames[:] = []
+        if "Cookies" in filenames:
+            return Path(dirpath) / "Cookies"
+    return None
+
+
+def discover_login_sources() -> list[dict[str, Any]]:
+    """扫描本机浏览器，列出真正带 cookie 库的登录态规格。
+
+    供前端「登录态来源」下拉直接选用，避免用户手写浏览器配置路径。
+    """
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for root_raw, browser in _BROWSER_DISCOVERY_ROOTS:
+        root = Path(root_raw).expanduser()
+        if not root.is_dir():
+            continue
+        try:
+            children = sorted(p for p in root.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for child in children:
+            db = _find_cookie_db(child)
+            if db is None:
+                continue
+            spec = f"{browser}:{child}"
+            if spec in seen:
+                continue
+            seen.add(spec)
+            found.append(
+                {
+                    "spec": spec,
+                    "browser": browser,
+                    "profile": str(child),
+                    "label": child.name,
+                    "cookie_db": str(db),
+                }
+            )
+    return found
+
+
+def _validate_login_source(source: LoginSource) -> None:
+    """前置校验登录态，把「为什么不行」直接讲清楚。
+
+    yt-dlp 内部把 cookie 加载失败统一吞成 ``failed to load cookies``，真实
+    原因（浏览器不支持、目录里没有 cookie 库等）会被丢弃，因此这里必须自己
+    先查一遍，给出可执行的中文提示。
+    """
+    if source.kind == "file":
+        path = source.file_path
+        if path is None or not path.is_file():
+            raise DownloaderError(
+                f"cookies 文件不存在: {source.raw}"
+                "（请填写 cookies.txt 的绝对路径，可由浏览器扩展导出后指定）"
+            )
+        return
+
+    browser = source.browser or ""
+    browsers = _supported_browsers()
+    if browser not in browsers:
+        raise DownloaderError(
+            f"不支持的浏览器规格: {browser}（可用: {', '.join(browsers)}）"
+        )
+    if source.keyring:
+        keyrings = _supported_keyrings()
+        if source.keyring not in keyrings:
+            raise DownloaderError(
+                f"不支持的 keyring: {source.keyring}（macOS 上不需要指定 keyring）"
+            )
+    if browser in _CHROMIUM_BASED_BROWSERS and sys.platform == "darwin":
+        root = _chromium_search_root(browser, source.profile)
+        if root is None or _find_cookie_db(root) is None:
+            candidates = discover_login_sources()
+            hint = (
+                "；本机可用的登录态: " + "，".join(c["spec"] for c in candidates)
+                if candidates
+                else "；本机未检测到带 cookie 库的浏览器，请先在该浏览器登录目标站点"
+            )
+            raise DownloaderError(
+                f"在 {root} 未找到浏览器 cookie 库{hint}"
+            )
+
+
+def _cleanup_partial_files(workdir: Path) -> None:
+    """清理 yt-dlp 遗留的分片临时文件（``.part``/``.ytdl``/``.temp``）。"""
+    for path in workdir.glob("*"):
+        if path.is_file() and path.suffix in {".part", ".ytdl", ".temp"}:
+            try:
+                path.unlink()
+            except OSError as exc:  # pragma: no cover - 清理失败不阻断下载
+                logger.warning("清理残留文件失败 %s: %s", path, exc)
+
+
+def _is_anti_bot_error(exc: BaseException) -> bool:
+    """判断异常是否为站点反爬（bot 校验）拦截。"""
+    text = str(exc).lower()
+    return any(marker in text for marker in _ANTI_BOT_MARKERS)
+
+
+def _is_cookie_error(exc: BaseException) -> bool:
+    """判断异常是否由 cookie 加载失败引起。"""
+    text = str(exc).lower()
+    return "failed to load cookies" in text or "cookies database" in text
+
+
+def _login_hint() -> str:
+    """反爬/cookie 失败时给出的可执行提示（含本机已发现的登录态）。"""
+    candidates = discover_login_sources()
+    if candidates:
+        return (
+            "请在任务的「登录态」中填写浏览器规格（"
+            + "，".join(c["spec"] for c in candidates)
+            + "）或 cookies.txt 的绝对路径，然后点击「带登录态断点重试」"
+        )
+    return (
+        "请在任务的「登录态」中填写 cookies.txt 的绝对路径，"
+        "或形如 chrome:/Users/you/Library/Application Support/Google/Chrome Dev "
+        "的浏览器规格，然后点击「带登录态断点重试」"
+    )
+
+
+def _format_download_error(exc: BaseException) -> str:
+    """把 yt-dlp 的原始异常翻译成可执行的中文提示。"""
+    if _is_anti_bot_error(exc):
+        return f"站点反爬拦截（需登录态）: {exc}。{_login_hint()}"
+    if _is_cookie_error(exc):
+        return f"登录态加载失败: {exc}。{_login_hint()}"
+    return f"yt-dlp 下载失败: {exc}"
+
+
+def _runtime_version(executable: Path) -> tuple[int, ...] | None:
+    """读取 JS 运行时版本（形如 ``(2, 9, 6)``）。"""
+    try:
+        proc = subprocess.run(
+            [str(executable), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    output = f"{proc.stdout}\n{proc.stderr}"
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", output)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+@lru_cache(maxsize=8)
+def _detect_js_runtime(name: str) -> str | None:
+    """探测可用的 JS 运行时绝对路径（优先 deno，其次 node）。"""
+    candidates = list(_JS_RUNTIME_CANDIDATE_PATHS.get(name, ()))
+    found = shutil.which(name)
+    if found:
+        candidates.append(found)
+    minimum = _JS_RUNTIME_MIN_VERSION.get(name, (0, 0, 0))
+    for candidate in candidates:
+        path = Path(candidate)
+        if not path.is_file() or not os.access(path, os.X_OK):
+            continue
+        version = _runtime_version(path)
+        if version is None or version < minimum:
+            logger.warning("JS 运行时 %s 版本过低或不可用，已跳过: %s", name, path)
+            continue
+        return str(path)
+    return None
+
+
+def _ejs_ydl_options() -> dict[str, Any]:
+    """组装 EJS（JS 挑战求解）相关的 yt-dlp 参数。
+
+    默认开启：``remote_components=ejs:github`` 允许在本地缓存缺失时联网补齐
+    求解脚本；JS 运行时显式给绝对路径，避免服务进程 PATH 不含 homebrew 时
+    挑战求解静默失效。
+    """
+    if os.environ.get(_EJS_ENV, "").strip().lower() in {"0", "false", "off", "no"}:
+        return {}
+    options: dict[str, Any] = {"remote_components": {"ejs:github"}}
+    for name in ("deno", "node"):
+        runtime = _detect_js_runtime(name)
+        if runtime:
+            options["js_runtimes"] = {name: {"path": runtime}}
+            break
+    return options
+
+
+@dataclass(frozen=True)
+class LoginSource:
+    """解析后的登录态来源。
+
+    kind == "file"：cookies.txt 文件，对应 yt-dlp 的 ``cookiefile``；
+    kind == "browser"：浏览器规格，对应 yt-dlp 的 ``cookiesfrombrowser``
+    四元组 ``(browser, profile, keyring, container)``。
+    """
+
+    kind: Literal["file", "browser"]
+    raw: str
+    file_path: Path | None = None
+    browser: str | None = None
+    profile: str | None = None
+    keyring: str | None = None
+    container: str | None = None
 
 
 @dataclass(frozen=True)
@@ -119,27 +534,54 @@ class VideoDownloader:
         cookies_path: str | None = None,
         on_progress: ProgressHook | None = None,
     ) -> DownloadOutcome:
-        """下载源视频到 workdir，返回落盘文件路径与原视频标题。"""
+        """下载源视频到 workdir，返回落盘文件路径与原视频标题。
+
+        ``cookies_path`` 承载登录态：既可以是 cookies.txt 的绝对路径，也可以
+        是浏览器规格（``chrome:/path/to/profile``）。遇到站点反爬拦截时按
+        退避策略重试；仍失败则抛出带可执行提示的中文异常。
+        """
         workdir = Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
-        if cookies_path is not None and not Path(cookies_path).is_file():
-            raise DownloaderError(f"cookies 文件不存在: {cookies_path}")
 
-        before = {p.name for p in workdir.iterdir()}
-        try:
-            title, metadata = await asyncio.to_thread(
-                self._blocking_download, source_url, workdir, cookies_path, on_progress
-            )
-        except DownloaderError:
-            raise
-        except Exception as exc:  # yt-dlp 内部异常归一化
-            raise DownloaderError(f"yt-dlp 下载失败: {exc}") from exc
+        login = _parse_login_source(cookies_path)
+        if login is not None:
+            _validate_login_source(login)
 
-        source = self._locate_new_file(workdir, before)
-        if source is None:
-            raise DownloaderError("下载结束但未在工作目录发现新增的视频文件")
-        logger.info("下载完成: %s (title=%s)", source, title)
-        return DownloadOutcome(source_path=source, title=title, metadata=metadata)
+        last_error: Exception | None = None
+        total_attempts = len(_DOWNLOAD_BACKOFF) + 1
+        for attempt in range(total_attempts):
+            if attempt:
+                delay = _DOWNLOAD_BACKOFF[attempt - 1]
+                logger.warning(
+                    "下载被站点拦截，%.1f 秒后重试（第 %d/%d 次）: %s",
+                    delay,
+                    attempt + 1,
+                    total_attempts,
+                    last_error,
+                )
+                await asyncio.sleep(delay)
+                _cleanup_partial_files(workdir)
+
+            before = {p.name for p in workdir.iterdir()}
+            try:
+                title, metadata = await asyncio.to_thread(
+                    self._blocking_download, source_url, workdir, login, on_progress
+                )
+            except DownloaderError:
+                raise
+            except Exception as exc:  # yt-dlp 内部异常归一化
+                last_error = exc
+                if _is_anti_bot_error(exc) and attempt < total_attempts - 1:
+                    continue
+                raise DownloaderError(_format_download_error(exc)) from exc
+
+            source = self._locate_new_file(workdir, before)
+            if source is None:
+                raise DownloaderError("下载结束但未在工作目录发现新增的视频文件")
+            logger.info("下载完成: %s (title=%s)", source, title)
+            return DownloadOutcome(source_path=source, title=title, metadata=metadata)
+
+        raise DownloaderError(_format_download_error(last_error)) from last_error
 
     async def probe(self, video_path: Path) -> MediaInfo:
         """用 ffprobe 读取宽高、FPS、时长与音视频编码。"""
@@ -310,7 +752,7 @@ class VideoDownloader:
         self,
         source_url: str,
         workdir: Path,
-        cookies_path: str | None,
+        login: LoginSource | None,
         on_progress: ProgressHook | None,
     ) -> tuple[str | None, dict[str, Any]]:
         """阻塞下载（工作线程内执行）。
@@ -318,6 +760,9 @@ class VideoDownloader:
         返回 ``(title, metadata)``：标题为 yt-dlp 提取到的原视频标题；元数据
         为从 ``info`` 字典中安全挑出的标题/频道/简介/标签/时长，供翻译阶段
         作为「结合视频画面 + 元数据」的上下文输入。
+
+        ``login`` 已由调用方解析并校验：文件型走 ``cookiefile``，浏览器型走
+        ``cookiesfrombrowser`` 四元组，二者互斥。
         """
         try:
             from yt_dlp import YoutubeDL
@@ -350,7 +795,7 @@ class VideoDownloader:
             else:
                 on_progress(-1.0, "正在下载（总量未知）")
 
-        ydl_opts = {
+        ydl_opts: dict[str, Any] = {
             "format": _FORMAT_SELECTOR,
             "outtmpl": str(workdir / "source.%(ext)s"),
             "merge_output_format": "mp4",
@@ -361,8 +806,20 @@ class VideoDownloader:
             "restrictfilenames": True,
             "overwrites": True,
         }
-        if cookies_path:
-            ydl_opts["cookiefile"] = cookies_path
+        if login is not None:
+            if login.kind == "file":
+                assert login.file_path is not None
+                ydl_opts["cookiefile"] = str(login.file_path)
+            else:
+                # yt-dlp 的 cookiesfrombrowser 期望 (name, profile, keyring, container)。
+                ydl_opts["cookiesfrombrowser"] = (
+                    login.browser,
+                    login.profile,
+                    login.keyring,
+                    login.container,
+                )
+        # EJS：JS 挑战求解能力。与反爬拦截无关，但缺了它部分站点会直接拒绝。
+        ydl_opts.update(_ejs_ydl_options())
 
         with YoutubeDL(ydl_opts) as ydl:
             # download=True：一次调用同时完成元数据提取与下载，info 字典带 title。

@@ -4,7 +4,7 @@
  * 端点归属（backend/app/main.py 已实现）：
  *   已实现：GET/POST /api/tasks、GET /api/tasks/{id}、GET /api/tasks/{id}/events、
  *           POST /api/tasks/{id}/retry、DELETE /api/tasks/{id}/cache、
- *           GET /api/system/capabilities、
+ *           GET /api/system/capabilities、GET /api/system/login-sources、
  *           PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
  *           POST /api/tasks/{id}/trim、POST /api/tasks/{id}/render、
  *           GET /api/tasks/{id}/media/proxy、
@@ -16,6 +16,7 @@
 import type {
   CacheClearResult,
   Capabilities,
+  LoginSourceInfo,
   NarrationSegment,
   RemixRecipe,
   SubtitleItem,
@@ -96,9 +97,21 @@ export const api = {
     });
   },
 
-  retryTask(taskId: string): Promise<TaskResponse> {
+  /**
+   * 断点重试：从失败阶段重新开始，已完成阶段直接复用产物。
+   *
+   * `cookiesPath` 用于在重试前补登录态——下载阶段的反爬拦截
+   * （YouTube "Sign in to confirm you're not a bot"）最常见的补救方式；
+   * 不传则沿用任务原有登录态。
+   */
+  retryTask(taskId: string, cookiesPath?: string): Promise<TaskResponse> {
+    const body =
+      cookiesPath && cookiesPath.trim()
+        ? { cookies_path: cookiesPath.trim() }
+        : undefined;
     return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}/retry`, {
       method: "POST",
+      ...(body ? { body: JSON.stringify(body) } : {}),
     });
   },
 
@@ -119,6 +132,15 @@ export const api = {
 
   getCapabilities(): Promise<Capabilities> {
     return request<Capabilities>("/system/capabilities");
+  },
+
+  /**
+   * 列出本机真正带 cookie 库的浏览器实例，供登录态字段做预设下拉。
+   *
+   * 后端只返回规格与路径，不含任何 cookie 内容。
+   */
+  listLoginSources(): Promise<LoginSourceInfo[]> {
+    return request<LoginSourceInfo[]>("/system/login-sources");
   },
 
   // ---- 预留端点（后端对应模块落地后即可用）------------------------------

@@ -9,6 +9,7 @@ import { LoaderCircle, Plus, Trash2, Volume2, VolumeX, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
   CreationMode,
+  LoginSourceInfo,
   OutputPreset,
   SourceLanguage,
   TaskCreate,
@@ -63,6 +64,8 @@ export function NewTaskDialog({
   const [error, setError] = useState<string | null>(null);
   /** 音色试听状态：null=未播放；"loading"=合成中；"playing"=播放中。 */
   const [previewState, setPreviewState] = useState<"loading" | "playing" | null>(null);
+  /** 本机可用的浏览器登录态（登录态来源预设下拉的候选）。 */
+  const [loginSources, setLoginSources] = useState<LoginSourceInfo[]>([]);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
 
@@ -74,6 +77,24 @@ export function NewTaskDialog({
       setPreviewState(null);
       window.setTimeout(() => urlInputRef.current?.focus(), 30);
     }
+  }, [open]);
+
+  // 打开时拉取本机可用的浏览器登录态，供登录态来源下拉直接选用。
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    api
+      .listLoginSources()
+      .then((sources) => {
+        if (!cancelled) setLoginSources(sources);
+      })
+      .catch(() => {
+        // 预设拉取失败不阻断建任务：用户仍可手填 cookies.txt 路径。
+        if (!cancelled) setLoginSources([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open]);
 
   // 卸载时释放试听音频的 objectURL，避免内存泄漏。
@@ -477,17 +498,38 @@ export function NewTaskDialog({
 
           <div>
             <label className="studio-label" htmlFor="cookies-path">
-              cookies.txt 绝对路径（可选）
+              登录态（可选）：cookies.txt 绝对路径或浏览器规格
             </label>
+            {loginSources.length > 0 ? (
+              <select
+                aria-label="登录态来源预设"
+                className="studio-input mb-2 text-xs"
+                value=""
+                onChange={(event) => {
+                  if (event.target.value) patch({ cookiesPath: event.target.value });
+                }}
+              >
+                <option value="">选择本机浏览器登录态…</option>
+                {loginSources.map((source) => (
+                  <option key={source.spec} value={source.spec}>
+                    {source.label}（{source.browser}）
+                  </option>
+                ))}
+              </select>
+            ) : null}
             <input
               id="cookies-path"
               value={form.cookiesPath}
               onChange={(event) => patch({ cookiesPath: event.target.value })}
-              placeholder="/Users/you/cookies.txt"
+              placeholder="/Users/you/cookies.txt 或 chrome:/Users/you/Library/Application Support/Google/Chrome Dev"
               className="studio-input font-mono text-xs"
               autoComplete="off"
               spellCheck={false}
             />
+            <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
+              受限站点（如 YouTube 的机器人校验）需要登录态：可填 cookies.txt 的绝对路径，
+              或形如 chrome:&lt;浏览器配置目录&gt; 的浏览器规格。
+            </p>
           </div>
 
           {error ? (

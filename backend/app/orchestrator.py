@@ -1279,7 +1279,12 @@ class Orchestrator:
 
     # ---- 断点重试 -------------------------------------------------------
 
-    async def retry(self, task_id: str) -> TaskResponse:
+    async def retry(self, task_id: str, cookies_path: str | None = None) -> TaskResponse:
+        """断点重试：从失败阶段重新开始，已完成阶段直接复用产物。
+
+        ``cookies_path`` 可选，用于补登录态后重跑下载阶段（反爬拦截的典型
+        场景）。给定时会先落库，使重试走新的登录态；为空表示沿用原值。
+        """
         task = await self.db.get_task(task_id)
         if task is None:
             raise TaskNotFoundError(task_id)
@@ -1292,12 +1297,20 @@ class Orchestrator:
 
         # 从失败的 current_stage 断点续跑；清理错误标记，回到队列态。
         resume_from = task.current_stage or TaskStatus.DOWNLOADING
-        await self.db.update_task(
-            task_id, status=TaskStatus.QUEUED, error=None, progress=0.0
-        )
+        fields: dict[str, Any] = {
+            "status": TaskStatus.QUEUED,
+            "error": None,
+            "progress": 0.0,
+        }
+        login_note = ""
+        if cookies_path is not None and cookies_path.strip():
+            login = cookies_path.strip()
+            fields["cookies_path"] = login
+            login_note = f"，已更新登录态: {login}"
+        await self.db.update_task(task_id, **fields)
         await self._publish(
             task_id, EventType.LOG,
-            f"断点重试，从 {resume_from.value} 重新开始",
+            f"断点重试，从 {resume_from.value} 重新开始{login_note}",
             {"resume_from": resume_from.value},
         )
         self.spawn_pipeline(task_id)

@@ -9,10 +9,11 @@
     GET    /api/tasks                      任务列表
     GET    /api/tasks/{task_id}            任务详情
     GET    /api/tasks/{task_id}/events     SSE 实时进度/日志（?after_seq=N）
-    POST   /api/tasks/{task_id}/retry      断点重试（仅 FAILED）
+    POST   /api/tasks/{task_id}/retry      断点重试（仅 FAILED；body 可带 cookies_path）
     DELETE /api/tasks/{task_id}/cache      删原始大视频/音频缓存，仅留成片
     DELETE /api/tasks/{task_id}            彻底删除任务（记录+事件+工作目录）
     GET    /api/system/capabilities        工具链与磁盘能力探测
+    GET    /api/system/login-sources       本机可用的浏览器登录态预设
 
 模块 5 补齐的端点（对齐前端 api/client.ts）：
     PUT    /api/tasks/{task_id}/recipe     保存二创配方（人工校对）
@@ -42,15 +43,17 @@ from .orchestrator import (
     TaskNotFoundError,
 )
 from .schemas import (
+    LoginSourceInfo,
     NarrationPlanUpdate,
     RemixRecipe,
     SubtitlesUpdate,
     TaskCreate,
     TaskResponse,
+    TaskRetryRequest,
     TrimRequest,
     TTSPreviewRequest,
 )
-from .workers.downloader import VideoDownloader
+from .workers.downloader import VideoDownloader, discover_login_sources
 from .workers.tts import BailianTTS, TTSError
 
 # 启动装配前加载仓库根目录（及 backend/）的 .env：终端显式传入的环境变量
@@ -172,13 +175,30 @@ async def task_events(
 
 
 @app.post("/api/tasks/{task_id}/retry", response_model=TaskResponse)
-async def retry_task(task_id: str) -> TaskResponse:
+async def retry_task(
+    task_id: str, body: TaskRetryRequest | None = None
+) -> TaskResponse:
+    """断点重试：从失败阶段重新开始，已完成阶段直接复用产物。
+
+    请求体可选：带 ``cookies_path`` 时先更新登录态再续跑（反爬拦截的
+    典型补救路径）。
+    """
+    cookies_path = body.cookies_path if body is not None else None
     try:
-        return await _orchestrator.retry(task_id)
+        return await _orchestrator.retry(task_id, cookies_path=cookies_path)
     except TaskNotFoundError:
         raise _not_found(task_id) from None
     except TaskConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.get("/api/system/login-sources", response_model=list[LoginSourceInfo])
+async def list_login_sources() -> list[LoginSourceInfo]:
+    """列出本机真正带 cookie 库的浏览器实例，供登录态字段做预设下拉。
+
+    只返回规格与路径，绝不返回任何 cookie 内容。
+    """
+    return [LoginSourceInfo(**item) for item in discover_login_sources()]
 
 
 @app.delete("/api/tasks/{task_id}/cache")

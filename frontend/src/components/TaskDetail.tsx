@@ -52,6 +52,8 @@ export interface TaskDetailProps {
   ttsConfigured: boolean;
   actions: {
     retry: { run: () => void; pending: boolean };
+    /** 带登录态断点重试：提交登录态后重跑失败阶段。 */
+    retryWithLogin: { run: (login: string) => void; pending: boolean };
     saveRecipe: { run: () => void; pending: boolean; state: ActionState };
     saveSubtitles: { run: () => void; pending: boolean; state: ActionState };
     saveNarration: {
@@ -156,6 +158,7 @@ export function TaskDetail({
               liveProgress={monitor.liveProgress}
               connection={monitor.state}
               onRetry={actions.retry.run}
+              onRetryWithLogin={actions.retryWithLogin.run}
               retrying={actions.retry.pending}
               onReconnect={monitor.reconnect}
             />

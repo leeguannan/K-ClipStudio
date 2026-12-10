@@ -235,6 +235,37 @@ class TrimRequest(BaseModel):
     end: float | None = Field(default=None, gt=0.0, description="保留终点（秒）")
 
 
+class TaskRetryRequest(BaseModel):
+    """断点重试的请求体（POST /api/tasks/{id}/retry）。
+
+    请求体整体可选：不带 body 也能重试（沿用任务原有登录态）。
+    ``cookies_path`` 用于在重试前补上登录态——反爬拦截（YouTube 的
+    "Sign in to confirm you're not a bot"）是下载阶段最常见的失败原因，
+    补登录态后从失败阶段断点续跑即可复用已完成阶段的产物。
+    """
+
+    cookies_path: str | None = Field(
+        default=None,
+        description=(
+            "可选登录态：cookies.txt 的绝对路径，"
+            "或浏览器规格（如 chrome:/Users/you/Library/Application Support/Google/Chrome Dev）"
+        ),
+    )
+
+
+class LoginSourceInfo(BaseModel):
+    """本机可用的浏览器登录态（登录态预设下拉的候选项）。
+
+    只暴露规格与所在目录，不含任何 cookie 内容。
+    """
+
+    spec: str = Field(..., description="可直接填入登录态字段的浏览器规格")
+    browser: str = Field(..., description="浏览器名（yt-dlp 口径，如 chrome / edge）")
+    profile: str = Field(..., description="浏览器配置目录绝对路径")
+    label: str = Field(..., description="展示名（配置目录名）")
+    cookie_db: str = Field(..., description="cookie 库文件路径（仅用于展示存在性）")
+
+
 class TaskEvent(BaseModel):
     """事件总线上的单条事件，也是 SSE 推送给前端的载荷。"""
 
@@ -252,7 +283,11 @@ class TaskCreate(BaseModel):
 
     source_url: str = Field(..., min_length=1, description="视频源 URL（yt-dlp 可解析）")
     cookies_path: str | None = Field(
-        default=None, description="可选 cookies.txt 的绝对路径，用于受限站点"
+        default=None,
+        description=(
+            "可选登录态：cookies.txt 的绝对路径，"
+            "或浏览器规格（如 chrome:/Users/you/Library/Application Support/Google/Chrome Dev）"
+        ),
     )
     output_preset: Literal["portrait_1080p", "landscape_1080p"] = Field(
         default="portrait_1080p", description="成片画幅预设，写入初始 RemixRecipe"

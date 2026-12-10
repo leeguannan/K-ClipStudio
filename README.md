@@ -135,6 +135,28 @@ pnpm dev
 
 ---
 
+### 采集与登录态（YouTube 反爬应对）
+
+YouTube 对匿名或高频请求会返回 `Sign in to confirm you're not a bot`，这是**站点
+反爬**，不是网络故障。K-ClipStudio 的处理方式：
+
+| 能力 | 行为 |
+| --- | --- |
+| 登录态双写法 | `cookies_path` 既接受 cookies.txt 的绝对路径，也接受浏览器规格 `BROWSER[+KEYRING][:PROFILE][::CONTAINER]` |
+| 浏览器规格 | 与 yt-dlp CLI 同源解析（浏览器名小写、keyring 大写）；例如 `chrome:/Users/you/Library/Application Support/Google/Chrome Dev` |
+| 本机自动发现 | 后端扫描各浏览器的 cookie 库，前端「登录态」下拉直接列出可用规格（`GET /api/system/login-sources`） |
+| 前置校验 | yt-dlp 会把 cookie 加载失败吞成 `failed to load cookies`；本项目先自查一遍，直接报「文件不存在 / 浏览器不支持 / 该 profile 下没有 cookie 库」 |
+| 退避重试 | 命中反爬特征时按 3s / 9s 退避重试（共 3 次尝试），重试前清理 `.part` / `.ytdl` / `.temp` 残留 |
+| 失败可续 | 失败任务的「登录态」面板可补填登录态后「带登录态断点重试」，从失败阶段续跑，已完成阶段复用产物 |
+| EJS 开关 | `KCLIP_YTDLP_EJS`（默认开）控制 `remote_components=ejs:github` 与 JS 运行时。**EJS 只解 JS 挑战，不解反爬**，不能替代登录态 |
+
+- **不做的降级**：不会自动降级 `player_client` —— 那只会静默拿到 360p 画质，
+  属于「假成功」，比失败更难排查。
+- **登录态只在采集阶段使用**：cookie 不落库内容，只存规格字符串；下游阶段
+  （转写/翻译/渲染）完全不需要登录态。
+
+---
+
 ## 四、环境变量
 
 | 变量 | 默认值 | 作用 |
@@ -148,6 +170,7 @@ pnpm dev
 | `KCLIP_LLM_MODEL` | `qwen3-vl-flash` | Pass 1 视觉+翻译主模型 |
 | `KCLIP_LLM_TEXT_MODEL` | 空（回退主模型） | Pass 2 纯文本批译模型 |
 | `KCLIP_LLM_TIMEOUT` | `120` | 单次百炼请求超时（秒） |
+| `KCLIP_YTDLP_EJS` | `1`（开） | yt-dlp 的 EJS（JS 挑战求解）开关；**与反爬无关**，反爬靠登录态 |
 
 ---
 
@@ -193,6 +216,7 @@ cd backend
 .venv/bin/python smoke_asr.py       # whisper 后处理纯函数（幻觉过滤 / 弹性断句 / 日语拼接）
 .venv/bin/python smoke_ass.py       # ASS 编译（纯中文单行 / 旧双语模式归一化）
 .venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
+.venv/bin/python smoke_downloader.py # 采集层登录态/反爬/退避重试自检（离线，不发网络请求）
 ```
 
 ---

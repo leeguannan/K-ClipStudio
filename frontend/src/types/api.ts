@@ -124,6 +124,10 @@ export interface RemixRecipe {
 
 export interface TaskCreate {
   source_url: string;
+  /**
+   * 登录态：cookies.txt 的绝对路径，或浏览器规格
+   * （如 `chrome:/Users/you/Library/Application Support/Google/Chrome Dev`）。
+   */
   cookies_path?: string | null;
   output_preset: OutputPreset;
   auto_pipeline: boolean;
@@ -137,6 +141,24 @@ export interface TaskCreate {
   creation_mode?: CreationMode;
   /** 百炼 qwen3-tts-flash 解说音色 */
   tts_voice?: string;
+}
+
+/**
+ * GET /api/system/login-sources 返回的候选项（与 schemas.LoginSourceInfo 一致）。
+ *
+ * 只含规格与路径，不含任何 cookie 内容。
+ */
+export interface LoginSourceInfo {
+  /** 可直接填入登录态字段的浏览器规格 */
+  spec: string;
+  /** 浏览器名（yt-dlp 口径，如 chrome / edge） */
+  browser: string;
+  /** 浏览器配置目录绝对路径 */
+  profile: string;
+  /** 展示名（配置目录名） */
+  label: string;
+  /** cookie 库文件路径（仅用于展示存在性） */
+  cookie_db: string;
 }
 
 /**

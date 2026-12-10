@@ -3,10 +3,12 @@
  * 阶段顺序取自后端 PIPELINE_STAGES（backend/app/schemas.py），前端不另行硬编码。
  */
 
-import { CircleAlert, RotateCw, Wifi, WifiOff } from "lucide-react";
+import { useEffect, useState } from "react";
+import { CircleAlert, KeyRound, RotateCw, Wifi, WifiOff } from "lucide-react";
 
+import { api } from "../api/client";
 import { PIPELINE_STAGES } from "../types/api";
-import type { TaskResponse, TaskStatus } from "../types/api";
+import type { LoginSourceInfo, TaskResponse, TaskStatus } from "../types/api";
 import type { SseState } from "../hooks/useTaskMonitor";
 
 export interface StageMonitorProps {
@@ -17,6 +19,8 @@ export interface StageMonitorProps {
   liveProgress: number | null;
   connection: SseState;
   onRetry: () => void;
+  /** 带登录态断点重试：把登录态一并提交后重跑失败阶段。 */
+  onRetryWithLogin: (login: string) => void;
   retrying: boolean;
   onReconnect: () => void;
 }
@@ -40,14 +44,37 @@ export function StageMonitor({
   liveProgress,
   connection,
   onRetry,
+  onRetryWithLogin,
   retrying,
   onReconnect,
 }: StageMonitorProps) {
+  const [loginInput, setLoginInput] = useState("");
+  const [loginSources, setLoginSources] = useState<LoginSourceInfo[]>([]);
   const currentStage = liveStage ?? task.current_stage ?? task.status;
   const progress = Math.min(Math.max(liveProgress ?? task.progress, 0), 100);
   const completed = new Set(task.completed_stages);
   const isFailed = task.status === "FAILED";
   const isDone = task.status === "COMPLETED";
+  /** 下载阶段失败才需要登录态；其它阶段的失败与登录态无关。 */
+  const needsLogin = isFailed && (task.current_stage ?? "DOWNLOADING") === "DOWNLOADING";
+
+  // 下载阶段失败时拉取本机可用的浏览器登录态，供一键填入。
+  useEffect(() => {
+    if (!needsLogin) return;
+    let cancelled = false;
+    api
+      .listLoginSources()
+      .then((sources) => {
+        if (!cancelled) setLoginSources(sources);
+      })
+      .catch(() => {
+        // 拉取失败不阻断重试：用户仍可手填 cookies.txt 路径。
+        if (!cancelled) setLoginSources([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsLogin]);
 
   const connectionMeta: Record<SseState, { text: string; className: string }> = {
     idle: { text: "未连接", className: "text-zinc-500" },
@@ -176,6 +203,55 @@ export function StageMonitor({
                 <RotateCw className={`h-4 w-4 ${retrying ? "animate-spin" : ""}`} />
                 {retrying ? "重试中" : "断点重试"}
               </button>
+
+              {/* 下载阶段失败：补登录态再重试（反爬拦截的典型补救路径）。 */}
+              {needsLogin ? (
+                <div className="mt-3 rounded-lg border border-rose-900/60 bg-rose-950/40 p-3">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-rose-200">
+                    <KeyRound className="h-3.5 w-3.5" />
+                    补登录态后重试
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-rose-300/70">
+                    下载被站点拦截（机器人校验）时需要登录态：填 cookies.txt 的绝对路径，
+                    或形如 chrome:&lt;浏览器配置目录&gt; 的浏览器规格。
+                  </p>
+                  {loginSources.length > 0 ? (
+                    <select
+                      aria-label="登录态来源预设"
+                      className="studio-input mt-2 text-xs"
+                      value=""
+                      onChange={(event) => {
+                        if (event.target.value) setLoginInput(event.target.value);
+                      }}
+                    >
+                      <option value="">选择本机浏览器登录态…</option>
+                      {loginSources.map((source) => (
+                        <option key={source.spec} value={source.spec}>
+                          {source.label}（{source.browser}）
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                  <input
+                    aria-label="登录态"
+                    value={loginInput}
+                    onChange={(event) => setLoginInput(event.target.value)}
+                    placeholder="/Users/you/cookies.txt 或 chrome:/Users/you/Library/Application Support/Google/Chrome Dev"
+                    className="studio-input mt-2 font-mono text-xs"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onRetryWithLogin(loginInput)}
+                    disabled={retrying || !loginInput.trim()}
+                    className="studio-btn-danger mt-2"
+                  >
+                    <RotateCw className={`h-4 w-4 ${retrying ? "animate-spin" : ""}`} />
+                    {retrying ? "重试中" : "带登录态断点重试"}
+                  </button>
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
