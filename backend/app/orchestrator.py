@@ -38,6 +38,7 @@ import os
 import shutil
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -45,6 +46,7 @@ from urllib.parse import urlparse
 from .db import Database
 from .schemas import (
     PIPELINE_STAGES,
+    EventStreamState,
     EventType,
     NarrationSegment,
     RemixRecipe,
@@ -1091,7 +1093,15 @@ class Orchestrator:
                 output_path=output_path,
                 recipe=narrate_recipe,
                 duration=assemble_result.duration,
-                on_progress=on_progress,
+                # 混剪已占用 12%~72%，把渲染器的 0~100% 折算进 72%~98%，
+                # 否则进度条会在渲染阶段整段回退（用户看到的「进度倒退/卡住」）。
+                on_progress=(
+                    lambda pct, msg: on_progress(
+                        72.0 + 26.0 * float(pct) / 100.0, msg
+                    )
+                )
+                if on_progress
+                else None,
             )
         finally:
             # 无条件清理临时产物，不占 SSD。
@@ -1447,6 +1457,30 @@ class Orchestrator:
 
     # ---- SSE 事件流 -----------------------------------------------------
 
+    async def event_state(self, task_id: str) -> EventStreamState:
+        """取任务事件流的权威状态快照（游标 + 是否已终态）。"""
+        state = await self.db.get_event_state(task_id)
+        if state is None:
+            raise TaskNotFoundError(task_id)
+        terminal_seq = int(state["terminal_seq"] or 0)
+        return EventStreamState(
+            task_id=state["task_id"],
+            task_status=TaskStatus(state["task_status"]),
+            current_stage=(
+                TaskStatus(state["current_stage"]) if state["current_stage"] else None
+            ),
+            progress=float(state["progress"] or 0.0),
+            last_event_seq=int(state["last_event_seq"] or 0),
+            last_event_type=state["last_event_type"],
+            terminal=terminal_seq > 0,
+            terminal_seq=terminal_seq,
+            updated_at=(
+                datetime.fromisoformat(state["updated_at"])
+                if state["updated_at"]
+                else None
+            ),
+        )
+
     async def stream_events(self, task_id: str, after_seq: int = 0):
         """SSE 异步生成器：先回放历史再订阅实时，终态事件后结束。"""
         if await self.db.get_task(task_id) is None:
@@ -1460,8 +1494,10 @@ class Orchestrator:
             for event in history:
                 seen_seq = max(seen_seq, event["seq"])
                 yield _sse_format(event)
-                if event["type"] in (EventType.COMPLETED, EventType.FAILED):
-                    return
+                # 历史回放**不因终态事件截断**：after_seq 之后的事件一次性给全。
+                # 旧行为在第一个终态处就 return，页面一刷新只能看到那一轮之前的
+                # 历史，后面的断点重试与新一轮事件全部丢失。
+                # 实时阶段仍在收到终态事件时结束流（见下方）。
 
             while True:
                 try:
@@ -1736,7 +1772,13 @@ class Orchestrator:
 
 
 def _sse_format(event: dict) -> str:
-    """序列化为 SSE 帧。EventType 枚举取其字符串值。"""
+    """序列化为 SSE 帧。EventType 枚举取其字符串值。
+
+    持久化事件额外带一行标准 ``id: <seq>``：浏览器/客户端断线重连时会用
+    ``Last-Event-ID`` 头回报最后收到的序号，服务端据此续传，不必让前端自己
+    记游标。实时进度帧 seq 固定 -1（不落盘），**不写 id 行**——否则游标会被
+    写成 -1，把后续真正的事件顶掉。
+    """
     payload = {
         "seq": event["seq"],
         "task_id": event["task_id"],
@@ -1745,4 +1787,6 @@ def _sse_format(event: dict) -> str:
         "message": event.get("message", ""),
         "data": event.get("data", {}),
     }
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    seq = event["seq"]
+    id_line = f"id: {seq}\n" if isinstance(seq, int) and seq > 0 else ""
+    return f"{id_line}data: {json.dumps(payload, ensure_ascii=False)}\n\n"

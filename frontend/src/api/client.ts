@@ -3,6 +3,7 @@
  *
  * 端点归属（backend/app/main.py 已实现）：
  *   已实现：GET/POST /api/tasks、GET /api/tasks/{id}、GET /api/tasks/{id}/events、
+ *           GET /api/tasks/{id}/events/state（事件流权威状态快照）、
  *           POST /api/tasks/{id}/retry、DELETE /api/tasks/{id}/cache、
  *           GET /api/system/capabilities、GET /api/system/login-sources、
  *           PUT /api/tasks/{id}/recipe、PUT /api/tasks/{id}/subtitles、
@@ -22,6 +23,7 @@ import type {
   SubtitleItem,
   TaskCreate,
   TaskDeleteResult,
+  TaskEventState,
   TaskResponse,
   TrimRequest,
 } from "../types/api";
@@ -88,6 +90,16 @@ export const api = {
 
   getTask(taskId: string): Promise<TaskResponse> {
     return request<TaskResponse>(`/tasks/${encodeURIComponent(taskId)}`);
+  },
+
+  /**
+   * 取事件流权威状态：最新事件游标 + 是否已终态。
+   *
+   * 在建立 SSE 连接前调用，即可对齐游标并知道任务是否已经结束，
+   * 不必依赖浏览器自己记 seq，也不必把整段历史回放一遍来试探。
+   */
+  getTaskEventState(taskId: string): Promise<TaskEventState> {
+    return request<TaskEventState>(`/tasks/${encodeURIComponent(taskId)}/events/state`);
   },
 
   createTask(body: TaskCreate): Promise<TaskResponse> {

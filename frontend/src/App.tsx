@@ -31,6 +31,7 @@ import type {
 } from "./types/api";
 import {
   IDLE_ACTION,
+  actionFeedbackClass,
   errorAction,
   pendingAction,
   successAction,
@@ -101,7 +102,9 @@ export default function App() {
     narration: new Set<string>(),
   });
 
-  const [retryPending, setRetryPending] = useState(false);
+  /** 断点重试的状态机：pending 用于按钮禁用，success/error 用于顶部反馈条。 */
+  const [retryState, setRetryState] = useState<ActionState>(IDLE_ACTION);
+  const retryPending = retryState.status === "pending";
   const [recipeState, setRecipeState] = useState<ActionState>(IDLE_ACTION);
   const [subtitleState, setSubtitleState] = useState<ActionState>(IDLE_ACTION);
   const [narrationState, setNarrationState] = useState<ActionState>(IDLE_ACTION);
@@ -170,6 +173,10 @@ export default function App() {
         event.type === "failed"
       ) {
         void loadTasks(true);
+      }
+      // 终态到达后「正在渲染…」的提示条已经过时，收起来避免误导。
+      if (event.type === "completed" || event.type === "failed") {
+        setRenderState(IDLE_ACTION);
       }
     },
     [loadTasks],
@@ -298,16 +305,19 @@ export default function App() {
 
   const handleRetry = useCallback(async () => {
     if (!selectedTask) return;
-    setRetryPending(true);
+    // 新动作开始前清掉上一条反馈（渲染提示条已过时）。
+    setRenderState(IDLE_ACTION);
+    setRetryState(pendingAction("正在断点重试…"));
     try {
       const updated = await api.retryTask(selectedTask.id);
       applyTaskUpdate(updated);
+      // 上一轮的 failed 终态事件已经让服务端结束了 SSE，重连时游标跨过该终态
+      // （见 useTaskMonitor 的 terminalSeqRef），新一轮事件才能实时到达。
       monitor.reconnect();
       void loadTasks(true);
+      setRetryState(successAction("断点重试已提交，任务已重新开始"));
     } catch (cause) {
-      setTasksError(describeError(cause, "断点重试失败"));
-    } finally {
-      setRetryPending(false);
+      setRetryState(errorAction(describeError(cause, "断点重试失败")));
     }
   }, [selectedTask, applyTaskUpdate, monitor, loadTasks]);
 
@@ -320,16 +330,16 @@ export default function App() {
   const handleRetryWithLogin = useCallback(
     async (login: string) => {
       if (!selectedTask) return;
-      setRetryPending(true);
+      setRenderState(IDLE_ACTION);
+      setRetryState(pendingAction("正在带登录态断点重试…"));
       try {
         const updated = await api.retryTask(selectedTask.id, login);
         applyTaskUpdate(updated);
         monitor.reconnect();
         void loadTasks(true);
+        setRetryState(successAction("带登录态断点重试已提交，任务已重新开始"));
       } catch (cause) {
-        setTasksError(describeError(cause, "带登录态断点重试失败"));
-      } finally {
-        setRetryPending(false);
+        setRetryState(errorAction(describeError(cause, "带登录态断点重试失败")));
       }
     },
     [selectedTask, applyTaskUpdate, monitor, loadTasks],
@@ -391,17 +401,24 @@ export default function App() {
 
   const handleRender = useCallback(async () => {
     if (!selectedTask) return;
+    setRetryState(IDLE_ACTION);
     setRenderState(pendingAction("正在提交 1080p 渲染…"));
     try {
       const updated = await api.renderTask(selectedTask.id);
       applyTaskUpdate(updated);
-      setRenderState(successAction("渲染任务已提交"));
+      setRenderState(successAction("渲染任务已提交，正在渲染…"));
+      // 关键：渲染提交后必须重建事件流。
+      // 服务端在终态事件后结束 SSE，前端连接可能已停在"事件流已结束"，
+      // 不重建就收不到渲染期间的 stage_change / progress —— 页面表现为
+      // 「点了确认并开始渲染，却没有任何提示和进度反馈」。
+      monitor.reconnect();
+      void loadTasks(true);
     } catch (cause) {
       setRenderState(
         errorAction(describeError(cause, "渲染提交失败（POST /api/tasks/{id}/render）")),
       );
     }
-  }, [selectedTask, applyTaskUpdate]);
+  }, [selectedTask, applyTaskUpdate, monitor, loadTasks]);
 
   const handleClearCache = useCallback(async () => {
     if (!selectedTask) return;
@@ -486,6 +503,20 @@ export default function App() {
 
   // ---- 渲染 -------------------------------------------------------------
 
+  // 渲染 / 断点重试的即时反馈条。
+  // 提交成功后必须马上让用户看到状态：事件流可能几秒后才推第一条 stage_change，
+  // 而「点了确认并开始渲染却毫无动静」正是线上故障的表象。
+  const pipelineNotice = useMemo(() => {
+    if (renderState.status !== "idle") return renderState;
+    if (retryState.status !== "idle") return retryState;
+    return null;
+  }, [renderState, retryState]);
+
+  const dismissPipelineNotice = useCallback(() => {
+    setRenderState(IDLE_ACTION);
+    setRetryState(IDLE_ACTION);
+  }, []);
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-zinc-950">
       <TopBar
@@ -528,6 +559,33 @@ export default function App() {
           >
             知道了
           </button>
+        </div>
+      ) : null}
+
+      {pipelineNotice ? (
+        <div
+          className={`flex items-center gap-2 border-b px-4 py-2 text-xs ${actionFeedbackClass(
+            pipelineNotice,
+          )}`}
+          role="status"
+        >
+          {pipelineNotice.status === "error" ? (
+            <CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <CircleCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span className="min-w-0 flex-1 truncate">{pipelineNotice.message}</span>
+          {pipelineNotice.status === "pending" ? (
+            <span className="shrink-0 opacity-70">处理中…</span>
+          ) : (
+            <button
+              type="button"
+              onClick={dismissPipelineNotice}
+              className="studio-btn px-2 py-1 text-xs"
+            >
+              知道了
+            </button>
+          )}
         </div>
       ) : null}
 

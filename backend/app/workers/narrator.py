@@ -61,6 +61,9 @@ MIN_SUBTITLE_OVERLAP = 0.05
 MAX_NARRATION_SPEED = 1.45
 # 旁白段允许的最小倍速（轻度放慢）；低于此值改用尾帧克隆补齐。
 MIN_NARRATION_SPEED = 0.8
+# 单条旁白音频的时长上限（秒）。超过即判定为「时长被误判」（例如 WAV 头里
+# 残留流式占位长度），宁可中止渲染也不能把画面 pad 成几十分钟的黑屏。
+MAX_NARRATION_AUDIO_SECONDS = 600.0
 # 原声背景声在旁白段里的音量比例（方案 A：保留现场氛围但不压过人声）。
 NARRATION_BGM_VOLUME = 0.15
 # 统一音频参数（与 renderer 一致）。
@@ -222,6 +225,16 @@ def compute_narration_window(
     """
     start = max(0.0, float(seg_start))
     end = max(start, float(seg_end))
+    if tts_dur > MAX_NARRATION_AUDIO_SECONDS:
+        # 防线：时长被严重高估（历史上是 WAV 流式占位头导致 6 秒读成 44739 秒），
+        # 一旦放行会把画面 pad 成十几小时的黑屏，必须在这里直接中止。
+        raise NarrationError(
+            f"旁白音频时长异常（{tts_dur:.1f}s 超过 "
+            f"{MAX_NARRATION_AUDIO_SECONDS:.0f}s 上限），疑似时长被误判；"
+            "已中止渲染以避免生成超长片段"
+        )
+    if tts_dur <= 0:
+        raise NarrationError("旁白音频无法解析出有效时长（<= 0s），已中止渲染")
     tts = max(0.001, float(tts_dur))
     src_dur = end - start
     if src_dur <= 0:
@@ -730,10 +743,27 @@ class NarrationAssembler:
         out_cursor = 0.0
         try:
             for index, segment in enumerate(segments):
+                seg_base = 5.0 + 70.0 * index / len(segments)
+                seg_span = 70.0 / len(segments)
                 if on_progress:
                     on_progress(
-                        5.0 + 70.0 * index / len(segments),
-                        f"正在混剪片段 {index + 1}/{len(segments)}",
+                        seg_base, f"正在混剪片段 {index + 1}/{len(segments)}"
+                    )
+
+                def _piece_progress(
+                    frac: float,
+                    _base: float = seg_base,
+                    _span: float = seg_span,
+                    _idx: int = index,
+                    _total: int = len(segments),
+                ) -> None:
+                    """把单段内的 ffmpeg 进度折算进整体百分比。"""
+                    if not on_progress:
+                        return
+                    ratio = max(0.0, min(1.0, float(frac)))
+                    on_progress(
+                        min(100.0, _base + _span * ratio),
+                        f"正在混剪片段 {_idx + 1}/{_total}",
                     )
                 tts_path = tts_paths.get(segment.id)
                 if segment.kind == "narration":
@@ -789,6 +819,7 @@ class NarrationAssembler:
                     fps=fps,
                     has_audio=has_audio,
                     encoder=encoder,
+                    on_progress=_piece_progress,
                 )
                 plans.append(plan)
                 out_cursor += plan.output_duration
@@ -838,6 +869,7 @@ class NarrationAssembler:
         fps: float,
         has_audio: bool,
         encoder: str,
+        on_progress: Callable[[float], None] | None = None,
     ) -> None:
         """把单个分镜渲染成统一参数的中间片段（供 concat 复制拼接）。"""
         src_duration = max(0.01, plan.src_end - plan.src_start)
@@ -909,9 +941,15 @@ class NarrationAssembler:
             "-c:a", "aac", "-b:a", AUDIO_BITRATE,
             "-ar", str(AUDIO_SAMPLE_RATE), "-ac", str(AUDIO_CHANNELS),
             "-movflags", "+faststart",
+            # 段内进度：让前端进度条在一段几十秒的混剪里也能持续走动
+            "-progress", "pipe:1", "-nostats",
             str(piece_path),
         ]
-        await self._run(cmd)
+        await self._run_with_progress(
+            cmd,
+            total_seconds=output_duration,
+            on_progress=on_progress,
+        )
         if not piece_path.is_file() or piece_path.stat().st_size == 0:
             raise NarrationError(f"片段渲染失败: {piece_path}")
 
@@ -952,22 +990,77 @@ class NarrationAssembler:
             )
         return proc.stdout or "", proc.stderr or ""
 
+    async def _run_with_progress(
+        self,
+        cmd: list[str],
+        *,
+        total_seconds: float,
+        on_progress: Callable[[float], None] | None = None,
+    ) -> tuple[str, str]:
+        """执行带 ``-progress pipe:1`` 的 ffmpeg，并回报段内进度（0..1）。
+
+        与 :meth:`_run` 的差别只有两点：改用子进程管道读 ``out_time_us``，
+        以及把进度回调出去。失败时的异常形态与 :meth:`_run` 保持一致。
+        """
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        last_reported = -1.0
+
+        async def _read_progress() -> None:
+            nonlocal last_reported
+            if proc.stdout is None:
+                return
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", "ignore").strip()
+                if "=" not in text:
+                    continue
+                key, _, value = text.partition("=")
+                # out_time_us / out_time_ms 都是微秒（ffmpeg 的 out_time_ms
+                # 名不副实，单位同样是微秒）。
+                if key not in ("out_time_us", "out_time_ms"):
+                    continue
+                try:
+                    micros = int(value)
+                except ValueError:
+                    continue
+                if total_seconds <= 0:
+                    continue
+                ratio = max(0.0, min(1.0, micros / 1_000_000.0 / total_seconds))
+                if on_progress is None or ratio - last_reported < 0.01:
+                    continue
+                last_reported = ratio
+                on_progress(ratio)
+
+        reader = asyncio.create_task(_read_progress())
+        stderr_bytes = b""
+        if proc.stderr is not None:
+            stderr_bytes = await proc.stderr.read()
+        await reader
+        returncode = await proc.wait()
+        stderr_text = stderr_bytes.decode("utf-8", "ignore")
+        if returncode != 0:
+            tail = stderr_text[-1200:]
+            raise NarrationError(
+                f"ffmpeg 执行失败（退出码 {returncode}）：{tail}"
+            )
+        return "", stderr_text
+
     async def _wav_duration(self, path: Path) -> float:
-        """读取 WAV 时长（标准库 wave；失败则交给 TTS 模块转码口径）。"""
-        import wave
+        """读取 WAV 时长。
 
-        try:
-            with wave.open(str(path), "rb") as wf:
-                frames = wf.getnframes()
-                rate = wf.getframerate()
-                if rate > 0 and frames > 0:
-                    return frames / float(rate)
-        except (wave.Error, OSError, EOFError):
-            pass
-        from .tts import BailianTTS
+        走 :mod:`app.workers.wav_probe` 的可信口径（只信文件实际字节数，不信
+        WAV 头里的占位长度），避免流式 WAV 被读成几小时。
+        """
+        from .wav_probe import probe_wav_duration
 
-        probe = BailianTTS()
-        return probe._probe_wav_duration(Path(path)) or 0.0
+        return probe_wav_duration(path) or 0.0
 
     def _require_ffmpeg(self) -> str:
         if self._resolved_ffmpeg:

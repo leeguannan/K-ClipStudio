@@ -129,6 +129,17 @@ export function TaskDetail({
     }
   }, [task.id, task.status, isNarrationMode]);
 
+  // 渲染开始后自动切到「实时监控」页：用户点完「确认并开始 1080p 渲染」通常还
+  // 停在字幕校对页，只有切过去才能立刻看到渲染中的阶段、进度与事件流状态。
+  const lastStatusRef = useRef(task.status);
+  useEffect(() => {
+    const previous = lastStatusRef.current;
+    lastStatusRef.current = task.status;
+    if (task.status === "RENDERING" && previous !== "RENDERING" && tab !== "monitor") {
+      setTab("monitor");
+    }
+  }, [task.status, tab]);
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <nav className="flex shrink-0 items-center gap-1 border-b border-zinc-800 px-4 py-2">
@@ -157,6 +168,9 @@ export function TaskDetail({
               liveStage={monitor.stage}
               liveProgress={monitor.liveProgress}
               connection={monitor.state}
+              lastEventAt={monitor.lastEventAt}
+              eventSeq={monitor.lastSeq}
+              serverTerminal={monitor.taskState?.terminal ?? false}
               onRetry={actions.retry.run}
               onRetryWithLogin={actions.retryWithLogin.run}
               retrying={actions.retry.pending}

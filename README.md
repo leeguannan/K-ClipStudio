@@ -201,6 +201,32 @@ data/                运行时数据（SQLite + tasks 工作区，已 gitignore�
 
 ## 六、验收命令
 
+### 6.1 事件流续传契约（v3.0-C）
+
+事件流的**权威游标**是 `task_events.seq`（每任务从 1 递增）。三处对外口径：
+
+| 接口 | 用途 | 关键字段 |
+| --- | --- | --- |
+| `GET /api/tasks/{id}/events` | SSE 事件流。**每条持久化事件都带 `id: <seq>` 行**（标准 SSE 续传游标）；实时进度帧 `seq=-1`，**不带 id 行**，避免把游标写成 -1 顶掉后续事件 | 查询参数 `after_seq` 与请求头 `Last-Event-ID` 二选一，**取较大者**续传 |
+| `GET /api/tasks/{id}` | 任务详情 | `last_event_seq`：最新一条持久化事件的序号（0 = 尚无事件） |
+| `GET /api/tasks/{id}/events/state` | 事件流权威状态快照（前端断线后先取它，避免空窗期误判） | `last_event_seq` / `last_event_type` / `terminal` / `terminal_seq` / `progress` / `current_stage` |
+
+```bash
+# 续传：只拿 Last-Event-ID 之后的事件
+curl -sN -H "Last-Event-ID: 51" http://127.0.0.1:8000/api/tasks/<task_id>/events
+# id: 52
+# data: {"seq": 52, "type": "completed", ...}
+
+# 状态快照
+curl -s http://127.0.0.1:8000/api/tasks/<task_id>/events/state
+```
+
+- `tasks.last_event_seq` 与 `task_events` 的最大 `seq` **同事务写入**，每次启动自愈一次
+  （只补仍为 0 的行），旧库补列后不会与 `/events/state` 口径打架。
+- 未知任务返回 `404`。
+
+### 6.2 冒烟命令
+
 ```bash
 # 后端语法零错误
 backend/.venv/bin/python -m compileall -q backend/app
@@ -217,6 +243,10 @@ cd backend
 .venv/bin/python smoke_ass.py       # ASS 编译（纯中文单行 / 旧双语模式归一化）
 .venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
 .venv/bin/python smoke_downloader.py # 采集层登录态/反爬/退避重试自检（离线，不发网络请求）
+.venv/bin/python smoke_narration.py # 解说混剪：段内进度回调 + 字幕重映射 + 进度映射（真 ffmpeg）
+.venv/bin/python smoke_wav_probe.py  # 百炼流式 WAV 占位头时长口径 + 头修复 + 超长护栏 + 端到端混剪
+.venv/bin/python smoke_sse.py        # SSE 事件流：回放完整性 + 续传游标 + 终态断流 + 进度帧语义 + 状态快照 + 旧库回填
+.venv/bin/python smoke_sse_http.py   # 事件流 HTTP 契约：id 行 + Last-Event-ID 续传 + last_event_seq + 状态快照（真起 uvicorn）
 ```
 
 ---
@@ -233,6 +263,10 @@ cd backend
   流水线会明确提示「当前业务空间未开通模型 X」，请改 `.env` 的
   `KCLIP_LLM_MODEL`（可试 `qwen3-vl-flash` / `qwen3-vl-plus` / `qwen-flash`），
   而不是去换 Key。
+- **百炼 TTS 返回的是流式 WAV**：`RIFF` 头里 `data` chunk 长度是占位值，用标准库
+  `wave` 直读会把 6 秒旁白读成几小时，进而把画面撑成十几小时的超长片段。所有
+  TTS 音频时长一律走 `backend/app/workers/wav_probe.py`（按文件实际字节数计算，
+  并可就地修正占位头），禁止在别处再用 `wave.getnframes()` 读时长。
 - 关键帧临时目录 `workdir/_keyframes` 在翻译结束（或异常）后必定清理，不残留磁盘。
 - `yarn/pnpm install` 之外的产物（`node_modules/`、`dist/`、`data/`）不入库。
 - `.env` 含真实密钥，**已在 `.gitignore` 中**，切勿手动 `git add`。

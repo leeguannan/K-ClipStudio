@@ -479,6 +479,7 @@ async def check_assembler() -> None:
 
         output = tmp / "narrated_source.mp4"
         assembler = NarrationAssembler()
+        progress_log: list[tuple[float, str]] = []
         result = await assembler.assemble(
             source,
             segments,
@@ -486,12 +487,34 @@ async def check_assembler() -> None:
             output,
             tts_paths={1: tts_wav},
             temp_dir=tmp / "_work",
+            on_progress=lambda pct, msg: progress_log.append((float(pct), str(msg))),
         )
 
         check(
             "混剪产出 narrated_source.mp4",
             output.is_file() and output.stat().st_size > 0,
             f"{output.stat().st_size if output.is_file() else 0} bytes",
+        )
+        percents = [p for p, _ in progress_log]
+        check(
+            "混剪进度单调不减（不会出现进度倒退）",
+            bool(percents)
+            and all(b >= a - 1e-6 for a, b in zip(percents, percents[1:])),
+            f"percents={[round(p, 1) for p in percents]}",
+        )
+        check(
+            "混剪进度回调覆盖到 90%（混剪完成）",
+            bool(percents) and max(percents) >= 90.0,
+            f"max={max(percents) if percents else None}",
+        )
+        messages = [m for _, m in progress_log]
+        check(
+            "同一片段内有多次进度回调（段内细分可见）",
+            any(
+                messages[i] == messages[i + 1]
+                for i in range(len(messages) - 1)
+            ),
+            f"messages={messages}",
         )
         info = _probe(output)
         streams = info.get("streams") or []

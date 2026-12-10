@@ -31,7 +31,7 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
@@ -43,6 +43,7 @@ from .orchestrator import (
     TaskNotFoundError,
 )
 from .schemas import (
+    EventStreamState,
     LoginSourceInfo,
     NarrationPlanUpdate,
     RemixRecipe,
@@ -158,13 +159,25 @@ async def get_task(task_id: str) -> TaskResponse:
 @app.get("/api/tasks/{task_id}/events")
 async def task_events(
     task_id: str,
+    request: Request,
     after_seq: int = Query(default=0, ge=0, description="只推送该序号之后的事件"),
 ) -> StreamingResponse:
     # 在建立流之前先校验存在性，使 404 以正常状态码返回而非埋进 SSE 帧。
     if await _db.get_task(task_id) is None:
         raise _not_found(task_id)
+    # 标准 SSE 续传：客户端断线重连时可用 Last-Event-ID 头回报最后收到的
+    # 序号（服务端每帧带 id: <seq>）。与显式 after_seq 取较大者，
+    # 谁更靠后就从谁之后继续，避免重复回放与漏事件。
+    cursor = after_seq
+    raw_last_id = request.headers.get("last-event-id")
+    if raw_last_id:
+        try:
+            cursor = max(cursor, int(raw_last_id))
+        except ValueError:
+            # 非法头按未提供处理，不让连接直接失败。
+            pass
     return StreamingResponse(
-        _orchestrator.stream_events(task_id, after_seq=after_seq),
+        _orchestrator.stream_events(task_id, after_seq=cursor),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -172,6 +185,19 @@ async def task_events(
             "X-Accel-Buffering": "no",  # 禁用反向代理缓冲，保证事件即时下发
         },
     )
+
+
+@app.get("/api/tasks/{task_id}/events/state", response_model=EventStreamState)
+async def task_event_state(task_id: str) -> EventStreamState:
+    """事件流权威状态快照：最新事件游标 + 是否已终态。
+
+    客户端在建立 SSE 连接前先取它，就能对齐游标并知道任务是否已经结束，
+    不必依赖浏览器自己记 seq，也不必把整段历史回放一遍来试探。
+    """
+    try:
+        return await _orchestrator.event_state(task_id)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
 
 
 @app.post("/api/tasks/{task_id}/retry", response_model=TaskResponse)

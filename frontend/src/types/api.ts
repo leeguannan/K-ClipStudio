@@ -213,8 +213,34 @@ export interface TaskResponse {
   subtitles: SubtitleItem[];
   recipe: RemixRecipe | null;
   error: string | null;
+  /** 最新一条持久化事件的 seq：SSE 续传游标的权威来源（0 表示尚无事件）。 */
+  last_event_seq?: number;
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * GET /api/tasks/{id}/events/state 返回结构。
+ *
+ * 事件流的权威状态快照：客户端在建立 SSE 连接前先取它，就能对齐游标
+ * 并知道任务是否已经结束，不必依赖浏览器自己记 seq，也不必把整段历史
+ * 回放一遍来试探。
+ */
+export interface TaskEventState {
+  task_id: string;
+  task_status: TaskStatus;
+  current_stage: TaskStatus | null;
+  /** 0 ~ 100，当前阶段进度 */
+  progress: number;
+  /** 最新持久化事件序号 */
+  last_event_seq: number;
+  /** 最新一条事件的类型（log/stage_change/completed…） */
+  last_event_type: string | null;
+  /** 是否已出现终态事件 */
+  terminal: boolean;
+  /** 最近一次终态事件的 seq（未结束过则为 0） */
+  terminal_seq: number;
+  updated_at: string | null;
 }
 
 /** GET /api/system/capabilities 返回结构。 */

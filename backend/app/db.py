@@ -126,6 +126,7 @@ class Database:
                 subtitles        TEXT NOT NULL DEFAULT '[]',
                 recipe           TEXT,
                 error            TEXT,
+                last_event_seq   INTEGER NOT NULL DEFAULT 0,
                 created_at       TEXT NOT NULL,
                 updated_at       TEXT NOT NULL
             );
@@ -178,10 +179,35 @@ class Database:
                 "ALTER TABLE tasks ADD COLUMN tts_voice TEXT NOT NULL DEFAULT 'Vivian'",
             "narration_segments":
                 "ALTER TABLE tasks ADD COLUMN narration_segments TEXT NOT NULL DEFAULT '[]'",
+            # v3.0-C 新增事件游标：tasks.last_event_seq 与 task_events.seq 同步，
+            # 让「最新事件序号」在任务行上直接可读，不必每次扫事件表。
+            "last_event_seq":
+                "ALTER TABLE tasks ADD COLUMN last_event_seq INTEGER NOT NULL DEFAULT 0",
         }
         for column, ddl in additions.items():
             if column not in existing:
                 self._conn.execute(ddl)
+
+        # 事件游标自愈（幂等）：tasks.last_event_seq 必须与 task_events 的最大 seq 一致。
+        # 旧库补列后该列默认 0，若不回填就会出现「GET /api/tasks/{id} 报 0、
+        # GET /events/state 报真实序号」的自相矛盾。这里每次启动跑一次，
+        # 但只动 last_event_seq 仍为 0 且确实有事件的任务行，
+        # 不覆盖 append_event 写入的真值。
+        self._conn.execute(
+            """
+            UPDATE tasks
+            SET last_event_seq = COALESCE(
+                (SELECT MAX(seq) FROM task_events
+                 WHERE task_events.task_id = tasks.id),
+                0
+            )
+            WHERE last_event_seq = 0
+              AND EXISTS (
+                SELECT 1 FROM task_events
+                WHERE task_events.task_id = tasks.id
+              )
+            """
+        )
 
     # ---- 任务 CRUD ------------------------------------------------------
 
@@ -399,6 +425,12 @@ class Database:
                 """,
                 (task_id, seq, event_type.value, message, json.dumps(payload), now),
             )
+            # 同一事务里把游标同步到任务行：事件与游标要么一起落盘要么一起回滚，
+            # 不会出现「事件已写、游标没动」导致 SSE 续传漏事件的裂缝。
+            self._conn.execute(
+                "UPDATE tasks SET last_event_seq = ?, updated_at = ? WHERE id = ?",
+                (seq, now, task_id),
+            )
             self._conn.commit()
             return seq
 
@@ -428,6 +460,58 @@ class Database:
             }
             for r in rows
         ]
+
+    async def get_event_state(self, task_id: str) -> dict | None:
+        """取任务的权威事件流状态。
+
+        返回最新持久化事件序号、最新事件类型、最近一次终态事件序号与任务
+        自身状态；任务不存在时返回 ``None``。``last_event_seq`` 取事件表的
+        ``MAX(seq)``（而非任务行上的冗余列）作为权威值，避免旧库补列后
+        游标为 0 的偏差。
+        """
+        def _select() -> dict | None:
+            assert self._conn is not None
+            task = self._conn.execute(
+                """
+                SELECT id, status, current_stage, progress, updated_at
+                FROM tasks WHERE id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            if task is None:
+                return None
+            last = self._conn.execute(
+                """
+                SELECT seq, type FROM task_events
+                WHERE task_id = ? ORDER BY seq DESC LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            terminal = self._conn.execute(
+                """
+                SELECT seq FROM task_events
+                WHERE task_id = ? AND type IN ('completed', 'failed')
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            max_seq = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS m FROM task_events WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            return {
+                "task_id": task["id"],
+                "task_status": task["status"],
+                "current_stage": task["current_stage"],
+                "progress": float(task["progress"] or 0.0),
+                "last_event_seq": int(max_seq["m"] or 0),
+                "last_event_type": last["type"] if last else None,
+                "terminal_seq": int(terminal["seq"]) if terminal else 0,
+                "updated_at": task["updated_at"],
+            }
+
+        async with self._lock:
+            return await asyncio.to_thread(_select)
 
     # ---- 编解码 ---------------------------------------------------------
 
@@ -508,6 +592,12 @@ class Database:
                 )
             ],
             error=row["error"],
+            # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。
+            last_event_seq=(
+                int(row["last_event_seq"])
+                if "last_event_seq" in row.keys() and row["last_event_seq"] is not None
+                else 0
+            ),
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )

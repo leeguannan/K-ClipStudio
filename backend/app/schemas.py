@@ -359,5 +359,32 @@ class TaskResponse(BaseModel):
     )
 
     error: str | None = None
+    last_event_seq: int = Field(
+        default=0,
+        ge=0,
+        description="最新一条持久化事件的 seq；SSE 续传游标的权威来源（0 表示尚无事件）",
+    )
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
+
+
+class EventStreamState(BaseModel):
+    """任务事件流的权威状态快照。
+
+    供前端（或脚本）在建立 SSE 连接**之前**先对齐游标：不必依赖浏览器
+    自己记住的 seq，也不必把整段历史重新回放一遍来判断「这个任务是否已经
+    结束」。``last_event_seq`` 是最新持久化事件的序号，``terminal_seq`` 是
+    最近一次终态事件（completed / failed）的序号（未结束过则为 0）。
+    """
+
+    task_id: str
+    task_status: TaskStatus
+    current_stage: TaskStatus | None = None
+    progress: float = 0.0
+    last_event_seq: int = Field(default=0, ge=0, description="最新持久化事件序号")
+    last_event_type: str | None = Field(
+        default=None, description="最新一条事件的类型（log/stage_change/completed…）"
+    )
+    terminal: bool = Field(default=False, description="是否已出现终态事件")
+    terminal_seq: int = Field(default=0, ge=0, description="最近一次终态事件的 seq")
+    updated_at: datetime | None = None

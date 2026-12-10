@@ -26,11 +26,12 @@ import logging
 import os
 import shutil
 import subprocess
-import wave
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
+
+from .wav_probe import probe_wav_duration, repair_streaming_wav_header
 
 logger = logging.getLogger(__name__)
 
@@ -338,9 +339,12 @@ class BailianTTS:
     def _ensure_standard_wav(self, src: Path, dst: Path) -> float:
         """确保 ``dst`` 是标准 PCM WAV，返回时长（秒）。
 
-        先尝试用标准库 ``wave`` 直读；读不出（非标准头 / mp3）则经 ffmpeg
+        百炼返回的是**流式 WAV**：RIFF 头里 ``data`` chunk 的长度是占位值，
+        用标准库 ``wave`` 直读会把 6 秒读成几小时。因此先就地修正占位长度，
+        再按文件实际字节数探测时长；仍读不出（非标准头 / mp3）则经 ffmpeg
         转码为单声道 24kHz 16bit WAV 后再读。
         """
+        repair_streaming_wav_header(src)
         duration = self._probe_wav_duration(src)
         if duration is not None:
             shutil.copyfile(src, dst)
@@ -354,16 +358,8 @@ class BailianTTS:
 
     @staticmethod
     def _probe_wav_duration(path: Path) -> float | None:
-        """用标准库 ``wave`` 读时长；失败返回 None（交由 ffmpeg 转码兜底）。"""
-        try:
-            with wave.open(str(path), "rb") as wf:
-                frames = wf.getnframes()
-                rate = wf.getframerate()
-                if rate <= 0 or frames <= 0:
-                    return None
-                return frames / float(rate)
-        except (wave.Error, OSError, EOFError):
-            return None
+        """用可信口径读 WAV 时长（见 :mod:`app.workers.wav_probe`）。"""
+        return probe_wav_duration(path)
 
     @staticmethod
     def _convert_to_wav(src: Path, dst: Path) -> None:
