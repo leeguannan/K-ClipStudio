@@ -45,6 +45,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .db import Database
+from .env import env_flag
 from .schemas import (
     PIPELINE_STAGES,
     EventStreamState,
@@ -175,6 +176,34 @@ def build_source_prompt(
                 parts.append(fragment)
     prompt = " ".join(parts)
     return prompt[:_ASR_PROMPT_MAX_CHARS]
+
+
+def build_asr_context(title: str, glossary: dict[str, str] | None = None) -> str:
+    """组装百炼 ``input.context``——**只拼源语种专名，不拼中文模板**。
+
+    为什么不再用 ``节目背景：`` 这类中文标签：``context`` 会被云端 ASR 当成
+    解码先验，中文说明句式与纯英文频道名一起灌进去，等于暗示模型「可以说中文/
+    英文」，日韩音轨上的片头 BGM 于是被幻听成 ``2 ,000원 shine`` 这类鬼畜碎词。
+
+    保留规则与 :func:`build_source_prompt` 一致：标题与术语表都只取含源语种
+    文字（韩文谚文 / 日文假名 / 汉字）的连续片段，去重保序后空格拼接；没有
+    有效片段时返回空串（调用方据此完全不传 ``context`` 字段）。
+    """
+    parts: list[str] = []
+    seen: set[str] = set()
+    sources: list[str] = [title or ""]
+    sources.extend(str(k) for k in (glossary or {}).keys())
+    for source_text in sources:
+        text = (source_text or "").strip()
+        if not text:
+            continue
+        for fragment in _SOURCE_FRAGMENT_RE.findall(text):
+            fragment = fragment.strip()
+            if not fragment or fragment in seen:
+                continue
+            seen.add(fragment)
+            parts.append(fragment)
+    return (" ".join(parts))[:_ASR_CONTEXT_MAX_CHARS]
 
 
 class StageNotImplementedError(RuntimeError):
@@ -323,13 +352,19 @@ class Orchestrator:
         cookies_path: str | None,
         output_preset: str = "portrait_1080p",
         auto_pipeline: bool = False,
-        demucs_enabled: bool = False,
+        demucs_enabled: bool | None = None,
         glossary: dict[str, str] | None = None,
         pause_for_trim: bool = True,
         source_language: str = "ko",
         creation_mode: str = "subtitle",
         tts_voice: str = "Vivian",
     ) -> TaskResponse:
+        # demucs 人声分离的默认值由服务端决定：请求体留空（None）时沿用
+        # ``KCLIP_DEFAULT_DEMUCS``（默认 0 = 关闭），显式 true/false 则覆盖。
+        # 日韩重 BGM 综艺（如 SNL）片头垫音是 ASR 鬼畜幻听的主要来源，
+        # 部署侧可用 KCLIP_DEFAULT_DEMUCS=1 让新任务默认勾上人声分离。
+        if demucs_enabled is None:
+            demucs_enabled = env_flag("KCLIP_DEFAULT_DEMUCS", False)
         task_id = uuid.uuid4().hex[:12]
         workdir = self.tasks_root / task_id
         workdir.mkdir(parents=True, exist_ok=True)
@@ -839,24 +874,17 @@ class Orchestrator:
     def _build_asr_context(self, task: TaskResponse, workdir: Path) -> str:
         """组装百炼 filetrans 的可选背景提示（``input.context``）。
 
-        云端模型的上下文是「阅读理解」而非「自回归前缀」，因此这里用清晰的
-        中文说明句式把节目背景与专有词汇讲清楚即可，不必过滤英文。
+        **v3.2 净化铁律**：``context`` 只允许出现源语种（韩文 / 日文）专名，
+        且**不带任何中文模板标签**。早期实现传的是
+        ``节目背景：SNL KOREA Coupang Play；节目频道：youtube；专有词汇：쿠팡``
+        ——中文说明句式与纯英文频道名会让云端 ASR 把「输出中文/拉丁字母」当作
+        上下文先验，片头 BGM 因此被幻听成 ``2 ,000원 shine`` 这类鬼畜碎词，
+        正是本次字幕脏乱的根因之一。
 
-        形如：``节目背景：SNL KOREA Coupang Play；节目频道：youtube；专有词汇：쿠팡、메시``.
+        现在只提取标题与术语表里的**源语种文字片段**（去重保序、空格拼接），
+        没有有效源语种专名时返回空串，调用方据此**完全不传** ``context``。
         """
-        parts: list[str] = []
-        title = (task.title or "").strip()
-        if title:
-            parts.append(f"节目背景：{title}")
-        channel = self._read_channel(workdir)
-        if channel:
-            parts.append(f"节目频道：{channel}")
-        glossary = task.glossary or {}
-        keys = [str(k).strip() for k in glossary.keys() if str(k).strip()]
-        if keys:
-            parts.append("专有词汇：" + "、".join(keys[:30]))
-        context = "；".join(parts)
-        return context[:_ASR_CONTEXT_MAX_CHARS]
+        return build_asr_context(task.title or "", task.glossary or {})
 
     async def _stage_transcribing(self, task_id: str) -> None:
         """语音转写，产出字幕列表并落库。
@@ -1698,6 +1726,7 @@ class Orchestrator:
             "yt_dlp": importlib.util.find_spec("yt_dlp") is not None,
             "mlx_whisper": importlib.util.find_spec("mlx_whisper") is not None,
             "cloud_llm": self._probe_cloud_llm(),
+            "demucs": {"default_enabled": env_flag("KCLIP_DEFAULT_DEMUCS", False)},
             "disk": self._disk_stats(),
         }
 
@@ -1716,6 +1745,9 @@ class Orchestrator:
         ).strip()
         model = (os.environ.get("KCLIP_LLM_MODEL") or "qwen3-vl-flash").strip()
         text_model = (os.environ.get("KCLIP_LLM_TEXT_MODEL") or "").strip() or model
+        # Pass 1 看片模型：留空则复用主模型。单独配置（如 qwen3-vl-plus）能
+        # 显著提升喜剧语境与小字花字的总结质量，且全片只调用一次、成本可控。
+        vision_model = (os.environ.get("KCLIP_LLM_VISION_MODEL") or "").strip() or model
         # provider 只取域名（netloc），不暴露可能带凭证的完整 URL。
         provider = urlparse(base_url).netloc or "dashscope.aliyuncs.com"
         return {
@@ -1723,6 +1755,7 @@ class Orchestrator:
             "provider": provider,
             "model": model,
             "text_model": text_model,
+            "vision_model": vision_model,
             # TTS 能力与音色目录：前端可直接拉取，不用把音色表写死在前端。
             "tts_model": (
                 os.environ.get("KCLIP_TTS_MODEL") or "qwen3-tts-flash"

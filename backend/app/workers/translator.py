@@ -39,6 +39,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..env import env_flag
 from ..schemas import SourceLanguage, SubtitleItem
 
 logger = logging.getLogger(__name__)
@@ -53,17 +54,27 @@ DEFAULT_CONTEXT_SIZE = 5
 DEFAULT_LOOKAHEAD_SIZE = 3
 DEFAULT_TIMEOUT = 120.0
 
-# 关键帧抽取参数：至多 20 张，短边 720px，JPEG 质量 4。
+# 关键帧抽取参数：至多 36 张，短边 720px，JPEG 质量 4。
 #
 # 短边从 360 提升到 720、JPEG 质量从 6 收紧到 4，是为让视觉模型看清日韩
 # 综艺画面里的小字花字与人物名条——360px 下这些文字基本糊成一团，模型只能
 # 猜，猜错就直接污染译文。短边可用 ``KCLIP_KEYFRAME_SHORT_SIDE`` 覆盖。
-MAX_KEYFRAMES = 20
+#
+# 张数从 20 提升到 36（v3.2）：快节奏小品/SNL 类节目 20 张只能覆盖到
+# 三分之二的时间点，人物冲突与花字反转常落在没抽到的帧上，Pass 1 的喜剧
+# 语境总结因此偏薄。张数可用 ``KCLIP_MAX_KEYFRAMES`` 覆盖。
+MAX_KEYFRAMES = 36
+MAX_KEYFRAMES_ENV = "KCLIP_MAX_KEYFRAMES"
 MIN_KEYFRAMES = 6
 KEYFRAME_SHORT_SIDE = 720
 KEYFRAME_SHORT_SIDE_ENV = "KCLIP_KEYFRAME_SHORT_SIDE"
 KEYFRAME_JPEG_QUALITY = 4
 KEYFRAME_DIR_NAME = "_keyframes"
+# Pass 1 全片只调用一次视觉模型，单独指定更强的多模态模型收益极高。
+VISION_MODEL_ENV = "KCLIP_LLM_VISION_MODEL"
+# 残余 BGM 幻听的标记：Pass 2 对无关的循环英文/数字碎词输出该标记，
+# 后处理阶段据此把整条噪音行从字幕里剔除。
+BGM_MARKER = "[BGM]"
 
 # Pass 1 结束时的阶段进度占比，其余留给 Pass 2 的批译。
 PASS1_PROGRESS_END = 15.0
@@ -132,7 +143,13 @@ class SubtitleTranslator:
             or DEFAULT_BASE_URL
         ).rstrip("/")
         self.model = model or os.environ.get("KCLIP_LLM_MODEL") or DEFAULT_MODEL
-        # Pass 2 纯文本模型：留空则复用 Pass 1 的视觉模型。
+        # Pass 1 视觉模型：``KCLIP_LLM_VISION_MODEL`` 留空则沿用 ``KCLIP_LLM_MODEL``。
+        # Pass 1 全片只调用一次、却要概括喜剧语境与小字花字，值得单独换成更强的
+        # 多模态模型（如 qwen3-vl-plus）；Pass 2 逐批刷屏，仍走便宜的文本模型。
+        self.vision_model = (
+            os.environ.get(VISION_MODEL_ENV, "").strip() or self.model
+        )
+        # Pass 2 纯文本模型：留空则复用主模型（不是视觉模型，避免逐批调用变贵）。
         self.text_model = (
             text_model
             if text_model is not None
@@ -155,6 +172,10 @@ class SubtitleTranslator:
         self.max_retries = max_retries
         # 最近一次 translate() 中真正「没拿到译文」的条目 id（精确口径）。
         self.last_fallback_ids: list[int] = []
+        # 是否剔除被 Pass 2 判定为 [BGM] 的噪音行。默认开启：残余 BGM 幻听
+        # 留在字幕里就是观众看到的鬼畜碎词；可用 ``KCLIP_FILTER_BGM=0`` 关闭，
+        # 关闭后退化为"保留原文"的普通兜底（用于排查模型误判）。
+        self.filter_bgm_rows = env_flag("KCLIP_FILTER_BGM", True)
         # 最近一次 translate() 的 Pass 1 视觉上下文（剧情简报 + 画面台账）。
         # AI 解说混剪模式紧接着就要用这两份产物做导演规划，**复用它们可以避免
         # 重复抽关键帧、白白多花一次视觉 API 费用**。
@@ -195,6 +216,8 @@ class SubtitleTranslator:
         # 先清空，避免上一次调用的残留被当成本次结果。
         self.last_fallback_ids = []
         self.last_visual_context = {}
+        # BGM 噪音行：Pass 2 标了 [BGM] 的条目 id，收尾统一从结果里剔除。
+        bgm_ids: set[int] = set()
         # model_copy 隔离：审校阶段允许整体替换字幕列表，翻译阶段不就地改对象。
         results = [item.model_copy() for item in items]
         total = len(results)
@@ -247,6 +270,14 @@ class SubtitleTranslator:
                     source_language=language,
                 )
                 for item in batch:
+                    # 值为 None 表示模型判定该行是残余 BGM 噪音：不记兜底、等收尾剔除。
+                    if item.id in mapping and mapping[item.id] is None:
+                        bgm_ids.add(item.id)
+                        if not self.filter_bgm_rows:
+                            # 开关关闭时退化为普通兜底，保证字幕列表不留空行。
+                            item.zh = item.ko
+                            fallback_ids.append(item.id)
+                        continue
                     zh = mapping.get(item.id)
                     # 兜底：模型漏译/空串一律回退原片原文，保证流程不崩。
                     if zh:
@@ -266,6 +297,22 @@ class SubtitleTranslator:
             # 铁律：关键帧临时目录必须整体清理，不得留在 512GB SSD 上。
             if keyframe_dir is not None:
                 shutil.rmtree(keyframe_dir, ignore_errors=True)
+
+        # BGM 噪音行剔除：被 Pass 2 判定为片头 BGM / 纯噪音幻听的条目整条丢弃，
+        # 并重新连续编排 id（从 0 递增），保证 ASS 生成与审校页的编号不断号。
+        # 这些行**不**计入 last_fallback_ids——它们不是"漏译"，而是主动剔除。
+        if bgm_ids and self.filter_bgm_rows:
+            removed = [item for item in results if item.id in bgm_ids]
+            results = [item for item in results if item.id not in bgm_ids]
+            fallback_ids = [i for i in fallback_ids if i not in bgm_ids]
+            if removed:
+                logger.info(
+                    "已剔除 %d 条 BGM/噪音字幕行（ids=%s），id 重新连续编排",
+                    len(removed), sorted(bgm_ids),
+                )
+            for new_id, item in enumerate(results):
+                item.id = new_id
+            total = len(results)
 
         if fallback_ids:
             # 静默兜底是本项目最忌讳的失败形态：字幕看起来"翻译完成"却仍是原片语言。
@@ -363,7 +410,7 @@ class SubtitleTranslator:
         )
 
         payload = {
-            "model": self.model,
+            "model": self.vision_model,
             "messages": [
                 {
                     "role": "system",
@@ -432,7 +479,8 @@ class SubtitleTranslator:
             return []
 
         eff_duration = float(duration) if duration and duration > 0 else 60.0
-        count = min(MAX_KEYFRAMES, max(MIN_KEYFRAMES, int(eff_duration // 20)))
+        max_frames = self._max_keyframes()
+        count = min(max_frames, max(MIN_KEYFRAMES, int(eff_duration // 20)))
         keyframe_dir = Path(keyframe_dir)
         shutil.rmtree(keyframe_dir, ignore_errors=True)
         keyframe_dir.mkdir(parents=True, exist_ok=True)
@@ -533,15 +581,18 @@ class SubtitleTranslator:
         show_brief: str,
         scene_notes: list[dict[str, Any]],
         source_language: SourceLanguage = "ko",
-    ) -> dict[int, str]:
+    ) -> dict[int, str | None]:
         """翻译单批（含双向滑窗上下文），返回 ``{id: 译文}``。
+
+        值为 ``None`` 表示模型显式判定该行是残余 BGM 噪音（``clean_src`` 为
+        ``[BGM]`` 且 ``zh`` 空串），调用方据此整条剔除。
 
         批内重试耗尽仍不完整时，**保留匹配条数最多的那次结果**，只把真正缺失
         的 id 交由调用方回退原片原文——绝不因为一条缺失就丢掉整批 24 条成果。
         """
         required_ids = {item.id for item in batch}
         retry_hint: str | None = None
-        best_mapping: dict[int, str] = {}
+        best_mapping: dict[int, str | None] = {}
 
         for attempt in range(self.max_retries + 1):
             messages = self._build_batch_messages(
@@ -568,7 +619,8 @@ class SubtitleTranslator:
                 retry_hint = (
                     f"上一次请求失败（{type(exc).__name__}），"
                     "请严格只输出 JSON 对象，格式为 "
-                    '{"translations": [{"id": 整数, "zh": "中文译文"}]}'
+                    '{"translations": [{"id": 整数, "clean_src": "纠偏后的原句", '
+                    '"zh": "中文译文"}]}'
                 )
                 continue
 
@@ -831,8 +883,16 @@ class SubtitleTranslator:
         return parsed
 
     @staticmethod
-    def _parse_translations(raw: str, required_ids: set[int]) -> dict[int, str]:
-        """解析 ``{"translations": [{"id": int, "zh": str}]}``。
+    def _parse_translations(raw: str, required_ids: set[int]) -> dict[int, str | None]:
+        """解析 ``{"translations": [{"id": int, "clean_src": str, "zh": str}]}``。
+
+        三种返回口径都要兼容：
+
+        - 正常行：取 ``zh`` / ``text`` / ``translation`` 中的文本字段；
+        - **BGM 噪音行**：``clean_src == "[BGM]"`` 且 ``zh`` 为空串——这是 Pass 2
+          判定"该行是片头 BGM / 纯噪音幻听"的显式信号，映射值记为 ``None``，
+          由 :meth:`translate` 在收尾阶段整条剔除（不记入兜底 id）；
+        - 其它空行：不进入映射，由调用方按"漏译"回退原文。
 
         兼容 ``zh`` / ``text`` / ``translation`` 三种文本字段名——模型在多轮
         上下文中常把字段写成 ``text``，只认 ``zh`` 会把整批判成「漏译」。
@@ -848,7 +908,7 @@ class SubtitleTranslator:
         if not isinstance(rows, list):
             raise ValueError("百炼响应缺少 translations 数组")
 
-        mapping: dict[int, str] = {}
+        mapping: dict[int, str | None] = {}
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -856,13 +916,19 @@ class SubtitleTranslator:
                 row_id = int(row["id"])
             except (KeyError, TypeError, ValueError):
                 continue
+            if row_id not in required_ids:
+                continue
+            if _is_bgm_row(row):
+                # 显式 BGM 标记：映射为 None，收尾阶段整条剔除。
+                mapping[row_id] = None
+                continue
             text = ""
             for key in ("zh", "text", "translation"):
                 value = row.get(key)
                 if isinstance(value, str) and value.strip():
                     text = value
                     break
-            if row_id in required_ids and text.strip():
+            if text.strip():
                 mapping[row_id] = text
         return mapping
 
@@ -890,6 +956,23 @@ class SubtitleTranslator:
             if value >= 240:
                 return value
         return KEYFRAME_SHORT_SIDE
+
+    @staticmethod
+    def _max_keyframes() -> int:
+        """关键帧张数上限，可用 ``KCLIP_MAX_KEYFRAMES`` 覆盖。
+
+        默认 36：快节奏小品 20 张覆盖不到一半的时间点，喜剧语境总结会偏薄；
+        下限 1 防止误配成 0 导致一帧都不抽。
+        """
+        raw = os.environ.get(MAX_KEYFRAMES_ENV, "").strip()
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                value = 0
+            if value >= 1:
+                return value
+        return MAX_KEYFRAMES
 
     def _scrub(self, text: str) -> str:
         """把可能出现在异常文本中的 API Key 抹掉。"""
@@ -967,12 +1050,30 @@ _BATCH_SYSTEM_PROMPT_TEMPLATE = """你是{role}，{task}。
 4. 结合全片背景简报与画面提示理解说话人、花字与反转语境；
 5. 跨行连句自然分配：相邻两条{script}原文若明显是同一句话被时间轴拆成两行，
    请结合前后窗口语境，按中文自然阅读断句把意思顺畅分配到对应两行，
-   避免每行硬凑成割裂的短句；
-6. 容忍并纠偏语音听写同音误差：{script}原文可能存在少量本地语音转写造成的
-   同音/近音错别字，请结合全片背景简报、术语表与画面花字理解真实语义后意译，
-   切勿按错字字面意思硬翻；
-7. 输出严格的 JSON 对象，形如 {{"translations": [{{"id": 整数, "zh": "中文译文"}}]}}，
-   只翻译本批字幕，不要输出上文、后文、解释、注释或 markdown 代码块。
+   避免每行硬凑成割裂的短句。
+
+三条硬约束（违反即为不合格输出）：
+
+A. **同音错字先纠偏再翻译**
+   {script}原文是语音转写产物，必然存在同音/近音错词。请先结合全片背景简报、
+   当前时段画面动作与前后文，判断这句话在剧情里真正说了什么，把错词还原成
+   符合语境的正确词（例如抓人场景里被错听成"办手续"的词，应还原为"抓起来"
+   再译），然后再意译。**严禁照着错字字面硬翻**——那会让译文与画面对不上。
+
+B. **识别并剔除残余 BGM 幻听**
+   与剧情完全无关、呈循环重复的英文/数字碎词（反复唱的歌词、重复数数、
+   "2 ,000원 shine" 这类片头垫音幻听）是转写污染的产物，不是台词。
+   这类行请输出：`"clean_src": "[BGM]"` 且 `"zh": ""`（中文译文留空）。
+   拿不准时按正常台词处理，不要滥标 [BGM]。
+
+C. **严禁跨行偷渡下文**
+   后文原文只用于理解语气、指代与反转节奏。**绝不允许**把后文条目才出现的
+   名词/动词/笑点提前塞进当前行的中文译文里；每一行只能翻译它自己那一段。
+
+输出严格的 JSON 对象，形如：
+{{"translations": [{{"id": 整数, "clean_src": "结合上下文纠偏后的原句（若判定为片头 BGM / 纯噪音幻听则填 [BGM]）", "zh": "地道中文译文（若为 [BGM] 则填空串）"}}]}}
+
+只处理本批 id，不要输出上文、后文、解释、注释或 markdown 代码块。
 __BRIEF_BLOCK__
 __GLOSSARY_BLOCK__""".strip()
 
@@ -998,6 +1099,19 @@ def _float_env(key: str, default: float) -> float:
         return float(raw)
     except ValueError:
         return default
+
+
+def _is_bgm_row(row: dict[str, Any]) -> bool:
+    """判断 Pass 2 返回行是否为 BGM 噪音。
+
+    只有 ``clean_src`` 被明确标成 ``[BGM]``（大小写、方括号内空格都容忍）时
+    才算；``zh`` 是否为空不影响判定——模型偶尔会误填译文，仍然按噪音剔除。
+    """
+    clean_src = row.get("clean_src")
+    if not isinstance(clean_src, str):
+        return False
+    normalized = clean_src.strip().strip("[]（）()").strip().casefold()
+    return normalized == "bgm"
 
 
 def _float_or(value: Any, default: float) -> float:

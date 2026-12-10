@@ -568,7 +568,7 @@ def test_bailian_transcription(tmp_root: Path) -> None:
             engine.transcribe_audio(
                 wav_path,
                 workdir,
-                context="节目背景：SNL KOREA；专有词汇：쿠팡",
+                context="쿠팡",
                 language="ko",
             )
         )
@@ -614,8 +614,8 @@ def test_bailian_transcription(tmp_root: Path) -> None:
         check(params.get("enable_itn") is False, "enable_itn=False 已透传")
         check(params.get("channel_id") == [0], "channel_id=[0] 已透传")
         check(
-            (submit.get("input") or {}).get("context") == "节目背景：SNL KOREA；专有词汇：쿠팡",
-            "背景提示已放进 input.context",
+            (submit.get("input") or {}).get("context") == "쿠팡",
+            "源语种专名已放进 input.context",
         )
         headers = state["submit_headers"][0]
         lowered = {k.lower(): v for k, v in headers.items()}
@@ -905,6 +905,177 @@ def test_engine_routing() -> None:
     )
 
 
+def test_sentence_verbatim_and_noise() -> None:
+    """v3.2：句级边界保留 + 片头 BGM 鬼畜清洗（纯函数级，不联网）。"""
+    print("\n== 句级保留与鬼畜清洗（v3.2）==")
+
+    # 1) <= 5.5s 的整句必须原样保留 sentence["text"]，不得拆词重拼。
+    #    构造一个「按词拆再 join 就会变样」的样本：`20,000원` 若被拆成
+    #    `2` + `0,000원` 再以空格拼接，就会变成脏间格的 `2 ,000원`。
+    short_payload: dict[str, Any] = {
+        "transcripts": [
+            {
+                "channel_id": 0,
+                "content_duration_in_milliseconds": 5000,
+                "sentences": [
+                    {
+                        "begin_time": 0,
+                        "end_time": 5000,
+                        "text": "20,000원",
+                        "words": [
+                            {"text": "2", "begin_time": 0, "end_time": 2000},
+                            {"text": "0,000원", "begin_time": 2000, "end_time": 5000},
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    normalized = asr_mod._normalize_bailian_transcript(short_payload)
+    segments = normalized["segments"]
+    check(len(segments) == 1, f"短句归一化为单段（实际 {len(segments)} 段）")
+    check(segments[0]["text"] == "20,000원", f"整句原文原样保留（实际 {segments[0]['text']!r}）")
+    check(
+        segments[0]["text"] != "2 0,000원" and " " not in segments[0]["text"],
+        "未出现拆词重拼造成的假空格",
+    )
+    check(segments[0].get("verbatim") is True, "短句段带 verbatim 标记")
+
+    items = asr_mod.build_subtitles(normalized, "ko")
+    check(len(items) == 1 and items[0].ko == "20,000원", f"字幕条目原样保留（实际 {[i.ko for i in items]}）")
+    check(
+        abs(items[0].start) < 1e-6 and abs(items[0].end - 5.0) < 1e-6,
+        f"句级起止时间未被词级时间覆盖（实际 {items[0].start}~{items[0].end}）",
+    )
+
+    # 2) 超过 5.5s 的长句才拆，且切片取自原文字符区间（不重拼词）。
+    long_text = "이게 무슨 일이야, 진짜 죄송합니다 여러분"
+    long_words: list[dict[str, Any]] = []
+    cursor_ms = 0
+    for token in long_text.split():
+        long_words.append(
+            {"text": token, "begin_time": cursor_ms, "end_time": cursor_ms + 1000}
+        )
+        cursor_ms += 1200
+    long_payload: dict[str, Any] = {
+        "transcripts": [
+            {
+                "channel_id": 0,
+                "content_duration_in_milliseconds": cursor_ms,
+                "sentences": [
+                    {
+                        "begin_time": 0,
+                        "end_time": cursor_ms,
+                        "text": long_text,
+                        "words": long_words,
+                    }
+                ],
+            }
+        ]
+    }
+    long_segments = asr_mod._normalize_bailian_transcript(long_payload)["segments"]
+    check(len(long_segments) >= 2, f"超 5.5s 长句被拆成多条（实际 {len(long_segments)} 条）")
+    rejoined = " ".join(str(seg["text"]) for seg in long_segments)
+    check(rejoined == long_text, f"拆句后文本可无损拼回原文（实际 {rejoined!r}）")
+    check(
+        all(str(seg["text"]) in long_text for seg in long_segments),
+        "每个切片都是原文的连续子串（未重拼词）",
+    )
+    check(
+        any("죄송합니" == str(seg["text"]).strip() for seg in long_segments) is False,
+        "不存在被拦腰截断的残词片段",
+    )
+
+    # 3) 片头 BGM 循环幻觉必须被整段清洗。
+    noise_text = "2 ,000원 shine 2 ,000원 shine 2 ,000원 shine"
+    check(
+        asr_mod._is_repetition_noise(noise_text) is True,
+        "周期性鬼畜文本被判定为重复噪音",
+    )
+    check(
+        asr_mod._is_repetition_noise("안녕하세요 반갑습니다 오늘도 좋은 하루") is False,
+        "正常长句不被误判为重复噪音",
+    )
+    check(
+        asr_mod._is_repetition_noise("빨리 빨리") is False,
+        "正常重叠短句（빨리 빨리）不被误删",
+    )
+
+    noise_payload: dict[str, Any] = {
+        "transcripts": [
+            {
+                "channel_id": 0,
+                "content_duration_in_milliseconds": 9000,
+                "sentences": [
+                    {
+                        "begin_time": 0,
+                        "end_time": 6000,
+                        "text": noise_text,
+                        "words": [
+                            {"text": "2", "begin_time": 0, "end_time": 500},
+                            {"text": ",000원", "begin_time": 500, "end_time": 1000},
+                            {"text": "shine", "begin_time": 1000, "end_time": 1500},
+                            {"text": "2", "begin_time": 1500, "end_time": 2000},
+                            {"text": ",000원", "begin_time": 2000, "end_time": 2500},
+                            {"text": "shine", "begin_time": 2500, "end_time": 3000},
+                            {"text": "2", "begin_time": 3000, "end_time": 3500},
+                            {"text": ",000원", "begin_time": 3500, "end_time": 4000},
+                            {"text": "shine", "begin_time": 4000, "end_time": 4500},
+                        ],
+                    },
+                    {
+                        "begin_time": 6000,
+                        "end_time": 9000,
+                        "text": "죄송합니다 여러분",
+                        "words": [
+                            {"text": "죄송합니다", "begin_time": 6000, "end_time": 7500},
+                            {"text": "여러분", "begin_time": 7500, "end_time": 9000},
+                        ],
+                    },
+                ],
+            }
+        ]
+    }
+    noise_items = asr_mod.build_subtitles(
+        asr_mod._normalize_bailian_transcript(noise_payload), "ko"
+    )
+    check(len(noise_items) == 1, f"鬼畜段被整段丢弃，只留正常台词（实际 {len(noise_items)} 条）")
+    check(
+        noise_items and noise_items[0].ko == "죄송합니다 여러분",
+        f"保留下来的正是正常台词（实际 {[i.ko for i in noise_items]}）",
+    )
+    check(
+        [item.id for item in noise_items] == list(range(len(noise_items))),
+        "过滤后 id 仍从 0 连续递增",
+    )
+
+    # 4) 纯非源语种碎词 + 短时长的片头幻听同样丢弃。
+    foreign_payload: dict[str, Any] = {
+        "transcripts": [
+            {
+                "channel_id": 0,
+                "content_duration_in_milliseconds": 6000,
+                "sentences": [
+                    {"begin_time": 0, "end_time": 2500, "text": "Truck shine", "words": []},
+                    {
+                        "begin_time": 2500,
+                        "end_time": 6000,
+                        "text": "안녕하세요 여러분",
+                        "words": [],
+                    },
+                ],
+            }
+        ]
+    }
+    foreign_items = asr_mod.build_subtitles(
+        asr_mod._normalize_bailian_transcript(foreign_payload), "ko"
+    )
+    check(
+        [item.ko for item in foreign_items] == ["안녕하세요 여러분"],
+        f"纯外文短碎片被丢弃、韩语台词保留（实际 {[i.ko for i in foreign_items]}）",
+    )
+
+
 def test_prompt_sanitization(tmp_root: Path) -> None:
     print("\n== 提示词净化（英文前缀不再透传给 mlx-whisper）==")
     prompt = build_source_prompt(
@@ -965,9 +1136,27 @@ def test_prompt_sanitization(tmp_root: Path) -> None:
     check("쿠팡" in prompt2, "编排层提示词保留韩语术语")
 
     context = orchestrator._build_asr_context(task, workdir)
-    check("节目背景：" in context, "百炼 context 使用中文说明句式")
-    check("专有词汇：" in context, "百炼 context 含专有词汇段")
-    check("SNL KOREA Coupang Play" in context, "百炼 context 保留完整标题（云端是阅读理解而非前缀）")
+    check("节目背景：" not in context, "百炼 context 不再注入中文模板标签")
+    check("专有词汇：" not in context, "百炼 context 不再注入中文说明段")
+    check("SNL" not in context, "百炼 context 不再注入纯英文标题")
+    check("Coupang" not in context, "百炼 context 不再注入纯英文术语")
+    check("youtube" not in context, "百炼 context 不再注入纯英文频道名")
+    check("쿠팡" in context, "百炼 context 保留韩语专名")
+    check(context == "쿠팡", f"百炼 context 只含源语种片段（实际 {context!r}）")
+
+    # 无有效源语种专名时必须传空串，调用方据此完全不传 context 字段。
+    bare = TaskResponse(
+        id="task-2",
+        source_url="https://example.com/watch?v=2",
+        status=TaskStatus.TRANSCRIBING,
+        title="SNL KOREA Coupang Play",
+        glossary={},
+        source_language="ko",
+    )
+    check(
+        orchestrator._build_asr_context(bare, workdir) == "",
+        "全英文标题且无术语时 context 为空串（不传字段）",
+    )
 
 
 # ---- 入口 -------------------------------------------------------------------
@@ -987,6 +1176,7 @@ def main() -> int:
         test_bailian_failure_still_deletes(tmp_root)
         test_context_fallback(tmp_root)
         test_engine_routing()
+        test_sentence_verbatim_and_noise()
         test_prompt_sanitization(tmp_root)
 
     print()

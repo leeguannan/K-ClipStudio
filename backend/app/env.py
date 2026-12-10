@@ -48,6 +48,25 @@ def parse_env_file(text: str) -> dict[str, str]:
     return result
 
 
+def env_flag(key: str, default: bool) -> bool:
+    """读取布尔型环境变量：``0/false/no/off`` 为假，``1/true/yes/on`` 为真。
+
+    缺失或无法识别时回退 ``default``。开关类配置绝不能因为拼错就静默翻转
+    行为，所以无法识别一律当"未配置"处理，而不是当"假"处理。
+
+    这是全项目唯一的布尔环境变量解析器：``translator`` 与 ``main`` 都从这里取，
+    免得每个 worker 各写一份口径不一致的副本。
+    """
+    raw = (os.environ.get(key) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
 def load_dotenv(*, files: tuple[Path, ...] = _ENV_FILES) -> dict[str, str]:
     """加载 ``.env`` 到 ``os.environ``，返回本次实际注入的键值。
 

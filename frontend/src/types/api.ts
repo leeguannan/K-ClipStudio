@@ -131,7 +131,13 @@ export interface TaskCreate {
   cookies_path?: string | null;
   output_preset: OutputPreset;
   auto_pipeline: boolean;
-  demucs_enabled: boolean;
+  /**
+   * 是否启用 demucs 人声分离。
+   *
+   * 省略（undefined）表示"未指定"，由服务端 `KCLIP_DEFAULT_DEMUCS` 决定默认值
+   * （默认关闭）；显式传 true/false 则覆盖服务端默认。
+   */
+  demucs_enabled?: boolean;
   glossary: Record<string, string>;
   /** 下载完成后是否暂停等待人工剪裁去广告（auto_pipeline=true 时后端自动跳过） */
   pause_for_trim: boolean;
@@ -293,7 +299,14 @@ export interface Capabilities {
   yt_dlp: boolean;
   mlx_whisper: boolean;
   cloud_llm: CloudLlmCapability;
+  /** demucs 人声分离的服务端默认开关（新建任务弹窗的初始状态）。 */
+  demucs?: DemucsCapability;
   disk: DiskCapability;
+}
+
+/** 人声分离的服务端默认值（`KCLIP_DEFAULT_DEMUCS`）。 */
+export interface DemucsCapability {
+  default_enabled: boolean;
 }
 
 /** DELETE /api/tasks/{id}/cache 返回结构。 */

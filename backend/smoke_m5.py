@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.db import Database  # noqa: E402
+from app.env import env_flag  # noqa: E402
 from app.main import app  # noqa: E402
 from app.schemas import TaskStatus  # noqa: E402
 
@@ -442,15 +443,18 @@ with TestClient(app) as client:
         str(list(caps.keys()))[:200],
     )
     cloud = caps.get("cloud_llm") or {}
-    # v3.0-B 起在 cloud_llm 下补充 tts_model / tts_voices（前端直接拉取音色目录）。
+    # v3.0-B 起在 cloud_llm 下补充 tts_model / tts_voices（前端直接拉取音色目录）；
+    # v3.2 起再补 vision_model（Pass 1 看片模型可与主模型分开配置）。
     check(
-        "cloud_llm 字段为 configured/provider/model/text_model + tts_model/tts_voices",
+        "cloud_llm 字段为 configured/provider/model/text_model/vision_model"
+        " + tts_model/tts_voices",
         set(cloud.keys())
         == {
             "configured",
             "provider",
             "model",
             "text_model",
+            "vision_model",
             "tts_model",
             "tts_voices",
         },
@@ -483,7 +487,106 @@ with TestClient(app) as client:
         "11434" not in dump,
         dump[:200],
     )
+    # v3.2：demucs 人声分离的服务端默认开关（新建任务弹窗的初始状态）。
+    demucs = caps.get("demucs") or {}
+    check(
+        "capabilities 含 demucs.default_enabled（布尔）",
+        isinstance(demucs.get("default_enabled"), bool),
+        str(demucs),
+    )
+    check(
+        "demucs 默认值默认关闭（KCLIP_DEFAULT_DEMUCS 未设 = 0）",
+        demucs.get("default_enabled") is False
+        or os.environ.get("KCLIP_DEFAULT_DEMUCS", "").strip().lower()
+        in ("1", "true", "yes", "on"),
+        f"{demucs} env={os.environ.get('KCLIP_DEFAULT_DEMUCS')!r}",
+    )
     print("     cloud_llm:", cloud)
+
+    # --- v3.2：demucs_enabled 留空时由服务端默认值决定 ---
+    saved_demucs = os.environ.get("KCLIP_DEFAULT_DEMUCS")
+    try:
+        for raw, expected in (
+            (None, False),
+            ("0", False),
+            ("1", True),
+            ("true", True),
+            ("no", False),
+            ("乱填", False),
+        ):
+            if raw is None:
+                os.environ.pop("KCLIP_DEFAULT_DEMUCS", None)
+            else:
+                os.environ["KCLIP_DEFAULT_DEMUCS"] = raw
+            actual = env_flag("KCLIP_DEFAULT_DEMUCS", False)
+            check(
+                f"env_flag(KCLIP_DEFAULT_DEMUCS={raw!r}) = {expected}",
+                actual is expected,
+                str(actual),
+            )
+    finally:
+        if saved_demucs is None:
+            os.environ.pop("KCLIP_DEFAULT_DEMUCS", None)
+        else:
+            os.environ["KCLIP_DEFAULT_DEMUCS"] = saved_demucs
+
+    # 端到端：请求体不传 demucs_enabled 时，落库值跟随服务端默认开关。
+    for raw, expected in (("1", True), ("0", False)):
+        saved = os.environ.get("KCLIP_DEFAULT_DEMUCS")
+        try:
+            os.environ["KCLIP_DEFAULT_DEMUCS"] = raw
+            payload = {"source_url": "https://example.invalid/promo"}
+            resp = client.post("/api/tasks", json=payload)
+            if resp.status_code not in (200, 201):
+                check(
+                    f"KCLIP_DEFAULT_DEMUCS={raw} 时创建任务成功",
+                    False,
+                    f"{resp.status_code} {resp.text[:160]}",
+                )
+                continue
+            tid = resp.json().get("id")
+            detail = client.get(f"/api/tasks/{tid}").json()
+            check(
+                f"KCLIP_DEFAULT_DEMUCS={raw} 且请求体留空 → demucs_enabled={expected}",
+                detail.get("demucs_enabled") is expected,
+                str(detail.get("demucs_enabled")),
+            )
+            client.delete(f"/api/tasks/{tid}")
+        finally:
+            if saved is None:
+                os.environ.pop("KCLIP_DEFAULT_DEMUCS", None)
+            else:
+                os.environ["KCLIP_DEFAULT_DEMUCS"] = saved
+
+    # 显式传 false 必须能覆盖服务端默认的开。
+    saved = os.environ.get("KCLIP_DEFAULT_DEMUCS")
+    try:
+        os.environ["KCLIP_DEFAULT_DEMUCS"] = "1"
+        resp = client.post(
+            "/api/tasks",
+            json={"source_url": "https://example.invalid/promo", "demucs_enabled": False},
+        )
+        if resp.status_code in (200, 201):
+            tid = resp.json().get("id")
+            detail = client.get(f"/api/tasks/{tid}").json()
+            check(
+                "显式 demucs_enabled=false 覆盖服务端默认的 1",
+                detail.get("demucs_enabled") is False,
+                str(detail.get("demucs_enabled")),
+            )
+            client.delete(f"/api/tasks/{tid}")
+        else:
+            check(
+                "显式 demucs_enabled=false 覆盖服务端默认的 1",
+                False,
+                f"{resp.status_code} {resp.text[:160]}",
+            )
+    finally:
+        if saved is None:
+            os.environ.pop("KCLIP_DEFAULT_DEMUCS", None)
+        else:
+            os.environ["KCLIP_DEFAULT_DEMUCS"] = saved
+
 
 print()
 if FAILED:

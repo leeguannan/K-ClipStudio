@@ -25,6 +25,17 @@ export interface NewTaskDialogProps {
   voices?: TTSVoiceOption[];
   /** 百炼是否已配置 API Key（未配置时禁用试听）。 */
   ttsConfigured?: boolean;
+  /**
+   * demucs 人声分离的初始状态（服务端 `KCLIP_DEFAULT_DEMUCS` 下发）。
+   *
+   * 日韩重 BGM 综艺（如 SNL）片头垫音是 ASR 鬼畜幻听的主因，部署侧把默认值
+   * 设为 true 时，弹窗打开就直接勾好，避免用户每次手动记得勾。
+   *
+   * `null` 表示 capabilities 尚未取回——此时提交会**省略** `demucs_enabled`，
+   * 让服务端按 `KCLIP_DEFAULT_DEMUCS` 自行决定，而不是把前端的临时默认值
+   * 当成用户的选择发出去覆盖服务端配置。
+   */
+  demucsDefault?: boolean | null;
 }
 
 interface GlossaryRow {
@@ -35,7 +46,7 @@ interface GlossaryRow {
 
 let glossarySeed = 0;
 
-const emptyForm = () => ({
+const emptyForm = (demucsDefault = false) => ({
   sourceUrl: "",
   cookiesPath: "",
   outputPreset: "portrait_1080p" as OutputPreset,
@@ -46,7 +57,7 @@ const emptyForm = () => ({
   // 解说音色：百炼 qwen3-tts-flash 预置音色。
   ttsVoice: "Vivian",
   autoPipeline: false,
-  demucsEnabled: false,
+  demucsEnabled: demucsDefault,
   // 习惯 1：默认开启下载后暂停剪裁去广告；全自动流水线下由后端自动跳过。
   pauseForTrim: true,
   glossary: [] as GlossaryRow[],
@@ -58,8 +69,9 @@ export function NewTaskDialog({
   onSubmit,
   voices = [],
   ttsConfigured = false,
+  demucsDefault = null,
 }: NewTaskDialogProps) {
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState(() => emptyForm(demucsDefault ?? false));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** 音色试听状态：null=未播放；"loading"=合成中；"playing"=播放中。 */
@@ -72,12 +84,12 @@ export function NewTaskDialog({
   // 每次打开都重置表单，避免上一次残留的源地址被误提交。
   useEffect(() => {
     if (open) {
-      setForm(emptyForm());
+      setForm(emptyForm(demucsDefault ?? false));
       setError(null);
       setPreviewState(null);
       window.setTimeout(() => urlInputRef.current?.focus(), 30);
     }
-  }, [open]);
+  }, [open, demucsDefault]);
 
   // 打开时拉取本机可用的浏览器登录态，供登录态来源下拉直接选用。
   useEffect(() => {
@@ -205,7 +217,8 @@ export function NewTaskDialog({
         creation_mode: form.creationMode,
         tts_voice: form.ttsVoice,
         auto_pipeline: form.autoPipeline,
-        demucs_enabled: form.demucsEnabled,
+        // capabilities 未取回时省略该字段，交由服务端默认值决定。
+        demucs_enabled: demucsDefault === null ? undefined : form.demucsEnabled,
         glossary,
         // 全自动流水线开启时剪裁节点无意义，显式置 false 交给后端跳过。
         pause_for_trim: form.autoPipeline ? false : form.pauseForTrim,

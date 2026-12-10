@@ -107,6 +107,30 @@ SHORT_SEGMENT_MAX_CHARS = 24
 # 判定“孤立非源语种幻觉词”的时长与字符数上限（如片头的 Truck / MBC）。
 ISOLATED_HALLUCINATION_MAX_SECONDS = 0.8
 ISOLATED_HALLUCINATION_MAX_CHARS = 20
+# ---- v3.2 字幕质量专项：句子级保留 + 鬼畜重复过滤 ------------------------
+
+# 百炼 ``sentences[]`` 单句时长不超过该值时**整句原样保留**（不再拆词重拼），
+# 彻底消灭 ``2 ,000원`` 这类假空格与 ``죄송합니`` / ``없어 | 얼굴`` 拦腰截断。
+BAILIAN_SENTENCE_VERBATIM_SECONDS = 5.5
+# 单句超过上面的上限时，才在句内寻找最大词间停顿点拆成 2~3 条自然短句；
+# 停顿达到该阈值（秒）视为优先断点。
+BAILIAN_SENTENCE_SPLIT_PAUSE_SECONDS = 0.35
+# 单句最多拆成几条（再多就回到碎片字幕的老问题）。
+BAILIAN_SENTENCE_MAX_PIECES = 3
+# 拆分后每条片段的最短时长（秒）：低于它的断点不采纳，避免又切出碎片。
+BAILIAN_SENTENCE_PIECE_MIN_SECONDS = 0.5
+# 句内逗号（中/日/韩/英）——句内停顿的次级断点。
+_SENTENCE_COMMA_CHARS = "、，,"
+# 词尾需要剥离 / 复位的句读标点（百炼把 punctuation 拼在词后）。
+_TOKEN_PUNCT_CHARS = ".,!?~…·、。！？\"'"
+# 周期性重复（鬼畜刷屏）检测：短语最多包含的词数。
+REPETITION_MAX_PHRASE_TOKENS = 4
+# 周期性重复检测的最少词数：短于它的句子不判（保留 ``빨리 빨리`` 等真实重叠词）。
+REPETITION_MIN_TOKENS = 4
+# 循环片段占整段词数的比例达到该值，整段判为片头 BGM / 垫音幻听。
+REPETITION_COVERAGE_THRESHOLD = 0.6
+# 纯非源语种单句（全英文 / 数字 / 符号）的时长上限：短于它直接丢弃。
+NON_SOURCE_SEGMENT_MAX_SECONDS = 3.0
 # 源语种文字字符：韩文（音节 / 谚文字母 / 兼容字母）+ 日文（平假名 / 片假名）
 # + 常用汉字。只要含其一就视为「含源语种文字」，不会被当成幻觉误删——
 # 日综台词若按纯韩文规则过滤，整句日文会被当成片头外文碎片丢掉。
@@ -1115,16 +1139,27 @@ def _ms_to_seconds(value: object) -> float:
 def _normalize_bailian_transcript(result: dict[str, Any]) -> dict[str, Any]:
     """把百炼转写结果归一化成 whisper 兼容的 ``{"segments": [...]}`` 结构。
 
-    映射规则：
+    **v3.2 句子级保留铁律**：百炼的 ``sentences[]`` 是云端模型自己判定的
+    语义句边界，其 ``text`` 里的空格是模型给出的正确分词。早期实现把每句
+    拆成 ``words`` 再 ``" ".join``，于是 ``20,000원`` 被拆成 ``2 ,000원``、
+    ``죄송합니다`` 被切成 ``죄송합니`` + ``다``、``없어요`` 被劈成 ``없어`` |
+    ``얼굴``——即"句子被硬劈断词"的根因。现在：
+
+    - 单句时长 ``<= BAILIAN_SENTENCE_VERBATIM_SECONDS``（5.5s）：**整句原样
+      保留** ``sentence["text"]`` 与句级起止时间，只在段上打 ``verbatim``
+      标记，``build_subtitles`` 直接整句出条，不再重拼词；
+    - 单句超过 5.5s：才借助该句内部 ``words[]`` 寻找最大词间停顿点
+      （优先 ``>= BAILIAN_SENTENCE_SPLIT_PAUSE_SECONDS`` 0.35s 或句内逗号），
+      按原文字符区间切成 2~3 条自然短句——切片文本始终取自原句 ``text``
+      的连续子串，不做词重拼，因此空格与连写都不会被破坏。
+
+    其余映射规则保持不变：
 
     - ``sentences[].begin_time / end_time``（毫秒）→ 段级 ``start / end``（秒）；
     - ``words[].begin_time / end_time``（毫秒）→ 词级 ``start / end``（秒）；
     - ``words[].punctuation`` 拼在 ``word`` 之后，保留标点；
     - 词文本键兼容 ``text``（百炼真实返回）与 ``word``（旧口径）；
     - 段级 ``text`` 缺失时用词拼接兜底。
-
-    归一化后直接复用 :func:`build_subtitles`，断句、3.5s/4.4s 节奏与日韩拼接
-    规则与本地 mlx-whisper 链路完全一致。
     """
     transcripts = result.get("transcripts") or []
     segments: list[dict[str, Any]] = []
@@ -1155,20 +1190,183 @@ def _normalize_bailian_transcript(result: dict[str, Any]) -> dict[str, Any]:
                 )
             seg_start = _ms_to_seconds(sentence.get("begin_time", sentence.get("start")))
             seg_end = _ms_to_seconds(sentence.get("end_time", sentence.get("end")))
+            seg_end = max(seg_end, seg_start)
             text = str(sentence.get("text") or "").strip()
             if not text and words:
                 text = " ".join(str(w["word"]) for w in words)
             if not text:
                 continue
-            segments.append(
-                {
-                    "start": seg_start,
-                    "end": max(seg_end, seg_start),
-                    "text": text,
-                    "words": words,
-                }
-            )
+            duration = seg_end - seg_start
+            # 片头 BGM / 垫音幻听在句级就要判掉，**必须先于拆句**：像
+            # `2 ,000원 shine` 连刷 6 秒这种鬼畜整句，若先按 5.5s 拆成
+            # 两条，拆开后每条都不再构成"完整循环"，周期性判定反而失效，
+            # 残片会以 `2 ,000원 shine 2` 的形态漏进字幕。
+            if _is_repetition_noise(text):
+                continue
+            if duration <= BAILIAN_SENTENCE_VERBATIM_SECONDS or len(words) < 2:
+                # 短句：整句原样保留，text 与句级时间都不动。
+                segments.append(
+                    {
+                        "start": seg_start,
+                        "end": seg_end,
+                        "text": text,
+                        "words": words,
+                        "verbatim": True,
+                    }
+                )
+                continue
+            # 长句：才在句内找自然停顿点，沿原文字符区间切成 2~3 条。
+            for piece in _split_verbatim_sentence(text, words, seg_start, seg_end):
+                segments.append(piece)
     return {"segments": segments}
+
+
+def _split_verbatim_sentence(
+    text: str,
+    words: list[dict[str, Any]],
+    start: float,
+    end: float,
+) -> list[dict[str, Any]]:
+    """把超过 5.5 秒的单句沿「最大词间停顿」切成 2~3 条自然短句。
+
+    切点只落在词边界，且切片文本取自原句 ``text`` 的**连续字符区间**——这样
+    原句里的空格、连写词与标点全部原样保留，不存在 ``" ".join`` 重拼造成的
+    假空格（``2 ,000원``）或拦腰截断（``죄송합니``）。
+
+    词在原文里定位失败（模型 text 与 words 不一致）时，整句不拆，直接原样
+    保留——宁可在屏幕上多显示一词，也不制造断词事故。
+    """
+    spans = _locate_token_spans(text, [str(w["word"]) for w in words])
+    if spans is None:
+        return [
+            {
+                "start": start,
+                "end": end,
+                "text": text,
+                "words": words,
+                "verbatim": True,
+            }
+        ]
+
+    pieces: list[tuple[int, int]] = [(0, len(words) - 1)]
+    while len(pieces) < BAILIAN_SENTENCE_MAX_PIECES:
+        longest = max(pieces, key=lambda p: _words_span_duration(words, p))
+        over_limit = (
+            (end - start) > BAILIAN_SENTENCE_VERBATIM_SECONDS
+            if len(pieces) == 1
+            else _words_span_duration(words, longest) > BAILIAN_SENTENCE_VERBATIM_SECONDS
+        )
+        if not over_limit:
+            break
+        cut = _best_split_index(words, spans, text, longest)
+        if cut is None:
+            break
+        lo, hi = longest
+        pieces.remove(longest)
+        pieces.append((lo, cut))
+        pieces.append((cut + 1, hi))
+    pieces.sort()
+
+    out: list[dict[str, Any]] = []
+    for lo, hi in pieces:
+        # 首片段起点沿用句级 begin_time，末片段终点沿用词级末词 end_time：
+        # 句级 end_time 常把句中静默也算进去，末条多显示一秒反而拖节奏。
+        piece_start = float(words[lo]["start"]) if lo > 0 else start
+        piece_end = float(words[hi]["end"])
+        piece_start = max(start, piece_start)
+        piece_end = min(end, max(piece_end, piece_start))
+        piece_text = text[spans[lo][0] : spans[hi][1]].strip()
+        if not piece_text:
+            piece_text = " ".join(str(w["word"]) for w in words[lo : hi + 1]).strip()
+        if not piece_text:
+            continue
+        out.append(
+            {
+                "start": piece_start,
+                "end": piece_end,
+                "text": piece_text,
+                "words": words[lo : hi + 1],
+                "verbatim": True,
+            }
+        )
+    return out
+
+
+def _words_span_duration(words: list[dict[str, Any]], span: tuple[int, int]) -> float:
+    """词区间 ``(lo, hi)`` 的时长（秒），用于挑最长的待拆片段。"""
+    lo, hi = span
+    return max(0.0, float(words[hi]["end"]) - float(words[lo]["start"]))
+
+
+def _best_split_index(
+    words: list[dict[str, Any]],
+    spans: list[tuple[int, int]],
+    text: str,
+    span: tuple[int, int],
+) -> int | None:
+    """在词区间内挑一个最佳切点（切点两侧都不得短于 0.5 秒）。
+
+    打分优先级严格为：
+
+    1. 切点落在句内逗号处（``、，,``）；
+    2. 词间停顿 ``>= BAILIAN_SENTENCE_SPLIT_PAUSE_SECONDS``（0.35s）；
+    3. 两侧时长最均衡（退化兜底）——句子里既没有逗号也没有停顿（整句连读
+       6 秒以上的快节奏小品）时，仍要在词边界切开，否则一条字幕会超软上限。
+
+    没有任何可接受切点时返回 ``None``（调用方保留整段不拆）。
+    """
+    lo, hi = span
+    best_cut: int | None = None
+    best_score: tuple[float, float, float] | None = None
+    for cut in range(lo, hi):  # 切在 cut 与 cut+1 之间
+        left = _words_span_duration(words, (lo, cut))
+        right = _words_span_duration(words, (cut + 1, hi))
+        if left < BAILIAN_SENTENCE_PIECE_MIN_SECONDS:
+            continue
+        if right < BAILIAN_SENTENCE_PIECE_MIN_SECONDS:
+            continue
+        gap = float(words[cut + 1]["start"]) - float(words[cut]["end"])
+        between = text[spans[cut][1] : spans[cut + 1][0]]
+        has_comma = any(ch in _SENTENCE_COMMA_CHARS for ch in between)
+        score = (
+            1.0 if has_comma else 0.0,
+            1.0 if gap >= BAILIAN_SENTENCE_SPLIT_PAUSE_SECONDS else 0.0,
+            -abs(left - right),
+        )
+        if best_score is None or score > best_score:
+            best_score = score
+            best_cut = cut
+    return best_cut
+
+
+def _locate_token_spans(
+    text: str, tokens: list[str]
+) -> list[tuple[int, int]] | None:
+    """把词序列按出现顺序映射到原文字符区间，失败返回 ``None``。
+
+    词可能带标点后缀（百炼把 ``punctuation`` 拼在词后），这里用去掉标点与
+    空白的词干去原文里找，命中后把**该词自带的**后缀标点一并计入区间——这样
+    切片能保住 ``하세요.`` / ``밤이?`` 的句读，而句内的逗号（``안녕, 코리아``
+    里的逗号属于词间分隔）仍留在两个词干之间，供断点打分识别。
+    """
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for token in tokens:
+        stripped = token.strip()
+        core = stripped.strip(_TOKEN_PUNCT_CHARS)
+        if not core:
+            return None
+        idx = text.find(core, cursor)
+        if idx < 0:
+            return None
+        end = idx + len(core)
+        tail = stripped[len(core) :].strip()
+        for ch in tail:
+            if end < len(text) and text[end] == ch:
+                end += 1
+        cursor = end
+        spans.append((idx, end))
+    return spans
 
 
 def _float_env(key: str, default: float) -> float:
@@ -1187,37 +1385,92 @@ def _float_env(key: str, default: float) -> float:
 
 
 def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleItem]:
-    """把 mlx-whisper 原始结果切分/合并为规范字幕条目。
+    """把 whisper / 百炼归一化结果切分/合并为规范字幕条目。
 
-    处理顺序：展开词级时间戳（跳过高静音概率/低置信度的幻觉段）→ 清洗无意义
-    token 与连续重复幻觉 → 按自然停顿与 3.5 秒上限弹性断句 → 过短片段邻接
-    合并 → 丢弃孤立的非源语种幻觉词 → 构造 id 从 0 递增的 SubtitleItem。
+    **v3.2 双层处理**：百炼 ``sentences[]`` 整句保留出来的段带 ``verbatim``
+    标记，直接整句出条——它们必须独占条目，不能再进按 3.5 秒上限断句的词流
+    管线，否则又会被劈成 ``죄송합니`` / ``없어`` | ``얼굴`` 这类断词。其余段
+    仍走原词流管线：展开词级时间戳（跳过高静音/低置信度幻觉段）→ 清洗无意义
+    token、连续重复与周期性鬼畜重复 → 弹性断句 → 过短片段邻接合并。
+
+    两条路径共用同一套非源语种/鬼畜丢弃判定，并统一按 ``len(items)`` 编号，
+    保证过滤后 id 仍从 0 严格连续递增。
 
     ``language`` 为原片语种（``ko`` / ``ja`` / ``auto``），决定片段文本的拼接
     规则（日语无词间空格）；``auto`` 时按片段内容自动判别。
     """
-    words = _extract_words(raw)
-    cleaned = _dedupe_tokens(words)
-    segments = _split_segments(cleaned)
-    segments = _merge_short_segments(segments)
-
     items: list[SubtitleItem] = []
-    for seg in segments:
-        text = _compose_text(seg, language)
-        if not text:
+    pending: list[dict[str, Any]] = []
+
+    def flush_pending() -> None:
+        if not pending:
+            return
+        words = _extract_words({"segments": list(pending)})
+        pending.clear()
+        for seg in _merge_short_segments(_split_segments(_dedupe_tokens(words))):
+            _append_item(
+                items,
+                _compose_text(seg, language),
+                _to_float(seg[0]["start"]),
+                _to_float(seg[-1]["end"]),
+            )
+
+    for segment in raw.get("segments") or []:
+        if not isinstance(segment, dict):
             continue
-        start = round(seg[0]["start"], _TIME_ROUND)
-        end = round(seg[-1]["end"], _TIME_ROUND)
-        # 防御：极端情况下词级 end==start，补 50ms 满足 SubtitleItem 校验。
-        if end <= start:
-            end = round(start + 0.05, _TIME_ROUND)
-        # 片头 BGM / 掌声常被 whisper 听成孤立的外文词（Truck / MBC / Subtitles），
-        # 含源语种文字的片段（含中韩英混杂）一律保留。
-        if _is_non_source_hallucination(text, end - start):
+        if segment.get("verbatim"):
+            # 整句保留段：先收口前面积压的词流，保证条目顺序与时间轴一致。
+            flush_pending()
+            _append_item(
+                items,
+                str(segment.get("text") or ""),
+                _to_float(segment.get("start")),
+                _to_float(segment.get("end")),
+                strict_non_source=True,
+            )
             continue
-        # id 用 len(items) 而非循环下标：过滤掉空段/幻觉段后编号依然严格连续。
-        items.append(SubtitleItem(id=len(items), start=start, end=end, ko=text, zh=""))
+        pending.append(segment)
+    flush_pending()
     return items
+
+
+def _append_item(
+    items: list[SubtitleItem],
+    text: str,
+    start: float,
+    end: float,
+    *,
+    strict_non_source: bool = False,
+) -> None:
+    """收尾一条字幕：时间兜底 → 鬼畜/幻觉丢弃 → 连续 id 编号。
+
+    ``strict_non_source`` 为真时启用百炼整句口径的非源语种上限
+    :data:`NON_SOURCE_SEGMENT_MAX_SECONDS`（3.0s）。云端句子没有 whisper 的
+    ``no_speech_prob`` 可用，只能靠「纯外文/数字/符号 + 时长」判定片头 BGM
+    误听；本地链路保留 0.8s 保守上限，避免误删真实英文台词。
+    """
+    text = text.strip()
+    if not text:
+        return
+    start = round(start, _TIME_ROUND)
+    end = round(end, _TIME_ROUND)
+    # 防御：极端情况下词级 end==start，补 50ms 满足 SubtitleItem 校验。
+    if end <= start:
+        end = round(start + 0.05, _TIME_ROUND)
+    duration = end - start
+    # 鬼畜刷屏：同一短语连续循环（`2 ,000원 shine` 连刷），整段压掉。
+    if _is_repetition_noise(text):
+        return
+    # 片头 BGM / 掌声常被听成孤立的外文词（Truck / MBC / Subtitles），
+    # 含源语种文字的片段（含中韩英混杂）一律保留。
+    max_seconds = (
+        NON_SOURCE_SEGMENT_MAX_SECONDS
+        if strict_non_source
+        else ISOLATED_HALLUCINATION_MAX_SECONDS
+    )
+    if _is_non_source_hallucination(text, duration, max_seconds=max_seconds):
+        return
+    items.append(SubtitleItem(id=len(items), start=start, end=end, ko=text, zh=""))
 
 
 def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
@@ -1297,12 +1550,23 @@ def _is_hallucination_segment(segment: dict[str, Any]) -> bool:
     return False
 
 
-def _is_non_source_hallucination(text: str, duration: float) -> bool:
+def _is_non_source_hallucination(
+    text: str,
+    duration: float,
+    *,
+    max_seconds: float = ISOLATED_HALLUCINATION_MAX_SECONDS,
+    max_chars: int | None = ISOLATED_HALLUCINATION_MAX_CHARS,
+) -> bool:
     """判断整条字幕是否为孤立的非源语种幻觉词。
 
     典型场景：片头 BGM 被 whisper 听成 ``Truck`` / ``MBC`` / ``Subtitles``
     这类 0~0.4 秒的外文碎片。只要片段含源语种文字（韩文 / 日文假名 / 汉字，
     哪怕中韩英混杂）就一律保留。
+
+    ``max_seconds`` / ``max_chars`` 由调用方按链路放宽：本地 whisper 链路用
+    保守上限（0.8s / 20 字符，宁可留下真实英文台词）；百炼整句链路没有
+    ``no_speech_prob`` 兜底，改用 3.0s 时长上限且不限字符数，否则片头整句
+    英文 BGM 误听（``Jingle bells all the way``）会整条留在字幕里。
     """
     if not text:
         return False
@@ -1311,10 +1575,11 @@ def _is_non_source_hallucination(text: str, duration: float) -> bool:
     compact = "".join(text.split())
     if not compact:
         return False
-    return (
-        duration <= ISOLATED_HALLUCINATION_MAX_SECONDS
-        and len(compact) <= ISOLATED_HALLUCINATION_MAX_CHARS
-    )
+    if duration > max_seconds:
+        return False
+    if max_chars is not None and len(compact) > max_chars:
+        return False
+    return True
 
 
 def _is_isolated_non_source_segment(segment: dict[str, Any]) -> bool:
@@ -1337,19 +1602,124 @@ def _is_isolated_non_source_segment(segment: dict[str, Any]) -> bool:
 def _dedupe_tokens(
     words: list[dict[str, float | str]],
 ) -> list[dict[str, float | str]]:
-    """清洗无意义 token，并压缩连续重复的幻觉词。"""
+    """清洗无意义 token，压缩连续重复词与周期性鬼畜循环。
+
+    两层清洗：
+
+    1. 连续相同 token（归一化后）只保留首次出现，时间戳扩展到最后一次，
+       吞掉 whisper 常见的 ``네 네 네 …`` / ``감사합니다 감사합니다 …`` 幻觉；
+    2. **v3.2 n-gram 周期性重复**：1~4 个词组成的短语连续循环 >= 2 次
+       （如片头 BGM 被听成 ``2 ,000원 shine`` 连刷、``♪ Jingle bells`` 循环），
+       ``p >= 2`` 的整段循环直接丢弃——多词循环不可能是真实台词；``p == 1``
+       沿用上面的压缩合并，保留既有护栏行为。
+    """
     kept: list[dict[str, float | str]] = []
     for w in words:
         token = str(w["word"]).strip()
         if _is_meaningless(token):
             continue
-        # 连续相同 token（归一化后）只保留首次出现，时间戳扩展到最后一次，
-        # 直接吞掉 whisper 常见的“네 네 네 …”“감사합니다 감사합니다 …”幻觉。
         if kept and _normalize_token(token) == _normalize_token(str(kept[-1]["word"])):
             kept[-1]["end"] = w["end"]
             continue
         kept.append({"word": token, "start": w["start"], "end": w["end"]})
+    return _drop_periodic_repeats(kept)
+
+
+def _drop_periodic_repeats(
+    words: list[dict[str, float | str]],
+) -> list[dict[str, float | str]]:
+    """丢弃由 2~4 个词组成的短语连续循环 >= 2 次的整段鬼畜幻觉。
+
+    使用归一化词干比较（忽略大小写与句读），只在**连续**循环上判定，
+    因此 ``안녕 코리아 안녕 코리아`` 这类真实的呼应句式不会被误删——
+    它还需要占满整段（循环覆盖 >= :data:`REPETITION_COVERAGE_THRESHOLD`），
+    正常台词里穿插一次短语重复不会触发丢弃。
+    """
+    if len(words) < REPETITION_MAX_PHRASE_TOKENS:
+        return words
+
+    kept: list[dict[str, float | str]] = []
+    index = 0
+    total = len(words)
+    while index < total:
+        cycle = _periodic_cycle_length(words, index)
+        if cycle is None:
+            kept.append(words[index])
+            index += 1
+            continue
+        # 整段循环：确认覆盖率足够高才丢弃，否则按普通词继续。
+        covered, period, repeats = cycle
+        if repeats >= 2 and covered / max(total, 1) >= REPETITION_COVERAGE_THRESHOLD:
+            index += covered
+            continue
+        kept.append(words[index])
+        index += 1
     return kept
+
+
+def _periodic_cycle_length(
+    words: list[dict[str, float | str]], start: int
+) -> tuple[int, int, int] | None:
+    """从 ``start`` 起找最长连续循环，返回 ``(覆盖词数, 短语词数, 循环次数)``。
+
+    短语长度 1~4 依次尝试，取覆盖词数最多的那个；``p == 1`` 交给
+    :func:`_dedupe_tokens` 的连续合并处理，这里只返回 ``p >= 2`` 的循环。
+    """
+    best: tuple[int, int, int] | None = None
+    for period in range(2, REPETITION_MAX_PHRASE_TOKENS + 1):
+        if start + 2 * period > len(words):
+            continue
+        base = [_normalize_token(str(words[start + k]["word"])) for k in range(period)]
+        if any(not token for token in base):
+            continue
+        repeats = 1
+        while start + (repeats + 1) * period <= len(words):
+            offset = start + repeats * period
+            if any(
+                _normalize_token(str(words[offset + k]["word"])) != base[k]
+                for k in range(period)
+            ):
+                break
+            repeats += 1
+        if repeats < 2:
+            continue
+        covered = repeats * period
+        if best is None or covered > best[0]:
+            best = (covered, period, repeats)
+    return best
+
+
+def _is_repetition_noise(text: str) -> bool:
+    """判断整条文本是否为周期性鬼畜刷屏（片头 BGM / 垫音幻听）。
+
+    与 :func:`_drop_periodic_repeats` 同源判定，但作用在**最终文本**上，
+    因此百炼整句链路（不经过词流）同样能清洗。为避免误删正常台词：
+
+    - 词数少于 4 的短句不判（``빨리 빨리`` / ``네 네`` 这类真实重叠词保留）；
+    - 必须找到 1~4 词短语连续循环 >= 2 次，且循环覆盖整段词数的
+      :data:`REPETITION_COVERAGE_THRESHOLD`（60%）以上。
+    """
+    tokens = [t for t in text.split() if _normalize_token(t)]
+    if len(tokens) < REPETITION_MIN_TOKENS:
+        return False
+    total = len(tokens)
+    for period in range(1, REPETITION_MAX_PHRASE_TOKENS + 1):
+        if 2 * period > total:
+            break
+        base = [_normalize_token(tokens[k]) for k in range(period)]
+        if any(not token for token in base):
+            continue
+        repeats = 1
+        while (repeats + 1) * period <= total and all(
+            _normalize_token(tokens[repeats * period + k]) == base[k]
+            for k in range(period)
+        ):
+            repeats += 1
+        if repeats < 2:
+            continue
+        if repeats * period / total >= REPETITION_COVERAGE_THRESHOLD:
+            return True
+    return False
 
 
 def _split_segments(

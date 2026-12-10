@@ -961,7 +961,12 @@ async def check_source_language_prompts() -> None:
     for label, p2 in (("韩语", ko_p2), ("日语", ja_p2), ("自动", auto_p2)):
         check(
             f"{label}档：输出目标恒为中文译文",
-            '"zh": "中文译文"' in p2 and "不要自行扩写" in p2,
+            '"zh": "地道中文译文' in p2 and "不要自行扩写" in p2,
+            p2[:200],
+        )
+        check(
+            f"{label}档：Pass 2 使用 clean_src + zh 双字段 Schema",
+            '"clean_src"' in p2 and "translations" in p2,
             p2[:200],
         )
         check(
@@ -980,6 +985,168 @@ async def check_source_language_prompts() -> None:
     )
 
 
+async def check_bgm_row_filtering() -> None:
+    """v3.2：``clean_src == "[BGM]"`` 的噪音行整条剔除、id 重排、不记兜底。"""
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+
+    # 1) 解析层：BGM 行映射为 None；正常行仍按新 Schema 取 zh。
+    parsed = SubtitleTranslator._parse_translations(
+        json.dumps(
+            {
+                "translations": [
+                    {"id": 1, "clean_src": "抓起来", "zh": "抓起来！"},
+                    {"id": 2, "clean_src": "[BGM]", "zh": ""},
+                    {"id": 3, "clean_src": "[bgm]", "zh": ""},
+                    {"id": 4, "clean_src": "正常台词", "zh": "正常译文"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        {1, 2, 3, 4},
+    )
+    check(
+        "BGM 行在解析层映射为 None",
+        parsed.get(2) is None and parsed.get(3) is None,
+        str(parsed),
+    )
+    check(
+        "正常行仍按新 Schema 取 zh",
+        parsed.get(1) == "抓起来！" and parsed.get(4) == "正常译文",
+        str(parsed),
+    )
+
+    # 2) 端到端：12 条里第 2、第 5 条被判 BGM —— 整条剔除并重排 id，
+    #    且这两条**不得**出现在 last_fallback_ids 里（它们不是漏译）。
+    bgm_row_ids = {2, 5}
+
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        text = str((payload.get("messages") or [{}, {}])[1].get("content") or "")
+        head = text.split("请翻译以下字幕（仅输出这些 id 的 JSON）：")[1]
+        head = head.split("以下是紧接着的后续原文")[0]
+        rows = []
+        for row in head.splitlines():
+            row = row.strip()
+            if not (row.startswith("[") and "]" in row):
+                continue
+            try:
+                rid = int(row[1 : row.index("]")])
+            except ValueError:
+                continue
+            if rid in bgm_row_ids:
+                rows.append({"id": rid, "clean_src": "[BGM]", "zh": ""})
+            else:
+                rows.append({"id": rid, "clean_src": row, "zh": f"译{rid}"})
+        return _ok(json.dumps({"translations": rows}, ensure_ascii=False))
+
+    end_to_end = SubtitleTranslator(
+        api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=4
+    )
+    mock = _MockDashScope(handler)
+    with _patched_post(mock):
+        out = await end_to_end.translate(_make_items(12))
+
+    check("BGM 行被整条剔除（12 条 → 10 条）", len(out) == 10, str(len(out)))
+    check(
+        "剔除后 id 从 0 连续递增",
+        [item.id for item in out] == list(range(10)),
+        str([item.id for item in out]),
+    )
+    check(
+        "被剔除的 BGM 行没有出现在结果里",
+        {item.ko for item in out} & {f"한국어 문장 {i}" for i in bgm_row_ids} == set(),
+        str([item.ko for item in out]),
+    )
+    check(
+        "BGM 行不记入 last_fallback_ids（不是漏译）",
+        end_to_end.last_fallback_ids == [],
+        str(end_to_end.last_fallback_ids),
+    )
+
+    # 3) 开关关闭时：BGM 行退化为保留原文的普通兜底，不会被丢弃。
+    off = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=4)
+    off.filter_bgm_rows = False
+    with _patched_post(_MockDashScope(handler)):
+        kept = await off.translate(_make_items(12))
+    check("KCLIP_FILTER_BGM=0 时不剔除 BGM 行", len(kept) == 12, str(len(kept)))
+    check(
+        "关闭开关后 BGM 行回退原文并记入兜底 id",
+        set(off.last_fallback_ids) == bgm_row_ids
+        and kept[1].zh == "한국어 문장 2",
+        f"{off.last_fallback_ids} / {[(i.id, i.zh) for i in kept[:6]]}",
+    )
+
+
+async def check_v3_2_knobs() -> None:
+    """v3.2 可调参数：关键帧 36 张可被 KCLIP_MAX_KEYFRAMES 覆盖；视觉模型独立。"""
+    check("MAX_KEYFRAMES 默认提升到 36", translator_mod.MAX_KEYFRAMES == 36, str(translator_mod.MAX_KEYFRAMES))
+    check(
+        "默认抽帧上限取 MAX_KEYFRAMES",
+        SubtitleTranslator._max_keyframes() == 36,
+        str(SubtitleTranslator._max_keyframes()),
+    )
+
+    saved = os.environ.get("KCLIP_MAX_KEYFRAMES")
+    try:
+        os.environ["KCLIP_MAX_KEYFRAMES"] = "48"
+        check(
+            "KCLIP_MAX_KEYFRAMES=48 生效",
+            SubtitleTranslator._max_keyframes() == 48,
+            str(SubtitleTranslator._max_keyframes()),
+        )
+        os.environ["KCLIP_MAX_KEYFRAMES"] = "0"
+        check(
+            "非法下限（0）回落到默认 36",
+            SubtitleTranslator._max_keyframes() == 36,
+            str(SubtitleTranslator._max_keyframes()),
+        )
+        os.environ["KCLIP_MAX_KEYFRAMES"] = "abc"
+        check(
+            "非数字回落默认 36",
+            SubtitleTranslator._max_keyframes() == 36,
+            str(SubtitleTranslator._max_keyframes()),
+        )
+    finally:
+        if saved is None:
+            os.environ.pop("KCLIP_MAX_KEYFRAMES", None)
+        else:
+            os.environ["KCLIP_MAX_KEYFRAMES"] = saved
+
+    saved_vision = os.environ.get("KCLIP_LLM_VISION_MODEL")
+    saved_model = os.environ.get("KCLIP_LLM_MODEL")
+    try:
+        os.environ["KCLIP_LLM_MODEL"] = "qwen3-vl-flash"
+        os.environ.pop("KCLIP_LLM_VISION_MODEL", None)
+        default_vision = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+        check(
+            "KCLIP_LLM_VISION_MODEL 留空时沿用主模型",
+            default_vision.vision_model == "qwen3-vl-flash",
+            default_vision.vision_model,
+        )
+        os.environ["KCLIP_LLM_VISION_MODEL"] = "qwen3-vl-plus"
+        strong_vision = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+        check(
+            "KCLIP_LLM_VISION_MODEL 单独生效",
+            strong_vision.vision_model == "qwen3-vl-plus",
+            strong_vision.vision_model,
+        )
+        check(
+            "视觉模型不与 Pass 2 文本模型混用",
+            strong_vision.text_model == "qwen3-vl-flash",
+            strong_vision.text_model,
+        )
+    finally:
+        if saved_vision is None:
+            os.environ.pop("KCLIP_LLM_VISION_MODEL", None)
+        else:
+            os.environ["KCLIP_LLM_VISION_MODEL"] = saved_vision
+        if saved_model is None:
+            os.environ.pop("KCLIP_LLM_MODEL", None)
+        else:
+            os.environ["KCLIP_LLM_MODEL"] = saved_model
+
+
 async def main() -> int:
     await check_missing_api_key()
     await check_no_key_leak()
@@ -996,6 +1163,8 @@ async def main() -> int:
     await check_prompt_contracts()
     await check_source_language_prompts()
     await check_orchestrator_broadcast()
+    await check_bgm_row_filtering()
+    await check_v3_2_knobs()
     if "--live" in sys.argv:
         await check_live()
     print()

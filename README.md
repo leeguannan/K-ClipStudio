@@ -50,6 +50,10 @@ DASHSCOPE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 KCLIP_LLM_MODEL=qwen3-vl-flash
 KCLIP_LLM_TEXT_MODEL=
 KCLIP_LLM_TIMEOUT=120
+# 选填：Pass 1 看片模型（留空沿用 KCLIP_LLM_MODEL；建议 qwen3-vl-plus）
+KCLIP_LLM_VISION_MODEL=
+# 选填：强噪综艺默认开人声分离（0/1，默认 0）
+KCLIP_DEFAULT_DEMUCS=0
 ```
 
 - 后端启动时自动加载仓库根 `.env`（以及 `backend/.env`）；**终端里显式设置的
@@ -96,8 +100,8 @@ pnpm dev
 | `DOWNLOADING` | yt-dlp 采集源视频 + 生成 480p 代理 | `proxy_480p.mp4` |
 | `AWAITING_TRIM` | **待剪裁去广告**：下载完成后停下等人工标记保留区间 `[start, end]`，裁掉片头/片尾广告；**不占用重计算锁** | `trim_plan.json`（剪裁计划） |
 | `AUDIO_PROCESSING` | 按剪裁计划物理裁剪源片并重建代理片（幂等，只裁一次）→ ffmpeg 抽 16kHz 单声道音频；`demucs_enabled` 时先分离人声 | `asr_input.wav` |
-| `TRANSCRIBING` | 隔离子进程跑 mlx_whisper 出原片原文字幕（语种按任务的 `source_language`：ko / ja / auto），**结束后立即删除临时 WAV** | `subtitles`（原片原文） |
-| `TRANSLATING` | 百炼看图精翻：Pass 1 抽关键帧 + 元数据出背景简报/术语表/画面台账，Pass 2 按「前 5 后 3」双向滑窗批译 | `subtitles`（中文译文） |
+| `TRANSCRIBING` | 云端走百炼 filetrans（`sentences[]` 单句 ≤5.5s **整句原样保留**，超长句才沿句中停顿切分）、本地走 mlx_whisper 子进程；两条链路共用鬼畜重复/幻觉清洗，**结束后立即删除临时 WAV** | `subtitles`（原片原文） |
+| `TRANSLATING` | 百炼看图精翻：Pass 1 抽 36 帧关键帧 + 元数据出背景简报/术语表/画面台账，Pass 2 按「前 5 后 3」双向滑窗批译（同音错字先纠偏再意译、`[BGM]` 幻听行自动剔除、禁止跨行偷渡下文） | `subtitles`（中文译文） |
 | `AWAITING_REVIEW` | 人工校对字幕与二创配方；**不占用重计算锁**，任务在此挂起 | — |
 | `RENDERING` | 生成 ASS 字幕 → ffmpeg 合成 1080p 成片 | `out_1080p.mp4` |
 | `COMPLETED` | 落库成片路径，前端可预览 / 下载 | — |
@@ -167,9 +171,14 @@ YouTube 对匿名或高频请求会返回 `Sign in to confirm you're not a bot`�
 | `KCLIP_ASR_MODEL` | `mlx-community/whisper-large-v3-turbo` | mlx_whisper 转写模型 |
 | `DASHSCOPE_API_KEY` | 空（**必填**） | 百炼 API Key；也兼容旧名 `KCLIP_LLM_API_KEY` |
 | `DASHSCOPE_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 百炼 OpenAI 兼容端点；也兼容旧名 `KCLIP_LLM_BASE_URL` |
-| `KCLIP_LLM_MODEL` | `qwen3-vl-flash` | Pass 1 视觉+翻译主模型 |
+| `KCLIP_LLM_MODEL` | `qwen3-vl-flash` | 视觉+翻译主模型（默认视觉与文本共用） |
+| `KCLIP_LLM_VISION_MODEL` | 空（回退主模型） | Pass 1 看片模型；全片只调用 1 次，建议 `qwen3-vl-plus` |
 | `KCLIP_LLM_TEXT_MODEL` | 空（回退主模型） | Pass 2 纯文本批译模型 |
 | `KCLIP_LLM_TIMEOUT` | `120` | 单次百炼请求超时（秒） |
+| `KCLIP_MAX_KEYFRAMES` | `36` | Pass 1 抽帧张数上限（至少 1；非法值回退 36） |
+| `KCLIP_KEYFRAME_SHORT_SIDE` | `720` | 关键帧短边像素（低于 240 忽略） |
+| `KCLIP_FILTER_BGM` | `1`（开） | 是否剔除 Pass 2 判定为 `[BGM]` 的残余 BGM 幻听行 |
+| `KCLIP_DEFAULT_DEMUCS` | `0`（关） | 新建任务时人声分离的默认开关；请求体显式传 `demucs_enabled` 可覆盖 |
 | `KCLIP_YTDLP_EJS` | `1`（开） | yt-dlp 的 EJS（JS 挑战求解）开关；**与反爬无关**，反爬靠登录态 |
 
 ---
@@ -236,10 +245,11 @@ cd frontend && pnpm run build
 
 # 后端冒烟（全部走临时目录，不污染 data/）
 cd backend
-.venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities（含 cloud_llm 脱敏校验）
+.venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities（含 cloud_llm 脱敏校验 / demucs 默认开关）
 .venv/bin/python smoke_pipeline.py  # 八阶段状态机 + 成片渲染 + 剪裁闭环 + 日语场景
 .venv/bin/python smoke_translator.py # 百炼看图精翻离线自检（Mock 端点，不发网络请求）
 .venv/bin/python smoke_asr.py       # whisper 后处理纯函数（幻觉过滤 / 弹性断句 / 日语拼接）
+.venv/bin/python smoke_bailian_asr.py # 云端百炼 filetrans（本地 relay + mock 百炼）：句级保留 / 鬼畜清洗 / context 净化
 .venv/bin/python smoke_ass.py       # ASS 编译（纯中文单行 / 旧双语模式归一化）
 .venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
 .venv/bin/python smoke_downloader.py # 采集层登录态/反爬/退避重试自检（离线，不发网络请求）
@@ -255,7 +265,10 @@ cd backend
 
 - `mlx_whisper` 仅在 Apple Silicon 可用；转写跑在子进程，主服务进程不 import 它。
 - `demucs`（人声分离）是**可选**依赖，会拉入 PyTorch（约数 GB），仅在
-  `demucs_enabled=true` 且环境嘈杂时手动 `pip install demucs`。
+  `demucs_enabled=true` 且环境嘈杂时手动 `pip install demucs`。日韩重 BGM 综艺
+  （如 SNL）可用 `KCLIP_DEFAULT_DEMUCS=1` 让新建任务默认勾选，或在新建任务弹窗
+  里手动勾「人声分离」。片头垫音是 ASR 鬼畜幻听的主要来源，但 demucs 会明显拖慢
+  音频阶段，非重噪节目保持默认关闭。
 - 翻译依赖**云端百炼**：需要有效 API Key 与出网；`qwen3-vl-flash` 看片摘要阶段
   按抽帧数计费，5~8 分钟视频约 1 分钱。模型不支持图片输入时会自动降级为纯文本
   摘要，不会卡死流水线。

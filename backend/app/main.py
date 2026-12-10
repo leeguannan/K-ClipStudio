@@ -131,6 +131,7 @@ async def create_task(body: TaskCreate) -> TaskResponse:
         cookies_path=body.cookies_path,
         output_preset=body.output_preset,
         auto_pipeline=body.auto_pipeline,
+        # None = 未指定，交由服务端 KCLIP_DEFAULT_DEMUCS 决定（默认关闭）。
         demucs_enabled=body.demucs_enabled,
         glossary=body.glossary,
         pause_for_trim=body.pause_for_trim,

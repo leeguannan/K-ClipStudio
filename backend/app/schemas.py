@@ -296,8 +296,13 @@ class TaskCreate(BaseModel):
         default=False,
         description="True 则翻译后自动直出；False 在 AWAITING_REVIEW 暂停等待人工校对",
     )
-    demucs_enabled: bool = Field(
-        default=False, description="是否启用高噪环境下的 demucs 人声分离"
+    demucs_enabled: bool | None = Field(
+        default=None,
+        description=(
+            "是否启用高噪环境下的 demucs 人声分离。"
+            "留空（null）表示沿用服务端默认值 KCLIP_DEFAULT_DEMUCS（默认关闭）；"
+            "显式传 true/false 则覆盖该默认值。日韩重 BGM 综艺（如 SNL）建议开启。"
+        ),
     )
     pause_for_trim: bool = Field(
         default=True,

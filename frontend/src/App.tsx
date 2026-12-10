@@ -257,6 +257,12 @@ export default function App() {
     [capabilities],
   );
   const ttsConfigured = capabilities?.cloud_llm?.configured === true;
+  /**
+   * demucs 人声分离默认开关：由服务端 KCLIP_DEFAULT_DEMUCS 决定。
+   *
+   * `null` 表示 capabilities 还没取回，此时建任务会省略该字段，让服务端定。
+   */
+  const demucsDefault = capabilities?.demucs?.default_enabled ?? null;
 
   // ---- 编辑回调 ---------------------------------------------------------
 
@@ -676,6 +682,7 @@ export default function App() {
         onSubmit={handleCreateTask}
         voices={ttsVoices}
         ttsConfigured={ttsConfigured}
+        demucsDefault={demucsDefault}
       />
 
       <DeleteTaskDialog
