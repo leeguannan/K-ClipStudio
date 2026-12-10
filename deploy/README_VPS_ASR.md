@@ -265,6 +265,24 @@ KCLIP_ASR_TIMEOUT=600
 而 `ExecStartPre` 在命名空间建立之后才执行，救不了。改为
 `StateDirectory=kclip-asr-relay` 后由 systemd 自动建目录，问题消失。
 
+### 8.1 版本同步记录
+
+| 时间 | 动作 | 校验 |
+|---|---|---|
+| 2026-12-10 17:13 | 首次部署（commit `300656b`） | Mac + 141 双外部源实测全通 |
+| 2026-12-10 18:57 | 同步 keep-alive 请求体消费修复（commit `281fd9b`） | `sha256` 线上 = 仓库 `b5e3d0b3e3e9…`；公网复验 16 项全通；旧版备份 `vps_asr_relay.py.bak.20261210185724` |
+
+**keep-alive 缺陷（2026-12-10 修复）**：旧版 `_handle_upload()` 先鉴权后读
+body，未授权上传直接 401 返回、**不消费请求体**。HTTP/1.1 keep-alive 下，
+残留字节留在连接缓冲里，被下一条请求当成请求行解析，表现为
+`501 Unsupported method ('<残留字节>DELETE')`——客户端在同一连接上做完
+「未授权上传」再发任何请求都会踩到。
+
+修复：新增 `_content_length()` / `_drain_body()`，所有会提前返回的错误
+路径先读完请求体（超限与非法 `Content-Length` 则断开连接，不读巨量
+无用字节）。回归由 `backend/smoke_bailian_asr.py` 的「未授权删除返回 401」
+断言守住（同连接复用），并用旧版/新版对拍脚本验证过：旧版 501、新版 401。
+
 回滚：`systemctl disable --now kclip-asr-relay` +
 `ufw delete allow 8089/tcp` + `rm -rf /var/lib/kclip-asr-relay`。
 
