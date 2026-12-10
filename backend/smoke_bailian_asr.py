@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""云端 ASR（百炼 qwen3-asr-flash-filetrans + VPS 音频中转）离线烟雾测试。
+
+全离线：不连真实百炼、不连真实 VPS、不上传任何真实素材。
+起三个本地 HTTP 服务：
+
+1. **中转服务**（复用 ``deploy/vps_asr_relay.py`` 的真实实现）——
+   验证鉴权、UUID 直链、HEAD/GET/Range、路径穿越拦截、删除与 TTL 清理；
+2. **百炼 mock**——模拟 ``提交 → 轮询(RUNNING → SUCCEEDED) → 下载结果``；
+3. **失败模式 mock**——轮询直接 FAILED，用来验证「百炼失败时 VPS 临时文件
+   仍然被删除」与「异常文本不含密钥」。
+
+被测代码：``app.workers.asr.BailianFileTransASR`` / ``resolve_asr_engine`` /
+``app.orchestrator.build_source_prompt`` / ``Orchestrator._build_asr_prompt``。
+
+运行：``cd backend && .venv/bin/python smoke_bailian_asr.py``
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import struct
+import sys
+import threading
+import time
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+BACKEND_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BACKEND_DIR.parent
+sys.path.insert(0, str(BACKEND_DIR))
+sys.path.insert(0, str(REPO_ROOT / "deploy"))
+
+import httpx  # noqa: E402
+
+import vps_asr_relay  # noqa: E402
+from app.orchestrator import Orchestrator, build_source_prompt  # noqa: E402
+from app.schemas import TaskResponse, TaskStatus  # noqa: E402
+from app.workers import asr as asr_mod  # noqa: E402
+from app.workers.asr import (  # noqa: E402
+    ASR_ENGINE_BAILIAN,
+    ASR_ENGINE_MLX,
+    ASRError,
+    BailianFileTransASR,
+    resolve_asr_engine,
+)
+
+FAILED: list[str] = []
+RELAY_TOKEN = "relay-token-for-smoke-0123456789"
+API_KEY = "sk-smoke-bailian-key-DO-NOT-LEAK"
+
+
+def check(condition: bool, message: str) -> None:
+    """记录一条检查结果。"""
+    if condition:
+        print(f"ok   - {message}")
+    else:
+        print(f"FAIL - {message}")
+        FAILED.append(message)
+
+
+# ---- 中转服务 ---------------------------------------------------------------
+
+
+def start_relay(tmp_dir: Path, **overrides: Any) -> tuple[Any, vps_asr_relay.RelayConfig, str]:
+    """在回环地址上起一个中转服务，返回 ``(server, config, base_url)``。"""
+    params: dict[str, Any] = {
+        "host": "127.0.0.1",
+        "port": 0,
+        "token": RELAY_TOKEN,
+        "public_base_url": "",
+        "tmp_dir": str(tmp_dir),
+        "ttl_seconds": 1,
+        "cleanup_interval": 3600,
+        "max_bytes": 1024 * 1024,
+        "allowed_exts": ("mp3", "wav", "m4a"),
+    }
+    params.update(overrides)
+    config = vps_asr_relay.RelayConfig(**params)
+    config.tmp_dir.mkdir(parents=True, exist_ok=True)
+    server = vps_asr_relay.RelayServer(("127.0.0.1", 0), config)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    port = server.server_address[1]
+    return server, config, f"http://127.0.0.1:{port}"
+
+
+def stop_relay(server: Any) -> None:
+    server.shutdown()
+    server.server_close()
+
+
+# ---- 百炼 mock --------------------------------------------------------------
+
+
+TRANSCRIPT_PAYLOAD: dict[str, Any] = {
+    "transcripts": [
+        {
+            "channel_id": 0,
+            "content_duration_in_milliseconds": 8000,
+            "sentences": [
+                {
+                    "begin_time": 1000,
+                    "end_time": 3000,
+                    "text": "안녕하세요.",
+                    "words": [
+                        {"word": "안녕하세요", "begin_time": 1000, "end_time": 2800, "punctuation": "."},
+                        {"word": "반갑습니다", "begin_time": 2900, "end_time": 3000, "punctuation": "."},
+                    ],
+                },
+                {
+                    "begin_time": 4000,
+                    "end_time": 6000,
+                    "text": "こんにちは、世界。",
+                    "words": [
+                        {"word": "こんにちは", "begin_time": 4000, "end_time": 5000, "punctuation": "、"},
+                        {"word": "世界", "begin_time": 5100, "end_time": 5900, "punctuation": "。"},
+                    ],
+                },
+            ],
+        }
+    ]
+}
+
+
+class _MockBailianHandler(BaseHTTPRequestHandler):
+    """模拟百炼异步 ASR 接口。"""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: object) -> None:  # noqa: A003
+        return
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    @property
+    def state(self) -> dict[str, Any]:
+        return self.server.state  # type: ignore[attr-defined]
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            payload = {}
+        self.state["submit_payloads"].append(payload)
+        self.state["submit_headers"].append(dict(self.headers))
+        if self.state["mode"] == "reject_context":
+            # 第一次带 context 提交 → 400，逼客户端剥离 context 重试。
+            if "context" in (payload.get("input") or {}):
+                self._json(400, {"code": "InvalidParameter", "message": "context not supported"})
+                return
+        self.state["poll_count"] = 0
+        self._json(200, {"output": {"task_id": "task-smoke-1", "task_status": "PENDING"}})
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?")[0]
+        if path.startswith("/api/v1/tasks/"):
+            self.state["poll_count"] += 1
+            self.state["files_during_poll"] = sorted(
+                p.name for p in Path(self.state["relay_tmp_dir"]).glob("*")
+            )
+            if self.state["mode"] == "fail":
+                self._json(
+                    200,
+                    {
+                        "output": {
+                            "task_id": "task-smoke-1",
+                            "task_status": "FAILED",
+                            "message": (
+                                f"boom {self.state['relay_token']} {self.state['api_key']}"
+                            ),
+                        }
+                    },
+                )
+                return
+            if self.state["poll_count"] < 2:
+                self._json(
+                    200,
+                    {"output": {"task_id": "task-smoke-1", "task_status": "RUNNING"}},
+                )
+                return
+            base = f"http://127.0.0.1:{self.server.server_address[1]}"
+            self._json(
+                200,
+                {
+                    "output": {
+                        "task_id": "task-smoke-1",
+                        "task_status": "SUCCEEDED",
+                        "results": [{"transcription_url": f"{base}/result.json"}],
+                    }
+                },
+            )
+            return
+        if path == "/result.json":
+            body = json.dumps(TRANSCRIPT_PAYLOAD, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self._json(404, {"code": "NotFound"})
+
+
+def start_mock(
+    mode: str = "ok",
+    relay_tmp_dir: Path = Path("."),
+) -> tuple[Any, str, dict[str, Any]]:
+    """起一个百炼 mock，返回 ``(server, base_url, state)``。"""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockBailianHandler)
+    server.daemon_threads = True
+    state: dict[str, Any] = {
+        "mode": mode,
+        "poll_count": 0,
+        "submit_payloads": [],
+        "submit_headers": [],
+        "files_during_poll": [],
+        "relay_tmp_dir": str(relay_tmp_dir),
+        "relay_token": RELAY_TOKEN,
+        "api_key": API_KEY,
+    }
+    server.state = state  # type: ignore[attr-defined]
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    port = server.server_address[1]
+    return server, f"http://127.0.0.1:{port}", state
+
+
+def stop_mock(server: Any) -> None:
+    server.shutdown()
+    server.server_close()
+
+
+# ---- 辅助 -------------------------------------------------------------------
+
+
+def make_wav(path: Path, seconds: float = 1.0, rate: int = 16000) -> Path:
+    """生成一段 16kHz 单声道 WAV（假音频，只为喂给 ffmpeg 压缩）。"""
+    import math
+
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        count = int(rate * seconds)
+        frames = b"".join(
+            struct.pack("<h", int(9000 * math.sin(2 * math.pi * 440 * i / rate)))
+            for i in range(count)
+        )
+        wf.writeframes(frames)
+    return path
+
+
+class _LogCollector(logging.Handler):
+    """收集日志文本，用于验证密钥没有泄漏进日志。"""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.texts: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.texts.append(record.getMessage())
+        except Exception:  # noqa: BLE001 - 日志收集器不允许影响主流程
+            pass
+
+
+def run_async(coro: Any) -> Any:
+    """在新的事件循环里跑协程（脚本是同步入口）。"""
+    import asyncio
+
+    return asyncio.run(coro)
+
+
+def build_engine(relay_url: str, mock_base: str, tmp_dir: Path) -> BailianFileTransASR:
+    """构造被测的云端 ASR 引擎（临时目录落在测试 workdir）。"""
+    engine = BailianFileTransASR(
+        api_key=API_KEY,
+        relay_url=relay_url,
+        relay_token=RELAY_TOKEN,
+        base_url=f"{mock_base}/compatible-mode/v1",
+        timeout=30.0,
+    )
+    if not _ffmpeg_available():
+        # 无 ffmpeg 时用「直接复制字节」的假压缩，保证链路测试仍可离线跑。
+        async def _fake_compress(
+            self: BailianFileTransASR, wav_path: Path, out_path: Path, on_progress: Any = None
+        ) -> None:
+            out_path.write_bytes(Path(wav_path).read_bytes())
+
+        engine._compress_to_mp3 = _fake_compress.__get__(engine, BailianFileTransASR)  # type: ignore[assignment]
+    return engine
+
+
+def _ffmpeg_available() -> bool:
+    if shutil.which("ffmpeg"):
+        return True
+    for candidate in (
+        "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return True
+    return False
+
+
+# ---- 测试 1：中转服务自身 ----------------------------------------------------
+
+
+def test_relay_service(tmp_root: Path) -> None:
+    print("\n== 中转服务（deploy/vps_asr_relay.py）==")
+    relay_dir = tmp_root / "relay"
+    server, config, base = start_relay(relay_dir)
+    try:
+        data = b"ID3fake-mp3-payload-" + b"0123456789" * 8
+
+        # ① 未授权上传 → 401
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(
+                f"{base}/upload",
+                content=data,
+                headers={"X-File-Name": "a.mp3", "Content-Type": "audio/mpeg"},
+            )
+            check(resp.status_code == 401, f"未授权上传返回 401（实际 {resp.status_code}）")
+
+            # ① 未授权删除 → 401
+            resp = client.request(
+                "DELETE",
+                f"{base}/files/{'0' * 32}.mp3",
+            )
+            check(resp.status_code == 401, f"未授权删除返回 401（实际 {resp.status_code}）")
+
+            # ② 授权上传 → 合法 UUID 直链
+            resp = client.post(
+                f"{base}/upload",
+                content=data,
+                headers={
+                    "Authorization": f"Bearer {RELAY_TOKEN}",
+                    "X-File-Name": "a.mp3",
+                    "Content-Type": "audio/mpeg",
+                },
+            )
+            check(resp.status_code == 200, f"授权上传返回 200（实际 {resp.status_code}）")
+            payload = resp.json()
+            file_id = str(payload.get("file_id") or "")
+            url = str(payload.get("url") or "")
+            check(
+                bool(re.match(r"^[a-f0-9]{32}\.mp3$", file_id)),
+                f"file_id 是 32 位 hex UUID（实际 {file_id!r}）",
+            )
+            check(
+                url == f"{base}/files/{file_id}",
+                f"直链指向本机回环地址（实际 {url!r}）",
+            )
+
+            # ② 扩展名白名单 → 415
+            resp = client.post(
+                f"{base}/upload",
+                content=b"hello",
+                headers={
+                    "Authorization": f"Bearer {RELAY_TOKEN}",
+                    "X-File-Name": "a.txt",
+                    "Content-Type": "text/plain",
+                },
+            )
+            check(resp.status_code == 415, f"非音频扩展名返回 415（实际 {resp.status_code}）")
+
+            # ③ HEAD → 200 + Content-Type/Length/Accept-Ranges
+            resp = client.head(f"{base}/files/{file_id}")
+            check(resp.status_code == 200, f"HEAD 返回 200（实际 {resp.status_code}）")
+            check(
+                resp.headers.get("content-type") == "audio/mpeg",
+                f"HEAD Content-Type 正确（实际 {resp.headers.get('content-type')!r}）",
+            )
+            check(
+                resp.headers.get("content-length") == str(len(data)),
+                f"HEAD Content-Length 正确（实际 {resp.headers.get('content-length')!r}）",
+            )
+            check(
+                resp.headers.get("accept-ranges") == "bytes",
+                "HEAD 声明 Accept-Ranges: bytes",
+            )
+
+            # ③ GET → 200 且字节一致
+            resp = client.get(f"{base}/files/{file_id}")
+            check(resp.status_code == 200, f"GET 返回 200（实际 {resp.status_code}）")
+            check(resp.content == data, "GET 返回的字节与上传内容完全一致")
+
+            # ③ Range → 206 且字节正确
+            resp = client.get(f"{base}/files/{file_id}", headers={"Range": "bytes=0-9"})
+            check(resp.status_code == 206, f"Range 请求返回 206（实际 {resp.status_code}）")
+            check(resp.content == data[:10], "Range 返回的 10 字节与原文件一致")
+            check(
+                resp.headers.get("content-range") == f"bytes 0-9/{len(data)}",
+                f"Content-Range 正确（实际 {resp.headers.get('content-range')!r}）",
+            )
+
+            # ④ 路径穿越拦截
+            resp = client.get(f"{base}/files/..%2F..%2Fetc%2Fpasswd")
+            check(resp.status_code == 404, f"路径穿越被拦截（实际 {resp.status_code}）")
+            resp = client.get(f"{base}/files/{'a' * 32}.txt")
+            check(resp.status_code == 404, f"非法 file_id 格式被拦截（实际 {resp.status_code}）")
+            resp = client.request(
+                "DELETE",
+                f"{base}/files/..%2F..%2Fetc%2Fpasswd",
+                headers={"Authorization": f"Bearer {RELAY_TOKEN}"},
+            )
+            check(resp.status_code in (400, 404), f"穿越删除被拦截（实际 {resp.status_code}）")
+            check(
+                not (relay_dir.parent / "etc").exists(),
+                "穿越请求没有在临时目录外创建任何文件",
+            )
+
+            # ⑤ DELETE 立即生效
+            resp = client.request(
+                "DELETE",
+                f"{base}/files/{file_id}",
+                headers={"Authorization": f"Bearer {RELAY_TOKEN}"},
+            )
+            check(resp.status_code == 200, f"授权删除返回 200（实际 {resp.status_code}）")
+            resp = client.get(f"{base}/files/{file_id}")
+            check(resp.status_code == 404, f"删除后立即不可访问（实际 {resp.status_code}）")
+            resp = client.request(
+                "DELETE",
+                f"{base}/files/{file_id}",
+                headers={"Authorization": f"Bearer {RELAY_TOKEN}"},
+            )
+            check(resp.status_code == 404, f"重复删除返回 404（实际 {resp.status_code}）")
+
+            # ⑤ TTL 清理：把 mtime 调旧后由清理器扫掉
+            resp = client.post(
+                f"{base}/upload",
+                content=data,
+                headers={
+                    "Authorization": f"Bearer {RELAY_TOKEN}",
+                    "X-File-Name": "b.mp3",
+                    "Content-Type": "audio/mpeg",
+                },
+            )
+            stale_id = str(resp.json().get("file_id"))
+            stale_path = relay_dir / stale_id
+            check(stale_path.is_file(), "待清理文件已落盘")
+            old = time.time() - 3600
+            os.utime(stale_path, (old, old))
+            cleaner = vps_asr_relay.Cleaner(config)
+            removed = cleaner.sweep()
+            check(removed >= 1, f"TTL 清理删除了过期文件（删除 {removed} 个）")
+            check(not stale_path.exists(), "过期文件已从磁盘移除")
+    finally:
+        stop_relay(server)
+
+
+def test_relay_size_limit(tmp_root: Path) -> None:
+    print("\n== 中转服务体积上限 ==")
+    relay_dir = tmp_root / "relay_small"
+    server, _config, base = start_relay(relay_dir, max_bytes=32)
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(
+                f"{base}/upload",
+                content=b"x" * 128,
+                headers={
+                    "Authorization": f"Bearer {RELAY_TOKEN}",
+                    "X-File-Name": "big.mp3",
+                    "Content-Type": "audio/mpeg",
+                },
+            )
+            check(resp.status_code == 413, f"超限上传返回 413（实际 {resp.status_code}）")
+    finally:
+        stop_relay(server)
+
+
+# ---- 测试 2：云端转写链路（百炼 mock） --------------------------------------
+
+
+def test_bailian_transcription(tmp_root: Path) -> None:
+    print("\n== 云端转写链路（百炼 mock）==")
+    workdir = tmp_root / "work"
+    workdir.mkdir(parents=True, exist_ok=True)
+    relay_dir = tmp_root / "relay2"
+    relay_server, _config, relay_base = start_relay(relay_dir)
+    mock_server, mock_base, state = start_mock("ok", relay_dir)
+    collector = _LogCollector()
+    asr_logger = logging.getLogger("app.workers.asr")
+    asr_logger.addHandler(collector)
+    asr_logger.setLevel(logging.DEBUG)
+    old_poll = asr_mod.BAILIAN_POLL_INTERVAL
+    asr_mod.BAILIAN_POLL_INTERVAL = 0.05
+    try:
+        wav_path = make_wav(workdir / "asr_input.wav")
+        engine = build_engine(relay_base, mock_base, workdir)
+        items = run_async(
+            engine.transcribe_audio(
+                wav_path,
+                workdir,
+                context="节目背景：SNL KOREA；专有词汇：쿠팡",
+                language="ko",
+            )
+        )
+
+        check(len(items) >= 2, f"产出了字幕（{len(items)} 条）")
+        check(
+            [it.id for it in items] == list(range(len(items))),
+            "字幕 id 从 0 连续递增",
+        )
+        check(
+            all(it.end >= it.start for it in items),
+            "每条字幕的 end 不早于 start",
+        )
+        check(
+            all(isinstance(it.start, float) and isinstance(it.end, float) for it in items),
+            "起止时间是秒级浮点数",
+        )
+        first = items[0]
+        check(
+            abs(first.start - 1.0) < 1e-6 and abs(first.end - 3.0) < 1e-6,
+            f"毫秒时间戳已换算为秒（实际 {first.start}~{first.end}）",
+        )
+        joined = " ".join(it.ko for it in items)
+        check("안녕하세요" in joined, "韩语原文保留")
+        check("こんにちは" in joined, "日语原文保留")
+        check("." in joined, "英文句点标点保留")
+        check("。" in joined, "日文句号标点保留")
+        check(all(it.zh == "" for it in items), "云端转写产出的是原文字幕（zh 为空）")
+
+        # 提交载荷与轮询过程
+        submit = state["submit_payloads"][0]
+        check(
+            submit.get("model") == "qwen3-asr-flash-filetrans",
+            f"提交模型正确（实际 {submit.get('model')!r}）",
+        )
+        check(
+            bool((submit.get("input") or {}).get("file_url")),
+            "提交体带 file_url 直链",
+        )
+        params = submit.get("parameters") or {}
+        check(params.get("language") == "ko", f"ko 语种已透传（实际 {params.get('language')!r}）")
+        check(params.get("enable_words") is True, "enable_words=True 已透传")
+        check(params.get("enable_itn") is False, "enable_itn=False 已透传")
+        check(params.get("channel_id") == [0], "channel_id=[0] 已透传")
+        check(
+            (submit.get("input") or {}).get("context") == "节目背景：SNL KOREA；专有词汇：쿠팡",
+            "背景提示已放进 input.context",
+        )
+        headers = state["submit_headers"][0]
+        lowered = {k.lower(): v for k, v in headers.items()}
+        check(
+            lowered.get("x-dashscope-async") == "enable",
+            "提交头带 X-DashScope-Async: enable",
+        )
+        check(
+            lowered.get("authorization") == f"Bearer {API_KEY}",
+            "提交头带 Bearer API Key",
+        )
+        check(state["poll_count"] >= 2, f"轮询经历了 RUNNING→SUCCEEDED（轮询 {state['poll_count']} 次）")
+        check(
+            len(state["files_during_poll"]) == 1,
+            "轮询期间 VPS 上的临时音频确实存在",
+        )
+        check(
+            list(relay_dir.glob("*.mp3")) == [],
+            "转写结束后 VPS 临时文件已被删除",
+        )
+        check(
+            not (workdir / "asr_upload.mp3").exists(),
+            "本地临时 MP3 已被删除",
+        )
+    finally:
+        asr_mod.BAILIAN_POLL_INTERVAL = old_poll
+        asr_logger.removeHandler(collector)
+        stop_mock(mock_server)
+        stop_relay(relay_server)
+
+
+def test_bailian_failure_still_deletes(tmp_root: Path) -> None:
+    print("\n== 百炼失败时的清理与脱敏 ==")
+    workdir = tmp_root / "work_fail"
+    workdir.mkdir(parents=True, exist_ok=True)
+    relay_dir = tmp_root / "relay3"
+    relay_server, _config, relay_base = start_relay(relay_dir)
+    mock_server, mock_base, _state = start_mock("fail", relay_dir)
+    collector = _LogCollector()
+    asr_logger = logging.getLogger("app.workers.asr")
+    asr_logger.addHandler(collector)
+    asr_logger.setLevel(logging.DEBUG)
+    old_poll = asr_mod.BAILIAN_POLL_INTERVAL
+    asr_mod.BAILIAN_POLL_INTERVAL = 0.05
+    raised: Exception | None = None
+    try:
+        wav_path = make_wav(workdir / "asr_input.wav")
+        engine = build_engine(relay_base, mock_base, workdir)
+        try:
+            run_async(engine.transcribe_audio(wav_path, workdir, language="ja"))
+        except ASRError as exc:
+            raised = exc
+        check(raised is not None, "百炼 FAILED 时抛出 ASRError")
+        message = str(raised) if raised else ""
+        check(RELAY_TOKEN not in message, "异常文本不含中转 Token")
+        check(API_KEY not in message, "异常文本不含百炼 API Key")
+        check("***" in message, "密钥已被替换为 ***")
+        check(
+            list(relay_dir.glob("*")) == [],
+            "百炼失败后 VPS 临时文件仍被删除",
+        )
+        check(
+            not (workdir / "asr_upload.mp3").exists(),
+            "百炼失败后本地临时 MP3 仍被删除",
+        )
+        logs = "\n".join(collector.texts)
+        check(RELAY_TOKEN not in logs, "日志不含中转 Token")
+        check(API_KEY not in logs, "日志不含百炼 API Key")
+    finally:
+        asr_mod.BAILIAN_POLL_INTERVAL = old_poll
+        asr_logger.removeHandler(collector)
+        stop_mock(mock_server)
+        stop_relay(relay_server)
+
+
+def test_context_fallback(tmp_root: Path) -> None:
+    print("\n== 百炼拒绝 context 时的剥离重试 ==")
+    workdir = tmp_root / "work_ctx"
+    workdir.mkdir(parents=True, exist_ok=True)
+    relay_dir = tmp_root / "relay4"
+    relay_server, _config, relay_base = start_relay(relay_dir)
+    mock_server, mock_base, state = start_mock("reject_context", relay_dir)
+    old_poll = asr_mod.BAILIAN_POLL_INTERVAL
+    asr_mod.BAILIAN_POLL_INTERVAL = 0.05
+    try:
+        wav_path = make_wav(workdir / "asr_input.wav")
+        engine = build_engine(relay_base, mock_base, workdir)
+        items = run_async(
+            engine.transcribe_audio(wav_path, workdir, context="节目背景：测试", language="ko")
+        )
+        check(len(items) >= 1, "剥离 context 后重试仍能产出字幕")
+        check(
+            len(state["submit_payloads"]) >= 2,
+            f"context 被拒后重新提交了一次（共 {len(state['submit_payloads'])} 次提交）",
+        )
+        last = state["submit_payloads"][-1]
+        check(
+            "context" not in (last.get("input") or {}),
+            "重试时已剥离 context 字段",
+        )
+    finally:
+        asr_mod.BAILIAN_POLL_INTERVAL = old_poll
+        stop_mock(mock_server)
+        stop_relay(relay_server)
+
+
+# ---- 测试 3：引擎路由与提示词净化 -------------------------------------------
+
+
+def test_engine_routing() -> None:
+    print("\n== 引擎路由（resolve_asr_engine）==")
+    check(
+        resolve_asr_engine({"KCLIP_ASR_ENGINE": "auto"}) == ASR_ENGINE_MLX,
+        "auto 且缺配置时回退 mlx-whisper",
+    )
+    check(
+        resolve_asr_engine(
+            {
+                "KCLIP_ASR_ENGINE": "auto",
+                "DASHSCOPE_API_KEY": API_KEY,
+                "KCLIP_ASR_RELAY_URL": "http://1.2.3.4:8089",
+            }
+        )
+        == ASR_ENGINE_BAILIAN,
+        "auto 且配置齐全时选用百炼 filetrans",
+    )
+    check(
+        resolve_asr_engine({"KCLIP_ASR_ENGINE": "mlx_whisper", "DASHSCOPE_API_KEY": API_KEY})
+        == ASR_ENGINE_MLX,
+        "显式 mlx_whisper 时强制本地引擎",
+    )
+    error: Exception | None = None
+    try:
+        resolve_asr_engine({"KCLIP_ASR_ENGINE": "bailian_filetrans"})
+    except ASRError as exc:
+        error = exc
+    check(error is not None, "显式云端但缺配置时抛出 ASRError")
+    text = str(error) if error else ""
+    check("DASHSCOPE_API_KEY" in text, "报错文本点名缺失的 Key 变量")
+    check("KCLIP_ASR_RELAY_URL" in text, "报错文本点名缺失的中转地址变量")
+
+
+def test_prompt_sanitization(tmp_root: Path) -> None:
+    print("\n== 提示词净化（英文前缀不再透传给 mlx-whisper）==")
+    prompt = build_source_prompt(
+        "SNL KOREA Coupang Play",
+        "youtube @snlkorea",
+        {"쿠팡": "coupang", "Coupang Play": "coupang"},
+    )
+    check("SNL" not in prompt, "纯英文标题片段未进入提示词")
+    check("Coupang" not in prompt, "纯英文术语未进入提示词")
+    check("youtube" not in prompt, "纯英文频道名未进入提示词")
+    check("쿠팡" in prompt, "韩语术语保留")
+    check(
+        prompt == build_source_prompt(
+            "SNL KOREA Coupang Play",
+            "youtube @snlkorea",
+            {"쿠팡": "coupang", "Coupang Play": "coupang"},
+        ),
+        "提示词构建是确定性的",
+    )
+    check(
+        build_source_prompt("SNL KOREA Coupang Play", "youtube", {}) == "",
+        "标题与频道全英文时提示词为空（正确降级）",
+    )
+    check(
+        "서울" in build_source_prompt("서울에서 만난 사람들", "", {}),
+        "韩文标题片段被保留",
+    )
+    check(
+        "東京" in build_source_prompt("東京スカイツリー", "", {}),
+        "日文汉字标题片段被保留",
+    )
+    check(
+        "한국" in build_source_prompt("한국.co.kr", "", {}),
+        "混合标题只保留源语种片段",
+    )
+
+    # 编排层：_build_asr_prompt 同样不得透传英文
+    workdir = tmp_root / "meta"
+    workdir.mkdir(parents=True, exist_ok=True)
+    (workdir / "video_meta.json").write_text(
+        json.dumps({"channel": "youtube @snlkorea"}, ensure_ascii=False), encoding="utf-8"
+    )
+    orchestrator = Orchestrator(
+        db=None,  # type: ignore[arg-type]
+        downloader=None,  # type: ignore[arg-type]
+        workspace_root=tmp_root,
+    )
+    task = TaskResponse(
+        id="task-1",
+        source_url="https://example.com/watch?v=1",
+        status=TaskStatus.TRANSCRIBING,
+        title="SNL KOREA Coupang Play",
+        glossary={"쿠팡": "coupang", "Coupang": "coupang"},
+        source_language="ko",
+    )
+    prompt2 = orchestrator._build_asr_prompt(task, workdir)
+    check("SNL" not in prompt2 and "youtube" not in prompt2, "编排层提示词已滤掉英文")
+    check("쿠팡" in prompt2, "编排层提示词保留韩语术语")
+
+    context = orchestrator._build_asr_context(task, workdir)
+    check("节目背景：" in context, "百炼 context 使用中文说明句式")
+    check("专有词汇：" in context, "百炼 context 含专有词汇段")
+    check("SNL KOREA Coupang Play" in context, "百炼 context 保留完整标题（云端是阅读理解而非前缀）")
+
+
+# ---- 入口 -------------------------------------------------------------------
+
+
+def main() -> int:
+    import tempfile
+
+    print("=== 云端 ASR（百炼 filetrans + VPS 中转）烟雾测试 ===")
+    with tempfile.TemporaryDirectory(prefix="kclip_bailian_smoke_") as tmp:
+        tmp_root = Path(tmp)
+        test_relay_service(tmp_root)
+        test_relay_size_limit(tmp_root)
+        test_bailian_transcription(tmp_root)
+        test_bailian_failure_still_deletes(tmp_root)
+        test_context_fallback(tmp_root)
+        test_engine_routing()
+        test_prompt_sanitization(tmp_root)
+
+    print()
+    if FAILED:
+        print(f"FAILED: {len(FAILED)}")
+        for item in FAILED:
+            print(f"  - {item}")
+        return 1
+    print("PASSED: 全部检查通过")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

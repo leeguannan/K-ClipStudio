@@ -53,10 +53,16 @@ DEFAULT_CONTEXT_SIZE = 5
 DEFAULT_LOOKAHEAD_SIZE = 3
 DEFAULT_TIMEOUT = 120.0
 
-# 关键帧抽取参数：至多 20 张，短边 360px，JPEG 质量 6。
+# 关键帧抽取参数：至多 20 张，短边 720px，JPEG 质量 4。
+#
+# 短边从 360 提升到 720、JPEG 质量从 6 收紧到 4，是为让视觉模型看清日韩
+# 综艺画面里的小字花字与人物名条——360px 下这些文字基本糊成一团，模型只能
+# 猜，猜错就直接污染译文。短边可用 ``KCLIP_KEYFRAME_SHORT_SIDE`` 覆盖。
 MAX_KEYFRAMES = 20
 MIN_KEYFRAMES = 6
-KEYFRAME_SHORT_SIDE = 360
+KEYFRAME_SHORT_SIDE = 720
+KEYFRAME_SHORT_SIDE_ENV = "KCLIP_KEYFRAME_SHORT_SIDE"
+KEYFRAME_JPEG_QUALITY = 4
 KEYFRAME_DIR_NAME = "_keyframes"
 
 # Pass 1 结束时的阶段进度占比，其余留给 Pass 2 的批译。
@@ -431,11 +437,12 @@ class SubtitleTranslator:
         shutil.rmtree(keyframe_dir, ignore_errors=True)
         keyframe_dir.mkdir(parents=True, exist_ok=True)
 
-        # fps 滤镜按 count/duration 均匀采样；scale 表达式把「短边」压到 360px。
+        # fps 滤镜按 count/duration 均匀采样；scale 表达式把「短边」压到目标像素。
+        short_side = self._keyframe_short_side()
         vf = (
             f"fps={count}/{eff_duration:.6f},"
-            f"scale='if(gt(iw,ih),-2,{KEYFRAME_SHORT_SIDE})':"
-            f"'if(gt(iw,ih),{KEYFRAME_SHORT_SIDE},-2)'"
+            f"scale='if(gt(iw,ih),-2,{short_side})':"
+            f"'if(gt(iw,ih),{short_side},-2)'"
         )
         cmd = [
             ffmpeg,
@@ -445,7 +452,7 @@ class SubtitleTranslator:
             "-vf",
             vf,
             "-q:v",
-            "6",
+            str(KEYFRAME_JPEG_QUALITY),
             "-f",
             "image2",
             str(keyframe_dir / "frame_%02d.jpg"),
@@ -866,6 +873,23 @@ class SubtitleTranslator:
             if Path(candidate).is_file() and os.access(candidate, os.X_OK):
                 return candidate
         return shutil.which("ffmpeg")
+
+    @staticmethod
+    def _keyframe_short_side() -> int:
+        """关键帧短边像素，可用 ``KCLIP_KEYFRAME_SHORT_SIDE`` 覆盖。
+
+        默认 720：日韩综艺画面的小字花字与人物名条在 360px 下基本不可辨，
+        视觉模型只能猜，猜错即污染译文。
+        """
+        raw = os.environ.get(KEYFRAME_SHORT_SIDE_ENV, "").strip()
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                value = 0
+            if value >= 240:
+                return value
+        return KEYFRAME_SHORT_SIDE
 
     def _scrub(self, text: str) -> str:
         """把可能出现在异常文本中的 API Key 抹掉。"""

@@ -34,10 +34,12 @@ import os
 import re
 import shutil
 import sys
+import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
+from urllib.parse import urlparse
 
 from ..schemas import SubtitleItem
 
@@ -56,6 +58,29 @@ DEFAULT_LANGUAGE = "ko"
 LANGUAGE_AUTO = "auto"
 # 支持的原片语种白名单。
 SUPPORTED_LANGUAGES = ("ko", "ja", LANGUAGE_AUTO)
+
+# ---- ASR 引擎路由（v3.1：云端高精度 + 本地回退）--------------------------
+
+# 引擎标识：auto=按环境变量自动选；bailian_filetrans=百炼云端长音频；
+# mlx_whisper=本地子进程转写（既有行为，始终保留为回退）。
+ASR_ENGINE_AUTO = "auto"
+ASR_ENGINE_BAILIAN = "bailian_filetrans"
+ASR_ENGINE_MLX = "mlx_whisper"
+ASR_ENGINE_CHOICES = (ASR_ENGINE_AUTO, ASR_ENGINE_BAILIAN, ASR_ENGINE_MLX)
+
+# 百炼云端 ASR 默认模型（异步长音频接口）。
+DEFAULT_BAILIAN_ASR_MODEL = "qwen3-asr-flash-filetrans"
+# 云端 ASR 默认超时（秒）：长音频转写 + 百炼排队，给足余量。
+DEFAULT_ASR_TIMEOUT = 600.0
+# 百炼默认 base_url（与 translator / tts 保持同一套「取 origin」规则）。
+DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# 百炼异步 ASR 的两个端点（相对 origin 拼接）。
+BAILIAN_ASR_TRANSCRIPTION_PATH = "/api/v1/services/audio/asr/transcription"
+BAILIAN_ASR_TASK_PATH = "/api/v1/tasks/{task_id}"
+# 异步任务轮询间隔（秒）。
+BAILIAN_POLL_INTERVAL = 2.5
+# 上传到中转服务前的本地临时 MP3 文件名（落在任务 workdir 内）。
+_ASR_UPLOAD_MP3_NAME = "asr_upload.mp3"
 
 # 单条字幕目标上限（规范硬性要求“尽量不超过 3.5 秒”）。
 MAX_SEGMENT_SECONDS = 3.5
@@ -93,6 +118,10 @@ _SOURCE_TEXT_RE = re.compile(
 )
 # 日文假名（平假名 / 片假名），用于判定片段是否按日文规则紧凑拼接。
 _KANA_RE = re.compile("[぀-ゟ゠-ヿ]")
+# 源语种文字的**公开**入口：韩文谚文 + 日文假名 + 汉字。
+# orchestrator 侧用它把 ``initial_prompt`` 里的纯英文频道/标题片段过滤掉
+# （英文前缀会毒害 mlx-whisper 的自回归先验，诱发拉丁字母幻觉）。
+SOURCE_SCRIPT_RE = _SOURCE_TEXT_RE
 # 句末标点，用于判断词是否给句子收了尾。
 _SENTENCE_END_CHARS = ".?!…。？！"
 # 判断语流是否连贯的词间间隔上限（秒）。
@@ -213,6 +242,15 @@ class AudioProcessor:
             + "。修复: brew install ffmpeg（需要字幕滤镜可装 ffmpeg-full），"
             "或在构造 AudioProcessor 时显式传入 ffmpeg_bin 绝对路径。"
         )
+
+    def resolve_ffmpeg(self) -> str:
+        """公开入口：返回可用的 ffmpeg 可执行路径（找不到时抛 ASRError）。
+
+        与 :meth:`_resolve_ffmpeg` 同源，差别仅在于可见性——云端 ASR 引擎
+        需要复用同一套 ffmpeg 路径解析规则，避免「压缩用的 ffmpeg」与
+        「渲染用的 ffmpeg」不是同一个二进制。
+        """
+        return self._resolve_ffmpeg()
 
     async def extract_wav(
         self,
@@ -527,6 +565,584 @@ class KoreanASR:
             return json.loads(out_json.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise ASRError(f"转写结果 JSON 无法解析: {exc}") from exc
+
+
+# ---- ASR 引擎路由 --------------------------------------------------------
+
+
+def resolve_asr_engine(env: Mapping[str, str] | None = None) -> str:
+    """按环境变量决定本次使用哪个 ASR 引擎。
+
+    规则（与产品约定一致）：
+
+    - ``KCLIP_ASR_ENGINE=mlx_whisper``：强制本地子进程转写；
+    - ``KCLIP_ASR_ENGINE=bailian_filetrans``：强制云端百炼长音频转写，
+      **缺 Key 或缺中转地址直接抛 ASRError**（明确指引，不静默降级——
+      显式指定却跑不到用户要的引擎，是最糟糕的失败方式）；
+    - ``KCLIP_ASR_ENGINE=auto``（默认）：``DASHSCOPE_API_KEY`` 与
+      ``KCLIP_ASR_RELAY_URL`` 都非空才走云端，否则回退本地 mlx-whisper。
+
+    未知取值一律按 ``auto`` 处理。
+    """
+    source: Mapping[str, str] = env if env is not None else os.environ
+    raw = (source.get("KCLIP_ASR_ENGINE") or ASR_ENGINE_AUTO).strip().lower()
+    api_key = (
+        source.get("DASHSCOPE_API_KEY") or source.get("KCLIP_LLM_API_KEY") or ""
+    ).strip()
+    relay_url = (source.get("KCLIP_ASR_RELAY_URL") or "").strip()
+
+    if raw == ASR_ENGINE_MLX:
+        return ASR_ENGINE_MLX
+    if raw == ASR_ENGINE_BAILIAN:
+        missing: list[str] = []
+        if not api_key:
+            missing.append("DASHSCOPE_API_KEY")
+        if not relay_url:
+            missing.append("KCLIP_ASR_RELAY_URL")
+        if missing:
+            raise ASRError(
+                "已指定 KCLIP_ASR_ENGINE=bailian_filetrans，但缺少: "
+                + "、".join(missing)
+                + "。请在根目录 .env 中补齐（百炼 Key 见 DASHSCOPE_API_KEY，"
+                "中转服务地址形如 http://<VPS_IP>:8089），"
+                "或改用 KCLIP_ASR_ENGINE=mlx_whisper 走本地转写。"
+            )
+        return ASR_ENGINE_BAILIAN
+
+    if api_key and relay_url:
+        return ASR_ENGINE_BAILIAN
+    return ASR_ENGINE_MLX
+
+
+def derive_asr_transcription_url(base_url: str) -> str:
+    """从百炼 base_url 推导异步 ASR 提交端点。
+
+    ``https://dashscope.aliyuncs.com/compatible-mode/v1`` →
+    ``https://dashscope.aliyuncs.com/api/v1/services/audio/asr/transcription``。
+    规则与 :func:`app.workers.tts.derive_tts_url` 完全一致（只取 scheme+netloc）。
+    """
+    return f"{_asr_origin(base_url)}{BAILIAN_ASR_TRANSCRIPTION_PATH}"
+
+
+def derive_asr_task_url(base_url: str) -> str:
+    """从百炼 base_url 推导异步任务轮询端点模板（含 ``{task_id}`` 占位）。"""
+    return f"{_asr_origin(base_url)}{BAILIAN_ASR_TASK_PATH}"
+
+
+def _asr_origin(base_url: str) -> str:
+    """取 base_url 的 ``scheme://netloc`` 部分。"""
+    raw = (base_url or "").strip().rstrip("/")
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else ""
+    if not origin:
+        parsed = urlparse(DEFAULT_BASE_URL)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+    return origin
+
+
+class BailianFileTransASR:
+    """云端高精度 ASR：百炼 ``qwen3-asr-flash-filetrans`` + VPS 临时音频中转。
+
+    为什么需要 VPS 中转：百炼的长音频 ASR 是**异步**接口，提交任务必须给
+    一个公网可下载的 ``file_url``，由百炼服务器主动来拉。本机（Mac）没有稳定
+    公网入口，于是先把压缩后的 MP3 传到一台有公网 IP 的 VPS 换取一次性直链，
+    转写结束后立刻删除。
+
+    铁律：
+
+    1. **绝对清理**：无论百炼成功、超时还是抛异常，``finally`` 里必定调用
+       中转服务的 ``DELETE /files/<file_id>``，并删除本地临时 MP3；
+    2. **脱敏**：所有日志与异常文本中的 API Key / 中转 Token 一律替换为 ``***``；
+    3. **本地回退**：本引擎不可用时，调用方（编排层）按
+       :func:`resolve_asr_engine` 的规则回退到 mlx-whisper。
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        relay_url: str | None = None,
+        relay_token: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        asr_url: str | None = None,
+        timeout: float | None = None,
+        ffmpeg_bin: str = "ffmpeg",
+    ) -> None:
+        self.api_key = (
+            api_key
+            or os.environ.get("DASHSCOPE_API_KEY")
+            or os.environ.get("KCLIP_LLM_API_KEY")
+            or ""
+        ).strip()
+        self.relay_url = (
+            relay_url or os.environ.get("KCLIP_ASR_RELAY_URL") or ""
+        ).strip().rstrip("/")
+        self.relay_token = (
+            relay_token or os.environ.get("KCLIP_ASR_RELAY_TOKEN") or ""
+        ).strip()
+        self.model = (
+            os.environ.get("KCLIP_ASR_BAILIAN_MODEL") or model
+            or DEFAULT_BAILIAN_ASR_MODEL
+        ).strip() or DEFAULT_BAILIAN_ASR_MODEL
+        self.base_url = (
+            base_url
+            or os.environ.get("DASHSCOPE_BASE_URL")
+            or os.environ.get("KCLIP_LLM_BASE_URL")
+            or DEFAULT_BASE_URL
+        ).strip().rstrip("/")
+        explicit_url = (asr_url or os.environ.get("DASHSCOPE_ASR_URL") or "").strip()
+        self.transcription_url = explicit_url or derive_asr_transcription_url(self.base_url)
+        self.task_url_template = derive_asr_task_url(self.base_url)
+        if timeout is not None:
+            self.timeout = float(timeout)
+        else:
+            self.timeout = _float_env("KCLIP_ASR_TIMEOUT", DEFAULT_ASR_TIMEOUT)
+        self.audio = AudioProcessor(ffmpeg_bin=ffmpeg_bin)
+
+    # ---- 对外能力 ---------------------------------------------------------
+
+    def is_configured(self) -> bool:
+        """是否具备调用云端 ASR 的最低条件（Key + 中转地址 + Token）。"""
+        return bool(self.api_key and self.relay_url and self.relay_token)
+
+    async def transcribe_audio(
+        self,
+        wav_path: Path,
+        workdir: Path,
+        on_progress: ProgressHook | None = None,
+        context: str | None = None,
+        language: str | None = None,
+    ) -> list[SubtitleItem]:
+        """对 16kHz WAV 走云端高精度转写，返回 ``zh=""`` 的原文字幕列表。
+
+        ``context`` 是可选的节目背景提示（仅在语言为 ko/ja 且非空时透传给
+        百炼的 ``input.context``）；``language`` 指定原片语种（``ko`` / ``ja`` /
+        ``auto``），``auto`` 时**不传** language 参数让模型自行判定。
+        """
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        wav_path = Path(wav_path)
+        if not wav_path.is_file():
+            raise ASRError(f"待转写的音频不存在: {wav_path}")
+        effective_language = self._resolve_language(language)
+
+        upload_mp3 = workdir / _ASR_UPLOAD_MP3_NAME
+        file_id: str | None = None
+        try:
+            await self._compress_to_mp3(wav_path, upload_mp3, on_progress)
+            file_id, remote_url = await self._upload_to_relay(upload_mp3, on_progress)
+            raw = await self._transcribe_remote(
+                remote_url, effective_language, context, on_progress
+            )
+            items = build_subtitles(raw, language=effective_language)
+            if on_progress:
+                on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
+            logger.info("云端转写完成（语种 %s）: %d 条字幕", effective_language, len(items))
+            return items
+        finally:
+            # 铁律：无论成功 / 超时 / 异常，VPS 临时文件与本地临时 MP3 必须删除。
+            if file_id:
+                await self._delete_relay_file(file_id)
+            upload_mp3.unlink(missing_ok=True)
+
+    # ---- 内部步骤 ---------------------------------------------------------
+
+    @staticmethod
+    def _resolve_language(language: str | None) -> str:
+        """非白名单语种（空串 / 拼错）一律回落到 ``ko``。"""
+        candidate = (language or DEFAULT_LANGUAGE).strip().lower()
+        return candidate if candidate in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE
+
+    def _scrub(self, text: str) -> str:
+        """脱敏：把 API Key 与中转 Token 的明文替换为 ``***``（日志与异常共用）。"""
+        out = text or ""
+        for secret in (self.api_key, self.relay_token):
+            if secret:
+                out = out.replace(secret, "***")
+        return out
+
+    async def _compress_to_mp3(
+        self,
+        wav_path: Path,
+        out_path: Path,
+        on_progress: ProgressHook | None = None,
+    ) -> None:
+        """把 16kHz WAV 压成单声道 16kHz / 64k MP3。
+
+        体积能降到 WAV 的 1/15 左右，百炼的「上传 → 云端下载」两段耗时同步
+        大幅缩短——这是云端长音频链路能否可用的关键一步。
+        """
+        ffmpeg = self.audio.resolve_ffmpeg()
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(wav_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "64k",
+            "-f",
+            "mp3",
+            str(out_path),
+        ]
+        if on_progress:
+            on_progress(-1.0, "压缩音频以加速云端上传")
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr_b = await proc.communicate()
+        if proc.returncode != 0:
+            raise ASRError(
+                f"音频压缩失败（ffmpeg 退出码 {proc.returncode}）："
+                f"{stderr_b.decode('utf-8', 'replace')[-500:]}"
+            )
+        if not out_path.is_file() or out_path.stat().st_size == 0:
+            raise ASRError("音频压缩未产出有效 MP3 文件")
+
+    async def _upload_to_relay(
+        self,
+        mp3_path: Path,
+        on_progress: ProgressHook | None = None,
+    ) -> tuple[str, str]:
+        """上传到 VPS 中转服务，返回 ``(file_id, 公网直链)``。"""
+        import httpx
+
+        data = mp3_path.read_bytes()
+        headers = {
+            "Authorization": f"Bearer {self.relay_token}",
+            "Content-Type": "audio/mpeg",
+            "X-File-Name": mp3_path.name,
+        }
+        if on_progress:
+            on_progress(-1.0, "上传音频到 VPS 中转服务")
+        url = f"{self.relay_url}/upload"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url, content=data, headers=headers)
+        except httpx.HTTPError as exc:
+            raise ASRError(
+                f"上传音频到中转服务失败（{type(exc).__name__}）：{self._scrub(str(exc))}"
+            ) from exc
+        if resp.status_code != 200:
+            raise ASRError(
+                f"中转服务返回 HTTP {resp.status_code}：{self._scrub(resp.text)[:300]}"
+            )
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise ASRError("中转服务返回的不是合法 JSON") from exc
+        file_id = str(payload.get("file_id") or "")
+        remote_url = str(payload.get("url") or "")
+        if not file_id or not remote_url:
+            raise ASRError("中转服务返回缺少 file_id / url 字段")
+        logger.info("音频已上传至中转服务（file_id=%s, %d 字节）", file_id, len(data))
+        return file_id, remote_url
+
+    async def _delete_relay_file(self, file_id: str) -> None:
+        """删除中转服务上的临时文件。
+
+        删除失败**只记 warning**，绝不覆盖主异常——主流程的成败比临时文件
+        残留更值得关注，残留还有 TTL 兜底。
+        """
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.delete(
+                    f"{self.relay_url}/files/{file_id}",
+                    headers={"Authorization": f"Bearer {self.relay_token}"},
+                )
+            if resp.status_code not in (200, 404):
+                logger.warning("删除中转临时文件返回 HTTP %s（已忽略）", resp.status_code)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不得影响主流程
+            logger.warning(
+                "删除中转临时文件失败（已忽略）：%s",
+                self._scrub(f"{type(exc).__name__}: {exc}"),
+            )
+
+    def _build_submit_payload(
+        self,
+        file_url: str,
+        language: str,
+        context: str | None,
+    ) -> dict[str, Any]:
+        """组装百炼异步 ASR 的提交体。"""
+        parameters: dict[str, Any] = {
+            "channel_id": [0],
+            "enable_words": True,
+            "enable_itn": False,
+        }
+        # auto = 让模型自己判定语种，此时**不传** language 参数。
+        if language in ("ko", "ja"):
+            parameters["language"] = language
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "input": {"file_url": file_url},
+            "parameters": parameters,
+        }
+        if context and context.strip():
+            payload["input"]["context"] = context.strip()
+        return payload
+
+    async def _transcribe_remote(
+        self,
+        file_url: str,
+        language: str,
+        context: str | None,
+        on_progress: ProgressHook | None = None,
+    ) -> dict[str, Any]:
+        """提交百炼任务 → 轮询 → 下载结果，返回 whisper 兼容的 raw 结构。"""
+        import httpx
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "X-DashScope-Async": "enable",
+        }
+        payload = self._build_submit_payload(file_url, language, context)
+        timeout = httpx.Timeout(self.timeout, connect=30.0)
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if on_progress:
+                on_progress(-1.0, f"提交百炼 {self.model} 转写任务")
+            resp = await client.post(self.transcription_url, json=payload, headers=headers)
+            if resp.status_code == 400 and context:
+                # 兼容性防御：百炼可能不接受 context 等可选字段，剥离后重试一次。
+                logger.warning("百炼拒绝 context 字段（HTTP 400），剥离后重试一次")
+                payload["input"].pop("context", None)
+                resp = await client.post(self.transcription_url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                raise ASRError(
+                    f"百炼 ASR 提交失败（HTTP {resp.status_code}）："
+                    f"{self._scrub(resp.text)[:500]}"
+                )
+            try:
+                submit = resp.json()
+            except ValueError as exc:
+                raise ASRError("百炼 ASR 提交返回的不是合法 JSON") from exc
+
+            task_id = _extract_task_id(submit)
+            if not task_id:
+                raise ASRError(
+                    "百炼 ASR 未返回 task_id："
+                    + self._scrub(json.dumps(submit, ensure_ascii=False))[:300]
+                )
+
+            # 轮询任务状态
+            deadline = time.monotonic() + self.timeout
+            attempt = 0
+            transcript_url = ""
+            while True:
+                await asyncio.sleep(BAILIAN_POLL_INTERVAL)
+                attempt += 1
+                poll = await client.get(
+                    self.task_url_template.format(task_id=task_id),
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+                if poll.status_code != 200:
+                    raise ASRError(
+                        f"百炼 ASR 轮询失败（HTTP {poll.status_code}）："
+                        f"{self._scrub(poll.text)[:300]}"
+                    )
+                try:
+                    state = poll.json()
+                except ValueError as exc:
+                    raise ASRError("百炼 ASR 轮询返回的不是合法 JSON") from exc
+
+                status = _extract_task_status(state)
+                if on_progress:
+                    on_progress(
+                        min(90.0, 20.0 + attempt * 5.0),
+                        f"云端转写进行中（{status or 'PENDING'}）",
+                    )
+                if status == "SUCCEEDED":
+                    transcript_url = _extract_transcription_url(state)
+                    break
+                if status in ("FAILED", "UNKNOWN", "CANCELED"):
+                    raise ASRError(
+                        f"百炼 ASR 任务{status}：{self._scrub(_extract_task_message(state))[:300]}"
+                    )
+                if time.monotonic() > deadline:
+                    raise ASRError(
+                        f"百炼 ASR 转写超时（超过 {int(self.timeout)}s）"
+                    )
+
+            if not transcript_url:
+                raise ASRError("百炼 ASR 任务成功但未返回 transcription_url")
+
+            # 下载转写结果：**不要**带 DashScope Authorization 头，
+            # 结果链接是 OSS 签名直链，带错头会被拒。
+            if on_progress:
+                on_progress(92.0, "下载云端转写结果")
+            result_resp = await client.get(transcript_url)
+            if result_resp.status_code != 200:
+                raise ASRError(
+                    f"下载百炼转写结果失败（HTTP {result_resp.status_code}）"
+                )
+            try:
+                result = result_resp.json()
+            except ValueError as exc:
+                raise ASRError("百炼转写结果不是合法 JSON") from exc
+
+        return _normalize_bailian_transcript(result)
+
+
+# ---- 百炼响应解析（纯函数，可独立单测）----------------------------------
+
+
+def _extract_task_id(payload: dict[str, Any]) -> str:
+    """从提交响应里取 task_id（``output.task_id`` 优先）。"""
+    output = payload.get("output")
+    if isinstance(output, dict):
+        task_id = str(output.get("task_id") or "").strip()
+        if task_id:
+            return task_id
+    task_id = str(payload.get("task_id") or "").strip()
+    return task_id
+
+
+def _extract_task_status(payload: dict[str, Any]) -> str:
+    """取任务状态（大写）：``PENDING`` / ``RUNNING`` / ``SUCCEEDED`` / ``FAILED``。"""
+    output = payload.get("output")
+    if isinstance(output, dict):
+        status = str(output.get("task_status") or "").strip().upper()
+        if status:
+            return status
+    return str(payload.get("task_status") or "").strip().upper()
+
+
+def _extract_task_message(payload: dict[str, Any]) -> str:
+    """取任务失败原因（``output.message`` 优先）。"""
+    output = payload.get("output")
+    if isinstance(output, dict):
+        message = str(output.get("message") or "").strip()
+        if message:
+            return message
+    return str(payload.get("message") or "").strip()
+
+
+def _extract_transcription_url(payload: dict[str, Any]) -> str:
+    """兼容多种结果链接形态。
+
+    依次尝试：``output.results[i].transcription_url``（数组形式）、
+    ``output.result.transcription_url``（对象形式）、
+    ``output.transcription_url``、顶层 ``transcription_url``。
+    """
+    output = payload.get("output")
+    if not isinstance(output, dict):
+        output = {}
+
+    results = output.get("results")
+    if isinstance(results, list):
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("transcription_url") or "").strip()
+            if url:
+                return url
+            nested = item.get("transcription")
+            if isinstance(nested, dict):
+                url = str(nested.get("transcription_url") or "").strip()
+                if url:
+                    return url
+
+    result = output.get("result")
+    if isinstance(result, dict):
+        url = str(result.get("transcription_url") or "").strip()
+        if url:
+            return url
+        nested = result.get("transcription")
+        if isinstance(nested, dict):
+            url = str(nested.get("transcription_url") or "").strip()
+            if url:
+                return url
+
+    url = str(output.get("transcription_url") or "").strip()
+    if url:
+        return url
+    return str(payload.get("transcription_url") or "").strip()
+
+
+def _ms_to_seconds(value: object) -> float:
+    """毫秒 → 秒（百炼返回毫秒级时间戳）。缺失 / 非法值回退 0。"""
+    try:
+        return max(0.0, float(value) / 1000.0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _normalize_bailian_transcript(result: dict[str, Any]) -> dict[str, Any]:
+    """把百炼转写结果归一化成 whisper 兼容的 ``{"segments": [...]}`` 结构。
+
+    映射规则：
+
+    - ``sentences[].begin_time / end_time``（毫秒）→ 段级 ``start / end``（秒）；
+    - ``words[].begin_time / end_time``（毫秒）→ 词级 ``start / end``（秒）；
+    - ``words[].punctuation`` 拼在 ``word`` 之后，保留标点；
+    - 段级 ``text`` 缺失时用词拼接兜底。
+
+    归一化后直接复用 :func:`build_subtitles`，断句、3.5s/4.4s 节奏与日韩拼接
+    规则与本地 mlx-whisper 链路完全一致。
+    """
+    transcripts = result.get("transcripts") or []
+    segments: list[dict[str, Any]] = []
+    for transcript in transcripts:
+        if not isinstance(transcript, dict):
+            continue
+        for sentence in transcript.get("sentences") or []:
+            if not isinstance(sentence, dict):
+                continue
+            words: list[dict[str, Any]] = []
+            for word in sentence.get("words") or []:
+                if not isinstance(word, dict):
+                    continue
+                token = str(word.get("word") or "").strip()
+                if not token:
+                    continue
+                punctuation = str(word.get("punctuation") or "")
+                start = _ms_to_seconds(word.get("begin_time", word.get("start")))
+                end = _ms_to_seconds(word.get("end_time", word.get("end")))
+                words.append(
+                    {
+                        "word": token + punctuation,
+                        "start": start,
+                        "end": max(end, start),
+                    }
+                )
+            seg_start = _ms_to_seconds(sentence.get("begin_time", sentence.get("start")))
+            seg_end = _ms_to_seconds(sentence.get("end_time", sentence.get("end")))
+            text = str(sentence.get("text") or "").strip()
+            if not text and words:
+                text = " ".join(str(w["word"]) for w in words)
+            if not text:
+                continue
+            segments.append(
+                {
+                    "start": seg_start,
+                    "end": max(seg_end, seg_start),
+                    "text": text,
+                    "words": words,
+                }
+            )
+    return {"segments": segments}
+
+
+def _float_env(key: str, default: float) -> float:
+    """读取正数型环境变量，非法 / 缺失回退默认值。"""
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 # ---- 纯函数后处理：词级时间戳 -> SubtitleItem（不依赖 mlx，可独立单测） ----

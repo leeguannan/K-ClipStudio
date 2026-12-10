@@ -35,6 +35,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import shutil
 import time
 import uuid
@@ -55,8 +56,12 @@ from .schemas import (
     TaskStatus,
     TrimRequest,
 )
+from .workers.asr import ASR_ENGINE_BAILIAN
 from .workers.asr import DEFAULT_MODEL as DEFAULT_ASR_MODEL
+from .workers.asr import ASRError
+from .workers.asr import BailianFileTransASR
 from .workers.asr import KoreanASR
+from .workers.asr import resolve_asr_engine
 from .workers.ass_builder import build_ass_file
 from .workers.downloader import MediaInfo, VideoDownloader
 from .workers.narrator import NarrationAssembler, NarrationPlanner
@@ -114,6 +119,62 @@ _TRIM_FULL_TOLERANCE = 0.2
 # mlx-whisper initial_prompt 的最大长度（字符）。提示词过长会挤占模型对
 # 音频本身的注意力，反而拉低转写质量——专名先验只需要一点点。
 _ASR_PROMPT_MAX_CHARS = 160
+
+# 百炼 filetrans ``input.context`` 的最大长度（字符）。云端模型对背景提示
+# 的容忍度比本地自回归先验高得多，但仍需封顶，避免把整张术语表灌进去。
+_ASR_CONTEXT_MAX_CHARS = 500
+
+# 源语种文字片段（韩文谚文 / 日文假名 / 汉字）的连续匹配。
+# 只取这一段连续文字，英文与符号一律不进入片段——见 build_source_prompt。
+_SOURCE_FRAGMENT_RE = re.compile(
+    "[가-힣ᄀ-ᇿ"
+    "㄰-㆏"
+    "぀-ゟ゠-ヿ"
+    "一-鿿]+"
+)
+
+
+def build_source_prompt(
+    title: str,
+    channel: str,
+    glossary: dict[str, str] | None = None,
+) -> str:
+    """组装 mlx-whisper 的 ``initial_prompt``——**只保留源语种文字**。
+
+    为什么过滤英文：``initial_prompt`` 是自回归解码的前缀。像
+    ``SNL KOREA Coupang Play`` 这种纯英文标题/频道一旦进提示词，模型会把
+    「输出拉丁字母」当成强先验，进而在韩语/日语音轨上吐出一堆拉丁幻觉
+    （这是本项目字幕翻译质量最脏的根因之一）。
+
+    保留规则：
+
+    - 标题 / 频道：只保留其中**含源语种文字的片段**（韩文谚文 / 日文假名 /
+      汉字的连续序列），纯英文部分直接丢弃；
+    - 术语表：只保留本身就是源语种文字的词条（``专有名词`` 的原片写法），
+      纯英文专名同样丢弃；
+    - 结果为空是合法且正确的（表示没有可用的源语种先验，调用方会省略
+      ``initial_prompt`` 参数）。
+    """
+    parts: list[str] = []
+    for source_text in (title, channel):
+        text = (source_text or "").strip()
+        if not text:
+            continue
+        for fragment in _SOURCE_FRAGMENT_RE.findall(text):
+            fragment = fragment.strip()
+            if fragment:
+                parts.append(fragment)
+    for term in (glossary or {}).keys():
+        word = str(term).strip()
+        if not word:
+            continue
+        # 术语同样只取源语种片段（"Coupang Play 쿠팡플레이" → "쿠팡플레이"）。
+        for fragment in _SOURCE_FRAGMENT_RE.findall(word):
+            fragment = fragment.strip()
+            if fragment:
+                parts.append(fragment)
+    prompt = " ".join(parts)
+    return prompt[:_ASR_PROMPT_MAX_CHARS]
 
 
 class StageNotImplementedError(RuntimeError):
@@ -184,6 +245,7 @@ class Orchestrator:
         # 各阶段工作器：惰性创建。能力探测与纯下载任务不该被迫加载
         # mlx 相关依赖，构造失败也不应拖垮整个服务启动。
         self._asr: KoreanASR | None = None
+        self._bailian_asr: BailianFileTransASR | None = None
         self._translator: SubtitleTranslator | None = None
         self._renderer: VideoRenderer | None = None
         self._planner: NarrationPlanner | None = None
@@ -200,6 +262,18 @@ class Orchestrator:
                 model_name=os.environ.get("KCLIP_ASR_MODEL") or DEFAULT_ASR_MODEL,
             )
         return self._asr
+
+    @property
+    def bailian_asr(self) -> BailianFileTransASR:
+        """云端高精度 ASR 工作器（惰性创建）。
+
+        依赖 ``DASHSCOPE_API_KEY`` / ``KCLIP_ASR_RELAY_URL`` /
+        ``KCLIP_ASR_RELAY_TOKEN``；缺项时构造不报错（真正调用时才报错），
+        以免拖垮整个服务启动。
+        """
+        if self._bailian_asr is None:
+            self._bailian_asr = BailianFileTransASR()
+        return self._bailian_asr
 
     @property
     def translator(self) -> SubtitleTranslator:
@@ -732,39 +806,69 @@ class Orchestrator:
             on_progress(vocal_end, "音频规格归一完成")
         return asr_input
 
+    def _read_channel(self, workdir: Path) -> str:
+        """从 ``video_meta.json`` 读频道名（读不到返回空串，不让元数据问题卡住流水线）。"""
+        meta_path = Path(workdir) / "video_meta.json"
+        try:
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                return str(meta.get("channel") or "").strip()
+        except (OSError, ValueError):
+            return ""
+        return ""
+
     def _build_asr_prompt(self, task: TaskResponse, workdir: Path) -> str:
-        """组装 mlx-whisper 的 ``initial_prompt``（专名先验）。
+        """组装 mlx-whisper 的 ``initial_prompt``（专名先验，**仅源语种文字**）。
 
         取三处来源：任务标题、``video_meta.json`` 里的频道名、用户手填术语表
         的原片词汇 key。这些词能显著降低专有名词被音译成乱码的概率。
 
+        **英文过滤铁律**：三处来源里的纯英文片段一律丢弃（详见
+        :func:`build_source_prompt`）。英文前缀会毒害自回归先验，把韩日语音
+        轨诱导成拉丁字母幻觉乱码，这是字幕翻译质量最脏的根因之一。
+
         **长度铁律：总长不超过 160 字符**——提示词过长会挤占模型对音频本身的
         注意力，反而拉低转写质量。
+        """
+        return build_source_prompt(
+            task.title or "",
+            self._read_channel(workdir),
+            task.glossary or {},
+        )
+
+    def _build_asr_context(self, task: TaskResponse, workdir: Path) -> str:
+        """组装百炼 filetrans 的可选背景提示（``input.context``）。
+
+        云端模型的上下文是「阅读理解」而非「自回归前缀」，因此这里用清晰的
+        中文说明句式把节目背景与专有词汇讲清楚即可，不必过滤英文。
+
+        形如：``节目背景：SNL KOREA Coupang Play；节目频道：youtube；专有词汇：쿠팡、메시``.
         """
         parts: list[str] = []
         title = (task.title or "").strip()
         if title:
-            parts.append(title)
-        channel = ""
-        meta_path = workdir / "video_meta.json"
-        try:
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                channel = str(meta.get("channel") or "").strip()
-        except (OSError, ValueError):
-            channel = ""
+            parts.append(f"节目背景：{title}")
+        channel = self._read_channel(workdir)
         if channel:
-            parts.append(channel)
+            parts.append(f"节目频道：{channel}")
         glossary = task.glossary or {}
-        for term in glossary.keys():
-            word = str(term).strip()
-            if word:
-                parts.append(word)
-        prompt = " ".join(parts)
-        return prompt[:_ASR_PROMPT_MAX_CHARS]
+        keys = [str(k).strip() for k in glossary.keys() if str(k).strip()]
+        if keys:
+            parts.append("专有词汇：" + "、".join(keys[:30]))
+        context = "；".join(parts)
+        return context[:_ASR_CONTEXT_MAX_CHARS]
 
     async def _stage_transcribing(self, task_id: str) -> None:
-        """语音转写（隔离子进程跑 mlx-whisper），产出字幕列表并落库。"""
+        """语音转写，产出字幕列表并落库。
+
+        引擎由 :func:`app.workers.asr.resolve_asr_engine` 决定：
+
+        - ``bailian_filetrans``：云端百炼长音频高精度转写（需 VPS 音频中转）；
+        - ``mlx_whisper``：本地子进程转写。
+
+        显式指定云端却缺配置时**直接失败**（配置错误必须让人看见）；
+        云端运行期失败则**回退本地 mlx-whisper**，保证流水线不中断。
+        """
         task = await self._require_task(task_id)
         workdir = self._workdir_of(task_id, task)
         asr_input = workdir / _ASR_INPUT_WAV
@@ -785,11 +889,18 @@ class Orchestrator:
                     task_id, EventType.LOG, "标准音频缺失，重新提取以继续转写"
                 )
                 await self._prepare_audio_input(task_id, task, workdir)
-            items = await self.asr.transcribe_audio(
-                asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
-                initial_prompt=self._build_asr_prompt(task, workdir),
-                language=task.source_language,
-            )
+            # 引擎解析失败（显式云端却缺配置）在这里抛出，**不回退**本地。
+            engine = resolve_asr_engine()
+            if engine == ASR_ENGINE_BAILIAN:
+                items = await self._transcribe_with_bailian(
+                    task_id, task, workdir, asr_input, on_progress
+                )
+            else:
+                items = await self.asr.transcribe_audio(
+                    asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
+                    initial_prompt=self._build_asr_prompt(task, workdir),
+                    language=task.source_language,
+                )
         finally:
             # 铁律：转写结束（成功或失败）立即删除临时 WAV，释放 512GB SSD 空间。
             asr_input.unlink(missing_ok=True)
@@ -806,6 +917,50 @@ class Orchestrator:
             task_id, f"字幕生成完成，共 {len(items)} 条",
             {"progress": 100.0, "stage": TaskStatus.TRANSCRIBING.value},
         )
+
+    async def _transcribe_with_bailian(
+        self,
+        task_id: str,
+        task: TaskResponse,
+        workdir: Path,
+        asr_input: Path,
+        on_progress: Any,
+    ) -> list[SubtitleItem]:
+        """走云端百炼长音频转写；失败时回退本地 mlx-whisper。
+
+        回退策略只针对**运行期故障**（网络/超时/百炼报错）。配置缺失已在
+        :func:`resolve_asr_engine` 阶段直接报错，不走这里。
+        """
+        try:
+            return await self.bailian_asr.transcribe_audio(
+                asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
+                context=self._build_asr_context(task, workdir),
+                language=task.source_language,
+            )
+        except ASRError as exc:
+            detail = self._scrub_secrets(str(exc))
+            logger.warning("云端 ASR 失败，回退本地 mlx-whisper：%s", detail)
+            await self._publish(
+                task_id, EventType.LOG, f"云端转写失败，回退本地转写：{detail}"
+            )
+            return await self.asr.transcribe_audio(
+                asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
+                initial_prompt=self._build_asr_prompt(task, workdir),
+                language=task.source_language,
+            )
+
+    @staticmethod
+    def _scrub_secrets(text: str) -> str:
+        """把环境里的 API Key / 中转 Token 明文替换为 ``***``（日志与事件共用）。"""
+        out = text or ""
+        for key in (
+            os.environ.get("DASHSCOPE_API_KEY"),
+            os.environ.get("KCLIP_LLM_API_KEY"),
+            os.environ.get("KCLIP_ASR_RELAY_TOKEN"),
+        ):
+            if key:
+                out = out.replace(key, "***")
+        return out
 
     @staticmethod
     def _pick_translation_video(task: TaskResponse) -> Path | None:
