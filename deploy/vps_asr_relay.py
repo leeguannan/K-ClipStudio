@@ -163,6 +163,40 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     # ---- 路由 -------------------------------------------------------------
 
+    def _content_length(self) -> int:
+        """解析 ``Content-Length``。
+
+        返回 ``-1`` 表示请求头非法（调用方据此回 400），``0`` 表示缺失。
+        """
+        raw = self.headers.get("Content-Length")
+        if raw is None or raw == "":
+            return 0
+        try:
+            return int(raw)
+        except ValueError:
+            return -1
+
+    def _drain_body(self) -> bytes:
+        """读完请求体并返回。
+
+        HTTP/1.1 keep-alive 下，**任何提前返回的错误路径都必须先把 body 读
+        干净**：否则残留字节会留在连接缓冲里，被下一个请求当成请求行解析，
+        表现为 ``501 Unsupported method ('<残留字节>DELETE')``。分块读取，
+        内存里只留一份完整副本。
+        """
+        length = self._content_length()
+        if length <= 0:
+            return b""
+        chunks: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/health":
@@ -190,6 +224,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         if path == "/upload":
             self._handle_upload()
             return
+        # 非上传路径也会带 body，必须读掉，否则污染 keep-alive 连接。
+        self._drain_body()
         if path.startswith("/files/"):
             self._send_error_json(405, "请使用 GET/HEAD /files/<file_id>")
             return
@@ -200,6 +236,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         if path == "/upload":
             self._handle_upload()
             return
+        self._drain_body()
         self._send_error_json(404, "not found")
 
     def do_DELETE(self) -> None:  # noqa: N802
@@ -229,26 +266,32 @@ class RelayHandler(BaseHTTPRequestHandler):
     # ---- 上传 -------------------------------------------------------------
 
     def _handle_upload(self) -> None:
-        if not self._authorized():
-            self._send_error_json(401, "unauthorized")
+        length = self._content_length()
+        if length < 0:
+            # 请求头非法：长度不可信，直接断开（否则读多/读少都会错位）。
+            self.close_connection = True
+            self._send_error_json(400, "invalid Content-Length")
             return
 
-        length_header = self.headers.get("Content-Length")
-        try:
-            length = int(length_header) if length_header else 0
-        except ValueError:
-            self._send_error_json(400, "invalid Content-Length")
+        authorized = self._authorized()
+        if length > self.config.max_bytes:
+            # 体积超限：body 不必读，直接报错并断开（避免为超大文件白占带宽内存）。
+            self.close_connection = True
+            if authorized:
+                self._send_error_json(413, f"file too large (limit {self.config.max_bytes} bytes)")
+            else:
+                self._send_error_json(401, "unauthorized")
+            return
+
+        # 先消费请求体：即使后面要走错误分支，keep-alive 连接也保持干净。
+        body = self._drain_body()
+
+        if not authorized:
+            self._send_error_json(401, "unauthorized")
             return
         if length <= 0:
             self._send_error_json(400, "empty body")
             return
-        if length > self.config.max_bytes:
-            # 体积超限：不读 body，直接 413 并断开（避免为超大文件白占内存）。
-            self._send_error_json(413, f"file too large (limit {self.config.max_bytes} bytes)")
-            self.close_connection = True
-            return
-
-        body = self.rfile.read(length)
         if len(body) > self.config.max_bytes:
             self._send_error_json(413, f"file too large (limit {self.config.max_bytes} bytes)")
             return

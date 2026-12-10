@@ -577,10 +577,11 @@ def resolve_asr_engine(env: Mapping[str, str] | None = None) -> str:
 
     - ``KCLIP_ASR_ENGINE=mlx_whisper``：强制本地子进程转写；
     - ``KCLIP_ASR_ENGINE=bailian_filetrans``：强制云端百炼长音频转写，
-      **缺 Key 或缺中转地址直接抛 ASRError**（明确指引，不静默降级——
-      显式指定却跑不到用户要的引擎，是最糟糕的失败方式）；
-    - ``KCLIP_ASR_ENGINE=auto``（默认）：``DASHSCOPE_API_KEY`` 与
-      ``KCLIP_ASR_RELAY_URL`` 都非空才走云端，否则回退本地 mlx-whisper。
+      **缺 Key、缺中转地址或缺中转 Token 直接抛 ASRError**（明确指引，
+      不静默降级——显式指定却跑不到用户要的引擎，是最糟糕的失败方式）；
+    - ``KCLIP_ASR_ENGINE=auto``（默认）：``DASHSCOPE_API_KEY``、
+      ``KCLIP_ASR_RELAY_URL``、``KCLIP_ASR_RELAY_TOKEN`` **三项都非空**
+      才走云端，否则回退本地 mlx-whisper。
 
     未知取值一律按 ``auto`` 处理。
     """
@@ -590,6 +591,7 @@ def resolve_asr_engine(env: Mapping[str, str] | None = None) -> str:
         source.get("DASHSCOPE_API_KEY") or source.get("KCLIP_LLM_API_KEY") or ""
     ).strip()
     relay_url = (source.get("KCLIP_ASR_RELAY_URL") or "").strip()
+    relay_token = (source.get("KCLIP_ASR_RELAY_TOKEN") or "").strip()
 
     if raw == ASR_ENGINE_MLX:
         return ASR_ENGINE_MLX
@@ -599,17 +601,21 @@ def resolve_asr_engine(env: Mapping[str, str] | None = None) -> str:
             missing.append("DASHSCOPE_API_KEY")
         if not relay_url:
             missing.append("KCLIP_ASR_RELAY_URL")
+        if not relay_token:
+            missing.append("KCLIP_ASR_RELAY_TOKEN")
         if missing:
             raise ASRError(
                 "已指定 KCLIP_ASR_ENGINE=bailian_filetrans，但缺少: "
                 + "、".join(missing)
                 + "。请在根目录 .env 中补齐（百炼 Key 见 DASHSCOPE_API_KEY，"
-                "中转服务地址形如 http://<VPS_IP>:8089），"
+                "中转服务地址形如 http://<VPS_IP>:8089，"
+                "中转服务 Token 见 KCLIP_ASR_RELAY_TOKEN，需与 VPS 上 "
+                "/etc/kclip-asr-relay.env 的 RELAY_TOKEN 一致），"
                 "或改用 KCLIP_ASR_ENGINE=mlx_whisper 走本地转写。"
             )
         return ASR_ENGINE_BAILIAN
 
-    if api_key and relay_url:
+    if api_key and relay_url and relay_token:
         return ASR_ENGINE_BAILIAN
     return ASR_ENGINE_MLX
 
@@ -911,12 +917,22 @@ class BailianFileTransASR:
         async with httpx.AsyncClient(timeout=timeout) as client:
             if on_progress:
                 on_progress(-1.0, f"提交百炼 {self.model} 转写任务")
-            resp = await client.post(self.transcription_url, json=payload, headers=headers)
+            try:
+                resp = await client.post(self.transcription_url, json=payload, headers=headers)
+            except httpx.HTTPError as exc:
+                raise ASRError(
+                    f"百炼 ASR 提交请求失败（网络错误）：{self._scrub(_exc_text(exc))}"
+                ) from exc
             if resp.status_code == 400 and context:
                 # 兼容性防御：百炼可能不接受 context 等可选字段，剥离后重试一次。
                 logger.warning("百炼拒绝 context 字段（HTTP 400），剥离后重试一次")
                 payload["input"].pop("context", None)
-                resp = await client.post(self.transcription_url, json=payload, headers=headers)
+                try:
+                    resp = await client.post(self.transcription_url, json=payload, headers=headers)
+                except httpx.HTTPError as exc:
+                    raise ASRError(
+                        f"百炼 ASR 提交重试失败（网络错误）：{self._scrub(_exc_text(exc))}"
+                    ) from exc
             if resp.status_code != 200:
                 raise ASRError(
                     f"百炼 ASR 提交失败（HTTP {resp.status_code}）："
@@ -941,10 +957,17 @@ class BailianFileTransASR:
             while True:
                 await asyncio.sleep(BAILIAN_POLL_INTERVAL)
                 attempt += 1
-                poll = await client.get(
-                    self.task_url_template.format(task_id=task_id),
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                )
+                poll = None
+                try:
+                    poll = await client.get(
+                        self.task_url_template.format(task_id=task_id),
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                    )
+                except httpx.HTTPError as exc:
+                    raise ASRError(
+                        f"百炼 ASR 轮询请求失败（网络错误）：{self._scrub(_exc_text(exc))}"
+                    ) from exc
+                assert poll is not None  # except 分支必然 raise，此处必为响应对象
                 if poll.status_code != 200:
                     raise ASRError(
                         f"百炼 ASR 轮询失败（HTTP {poll.status_code}）："
@@ -980,7 +1003,14 @@ class BailianFileTransASR:
             # 结果链接是 OSS 签名直链，带错头会被拒。
             if on_progress:
                 on_progress(92.0, "下载云端转写结果")
-            result_resp = await client.get(transcript_url)
+            result_resp = None
+            try:
+                result_resp = await client.get(transcript_url)
+            except httpx.HTTPError as exc:
+                raise ASRError(
+                    f"下载百炼转写结果失败（网络错误）：{self._scrub(_exc_text(exc))}"
+                ) from exc
+            assert result_resp is not None  # except 分支必然 raise
             if result_resp.status_code != 200:
                 raise ASRError(
                     f"下载百炼转写结果失败（HTTP {result_resp.status_code}）"
@@ -1069,6 +1099,11 @@ def _extract_transcription_url(payload: dict[str, Any]) -> str:
     return str(payload.get("transcription_url") or "").strip()
 
 
+def _exc_text(exc: BaseException) -> str:
+    """把异常压成 ``类型名: 消息`` 一行文本（供脱敏后写进 ASRError）。"""
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _ms_to_seconds(value: object) -> float:
     """毫秒 → 秒（百炼返回毫秒级时间戳）。缺失 / 非法值回退 0。"""
     try:
@@ -1085,6 +1120,7 @@ def _normalize_bailian_transcript(result: dict[str, Any]) -> dict[str, Any]:
     - ``sentences[].begin_time / end_time``（毫秒）→ 段级 ``start / end``（秒）；
     - ``words[].begin_time / end_time``（毫秒）→ 词级 ``start / end``（秒）；
     - ``words[].punctuation`` 拼在 ``word`` 之后，保留标点；
+    - 词文本键兼容 ``text``（百炼真实返回）与 ``word``（旧口径）；
     - 段级 ``text`` 缺失时用词拼接兜底。
 
     归一化后直接复用 :func:`build_subtitles`，断句、3.5s/4.4s 节奏与日韩拼接
@@ -1102,7 +1138,9 @@ def _normalize_bailian_transcript(result: dict[str, Any]) -> dict[str, Any]:
             for word in sentence.get("words") or []:
                 if not isinstance(word, dict):
                     continue
-                token = str(word.get("word") or "").strip()
+                # 百炼 qwen3-asr-flash-filetrans 真实返回的词文本键是 "text"，
+                # 兼容旧口径的 "word"；两者都取不到才丢弃该词。
+                token = str(word.get("word") or word.get("text") or "").strip()
                 if not token:
                     continue
                 punctuation = str(word.get("punctuation") or "")

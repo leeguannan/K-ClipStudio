@@ -39,6 +39,13 @@ sys.path.insert(0, str(REPO_ROOT / "deploy"))
 
 import httpx  # noqa: E402
 
+# 本机的透明代理（Clash Verge 等）会把 127.0.0.1 的请求也劫持走代理，
+# 于是「服务端直接掐断连接」会被代理转成 502 HTTP 响应，测不到
+# httpx.HTTPError 这条真实网络异常分支。给 httpx（trust_env 默认 True）
+# 指明本地地址直连，才能验到「连接被掐断 → HTTPError → ASRError」。
+os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+os.environ["no_proxy"] = "127.0.0.1,localhost"
+
 import vps_asr_relay  # noqa: E402
 from app.orchestrator import Orchestrator, build_source_prompt  # noqa: E402
 from app.schemas import TaskResponse, TaskStatus  # noqa: E402
@@ -128,6 +135,43 @@ TRANSCRIPT_PAYLOAD: dict[str, Any] = {
 }
 
 
+#: 百炼 ``qwen3-asr-flash-filetrans`` **真实返回口径**：``words[]`` 里的词文本键是
+#: ``"text"``（不是旧口径的 ``"word"``）。段级 text 覆盖整句（0~6000ms），
+#: 而词级时间戳只到 5000ms——这样「words 是否被正确读到」无法靠段级兜底蒙混：
+#: 读不到 words 时会退化成整段一条（0~6.0s），读到才能切成 3.5s 规则的两条。
+TRANSCRIPT_PAYLOAD_TEXT_KEY: dict[str, Any] = {
+    "transcripts": [
+        {
+            "channel_id": 0,
+            "content_duration_in_milliseconds": 6000,
+            "sentences": [
+                {
+                    "begin_time": 0,
+                    "end_time": 6000,
+                    "text": "안녕하세요.오늘밤이?",
+                    "words": [
+                        {"text": "안녕", "begin_time": 0, "end_time": 1200, "punctuation": ""},
+                        {
+                            "text": "하세요",
+                            "begin_time": 1200,
+                            "end_time": 2400,
+                            "punctuation": ".",
+                        },
+                        {"text": "오늘", "begin_time": 2400, "end_time": 3600, "punctuation": ""},
+                        {
+                            "text": "밤이",
+                            "begin_time": 3600,
+                            "end_time": 5000,
+                            "punctuation": "?",
+                        },
+                    ],
+                }
+            ],
+        }
+    ]
+}
+
+
 class _MockBailianHandler(BaseHTTPRequestHandler):
     """模拟百炼异步 ASR 接口。"""
 
@@ -151,6 +195,14 @@ class _MockBailianHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
+        if self.state["mode"] == "network_error":
+            # 直接掐断连接，不回任何响应 → 客户端侧触发 httpx.HTTPError。
+            self.close_connection = True
+            try:
+                self.connection.close()
+            except OSError:  # pragma: no cover - 关闭失败无需处理
+                pass
+            return
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
         except ValueError:
@@ -205,7 +257,9 @@ class _MockBailianHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/result.json":
-            body = json.dumps(TRANSCRIPT_PAYLOAD, ensure_ascii=False).encode("utf-8")
+            body = json.dumps(
+                self.state["transcript_payload"], ensure_ascii=False
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -218,6 +272,7 @@ class _MockBailianHandler(BaseHTTPRequestHandler):
 def start_mock(
     mode: str = "ok",
     relay_tmp_dir: Path = Path("."),
+    transcript_payload: dict[str, Any] | None = None,
 ) -> tuple[Any, str, dict[str, Any]]:
     """起一个百炼 mock，返回 ``(server, base_url, state)``。"""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockBailianHandler)
@@ -231,6 +286,9 @@ def start_mock(
         "relay_tmp_dir": str(relay_tmp_dir),
         "relay_token": RELAY_TOKEN,
         "api_key": API_KEY,
+        "transcript_payload": (
+            TRANSCRIPT_PAYLOAD if transcript_payload is None else transcript_payload
+        ),
     }
     server.state = state  # type: ignore[attr-defined]
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
@@ -338,6 +396,9 @@ def test_relay_service(tmp_root: Path) -> None:
             check(resp.status_code == 401, f"未授权上传返回 401（实际 {resp.status_code}）")
 
             # ① 未授权删除 → 401
+            # 复用上一条 POST 的连接：relay 若在未授权上传时不消费请求体，
+            # 残留字节会被下一条 DELETE 当成请求行解析（501）。此断言同时守住
+            # relay 的 keep-alive 请求体消费。
             resp = client.request(
                 "DELETE",
                 f"{base}/files/{'0' * 32}.mp3",
@@ -586,6 +647,107 @@ def test_bailian_transcription(tmp_root: Path) -> None:
         stop_relay(relay_server)
 
 
+def test_bailian_text_key_words(tmp_root: Path) -> None:
+    """百炼真实口径：``words[].text`` 键 + 3.5s 切分。"""
+    print("\n== 百炼真实口径（words[].text 键）==")
+    workdir = tmp_root / "work_text"
+    workdir.mkdir(parents=True, exist_ok=True)
+    relay_dir = tmp_root / "relay_text"
+    relay_server, _config, relay_base = start_relay(relay_dir)
+    mock_server, mock_base, _state = start_mock(
+        "ok", relay_dir, TRANSCRIPT_PAYLOAD_TEXT_KEY
+    )
+    old_poll = asr_mod.BAILIAN_POLL_INTERVAL
+    asr_mod.BAILIAN_POLL_INTERVAL = 0.05
+    try:
+        wav_path = make_wav(workdir / "asr_input.wav")
+        engine = build_engine(relay_base, mock_base, workdir)
+        items = run_async(engine.transcribe_audio(wav_path, workdir, language="ko"))
+
+        # 关键：段级 text 覆盖 0~6.0s，词级只到 5.0s。
+        # 读不到 words 时会退化成「整段一条」，读到才能按 3.5s 规则切成两条。
+        check(
+            len(items) == 2,
+            f"\"text\" 键口径按 3.5s 规则切成 2 条字幕（实际 {len(items)} 条）",
+        )
+        if len(items) == 2:
+            first, second = items
+            check(abs(first.start - 0.0) < 1e-6, f"第一条从 0.0s 起（实际 {first.start}）")
+            check(
+                abs(first.end - 2.4) < 1e-6,
+                f"第一条在词级时间戳 2.4s 处收尾（实际 {first.end}）",
+            )
+            check(
+                abs(second.start - 2.4) < 1e-6,
+                f"第二条紧接 2.4s（实际 {second.start}）",
+            )
+            check(
+                abs(second.end - 5.0) < 1e-6,
+                f"第二条在词级时间戳 5.0s 处收尾（实际 {second.end}）",
+            )
+            check(
+                first.end - first.start <= 4.4 + 1e-6
+                and second.end - second.start <= 4.4 + 1e-6,
+                "两条字幕都没突破 4.4s 弹性上限",
+            )
+            check(
+                "안녕" in first.ko and "하세요" in first.ko,
+                f"词文本取自 \"text\" 键（实际 {first.ko!r}）",
+            )
+            check(
+                "오늘" in second.ko and "밤이" in second.ko,
+                f"第二条同样取自 \"text\" 键（实际 {second.ko!r}）",
+            )
+            check(
+                first.ko.endswith(".") and second.ko.endswith("?"),
+                f"词级标点已拼回（实际 {first.ko!r} / {second.ko!r}）",
+            )
+        check(
+            list(relay_dir.glob("*.mp3")) == [],
+            "\"text\" 键口径转写结束后 VPS 临时文件已删除",
+        )
+    finally:
+        asr_mod.BAILIAN_POLL_INTERVAL = old_poll
+        stop_mock(mock_server)
+        stop_relay(relay_server)
+
+
+def test_bailian_network_error(tmp_root: Path) -> None:
+    """网络中断（httpx.HTTPError）必须被统一捕捉、脱敏并转成 ASRError。"""
+    print("\n== 百炼网络中断（HTTPError 兜底）==")
+    workdir = tmp_root / "work_net"
+    workdir.mkdir(parents=True, exist_ok=True)
+    relay_dir = tmp_root / "relay_net"
+    relay_server, _config, relay_base = start_relay(relay_dir)
+    mock_server, mock_base, _state = start_mock("network_error", relay_dir)
+    try:
+        wav_path = make_wav(workdir / "asr_input.wav")
+        engine = build_engine(relay_base, mock_base, workdir)
+        error: Exception | None = None
+        try:
+            run_async(engine.transcribe_audio(wav_path, workdir, language="ko"))
+        except Exception as exc:  # noqa: BLE001 - 这里就是要抓住任何异常
+            error = exc
+        check(error is not None, "网络中断时抛出异常（不裸奔 httpx 错误）")
+        check(
+            isinstance(error, ASRError),
+            f"统一转成 ASRError（实际 {type(error).__name__}）",
+        )
+        text = str(error) if error else ""
+        check("网络错误" in text, f"报错点名网络错误（实际 {text[:120]!r}）")
+        check(
+            RELAY_TOKEN not in text and API_KEY not in text,
+            "异常文本不含中转 Token / 百炼 Key",
+        )
+        check(
+            list(relay_dir.glob("*.mp3")) == [],
+            "网络失败后 VPS 临时文件仍被删除",
+        )
+    finally:
+        stop_mock(mock_server)
+        stop_relay(relay_server)
+
+
 def test_bailian_failure_still_deletes(tmp_root: Path) -> None:
     print("\n== 百炼失败时的清理与脱敏 ==")
     workdir = tmp_root / "work_fail"
@@ -676,10 +838,33 @@ def test_engine_routing() -> None:
                 "KCLIP_ASR_ENGINE": "auto",
                 "DASHSCOPE_API_KEY": API_KEY,
                 "KCLIP_ASR_RELAY_URL": "http://1.2.3.4:8089",
+                "KCLIP_ASR_RELAY_TOKEN": RELAY_TOKEN,
             }
         )
         == ASR_ENGINE_BAILIAN,
         "auto 且配置齐全时选用百炼 filetrans",
+    )
+    check(
+        resolve_asr_engine(
+            {
+                "KCLIP_ASR_ENGINE": "auto",
+                "DASHSCOPE_API_KEY": API_KEY,
+                "KCLIP_ASR_RELAY_URL": "http://1.2.3.4:8089",
+            }
+        )
+        == ASR_ENGINE_MLX,
+        "auto 且缺中转 Token 时回退 mlx-whisper（不静默启用云端）",
+    )
+    check(
+        resolve_asr_engine(
+            {
+                "KCLIP_ASR_ENGINE": "auto",
+                "DASHSCOPE_API_KEY": API_KEY,
+                "KCLIP_ASR_RELAY_TOKEN": RELAY_TOKEN,
+            }
+        )
+        == ASR_ENGINE_MLX,
+        "auto 且缺中转地址时回退 mlx-whisper",
     )
     check(
         resolve_asr_engine({"KCLIP_ASR_ENGINE": "mlx_whisper", "DASHSCOPE_API_KEY": API_KEY})
@@ -695,6 +880,29 @@ def test_engine_routing() -> None:
     text = str(error) if error else ""
     check("DASHSCOPE_API_KEY" in text, "报错文本点名缺失的 Key 变量")
     check("KCLIP_ASR_RELAY_URL" in text, "报错文本点名缺失的中转地址变量")
+
+    token_error: Exception | None = None
+    try:
+        resolve_asr_engine(
+            {
+                "KCLIP_ASR_ENGINE": "bailian_filetrans",
+                "DASHSCOPE_API_KEY": API_KEY,
+                "KCLIP_ASR_RELAY_URL": "http://1.2.3.4:8089",
+            }
+        )
+    except ASRError as exc:
+        token_error = exc
+    check(token_error is not None, "显式云端但缺中转 Token 时抛出 ASRError（不静默降级）")
+    token_text = str(token_error) if token_error else ""
+    check(
+        "缺少: KCLIP_ASR_RELAY_TOKEN" in token_text,
+        f"报错文本点名缺失的中转 Token 变量（实际 {token_text[:120]!r}）",
+    )
+    check(
+        "缺少: DASHSCOPE_API_KEY" not in token_text
+        and "缺少: KCLIP_ASR_RELAY_URL" not in token_text,
+        "只缺 Token 时不会把已配齐的 Key / 地址误报为缺失",
+    )
 
 
 def test_prompt_sanitization(tmp_root: Path) -> None:
@@ -774,6 +982,8 @@ def main() -> int:
         test_relay_service(tmp_root)
         test_relay_size_limit(tmp_root)
         test_bailian_transcription(tmp_root)
+        test_bailian_text_key_words(tmp_root)
+        test_bailian_network_error(tmp_root)
         test_bailian_failure_still_deletes(tmp_root)
         test_context_fallback(tmp_root)
         test_engine_routing()
