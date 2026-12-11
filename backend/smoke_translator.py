@@ -57,6 +57,9 @@ FAILED: list[str] = []
 
 FAKE_KEY = "sk-ws-FAKEKEY0123456789abcdef"
 FAKE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# Pass 1.5 的 system 提示词独有标记：mock 据此把「全片纠偏词典」请求从 Pass 2
+# 批译请求里分流出来（两者都是纯文本 content，只靠 content 类型分不动）。
+GLOBAL_PROMPT_MARK = "通读全片剧本"
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -89,19 +92,33 @@ def _err(status: int, message: str) -> _FakeResponse:
 class _MockDashScope:
     """按阶段分发的假百炼端点，并记录每次请求的 url/payload/headers。"""
 
-    def __init__(self, handler) -> None:
+    def __init__(self, handler, global_response: str | None = None, global_error: tuple[int, str] | None = None) -> None:
         self._handler = handler
         self.calls: list[dict[str, Any]] = []
+        # Pass 1.5（全片纠偏词典）的固定回包：默认空词典，避免每个既有用例都要
+        # 额外处理一次请求；需要验证词典合并的用例显式传入回包。
+        self._global_response = global_response
+        self._global_error = global_error
 
     def __call__(self, index: int, url: str, payload: dict, headers: dict) -> _FakeResponse:
-        self.calls.append({"url": url, "payload": payload, "headers": headers})
+        call = {"url": url, "payload": payload, "headers": headers}
+        self.calls.append(call)
+        if self.stage_of(call) == "pass1_5":
+            if self._global_error is not None:
+                return _err(*self._global_error)
+            return _ok(self._global_response or '{"global_glossary": {}}')
         return self._handler(index, url, payload, headers)
 
     # -- 便捷视图 --
     def stage_of(self, call: dict[str, Any]) -> str:
         msgs = call["payload"].get("messages") or []
         content = msgs[1].get("content") if len(msgs) > 1 else None
-        return "pass1" if isinstance(content, list) else "pass2"
+        if isinstance(content, list):
+            return "pass1"
+        system = str(msgs[0].get("content") or "") if msgs else ""
+        if GLOBAL_PROMPT_MARK in system:
+            return "pass1_5"
+        return "pass2"
 
     def by_stage(self, stage: str) -> list[dict[str, Any]]:
         return [c for c in self.calls if self.stage_of(c) == stage]
@@ -1147,6 +1164,146 @@ async def check_v3_2_knobs() -> None:
             os.environ["KCLIP_LLM_MODEL"] = saved_model
 
 
+async def check_global_glossary_pass() -> None:
+    """v3.3 Pass 1.5：全片通读产出纠偏词典，注入 Pass 2 且不压过用户手动词表。"""
+    # 每个 Pass 2 批次都回「译{id}」，Pass 1.5 由 _MockDashScope 统一应答。
+    def handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        text = str((payload.get("messages") or [{}, {}])[1].get("content") or "")
+        head = text.split("请翻译以下字幕（仅输出这些 id 的 JSON）：")[1]
+        head = head.split("以下是紧接着的后续原文")[0]
+        rows = []
+        for row in head.splitlines():
+            row = row.strip()
+            if not (row.startswith("[") and "]" in row):
+                continue
+            try:
+                rows.append({"id": int(row[1 : row.index("]")]), "zh": "译"})
+            except ValueError:
+                continue
+        return _ok(json.dumps({"translations": rows}, ensure_ascii=False))
+
+    global_body = json.dumps(
+        {
+            "global_glossary": {
+                "다혜": "李多熙",
+                "다희": "李多熙",
+                "유진스": "NewJeans",
+                "용엽": "申东烨",
+            }
+        },
+        ensure_ascii=False,
+    )
+
+    # ---- 1) Pass 1.5 被调用，词典合进 Pass 2 的 system 提示词 ----
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=4)
+    mock = _MockDashScope(handler, global_response=global_body)
+    with _patched_post(mock):
+        await translator.translate(
+            _make_items(8), video_meta={"title": "SNL 코리아 시즌4 이다희 편"}
+        )
+
+    pass1_5_calls = mock.by_stage("pass1_5")
+    check("Pass 1.5 恰好调用 1 次", len(pass1_5_calls) == 1, str(len(pass1_5_calls)))
+    if pass1_5_calls:
+        p15_user = mock.user_text(pass1_5_calls[0])
+        p15_system = mock.system_text(pass1_5_calls[0])
+        check(
+            "Pass 1.5 送入全片剧本原文（含 [id] 行）",
+            "[1] 한국어 문장 1" in p15_user and "[8] 한국어 문장 8" in p15_user,
+            str([line for line in p15_user.splitlines() if line.startswith("[")][:3]),
+        )
+        check(
+            "Pass 1.5 携带 Pass 1 背景简报与已识别术语",
+            "全片背景简报：一档韩国综艺访谈节目" in p15_user and "김치=>泡菜" in p15_user,
+            p15_user.splitlines()[1] if len(p15_user.splitlines()) > 1 else "",
+        )
+        check(
+            "Pass 1.5 携带视频标题（用于判定人物/节目）",
+            "视频标题：SNL 코리아 시즌4 이다희 편" in p15_user,
+            str([l for l in p15_user.splitlines() if l.startswith("视频标题")]),
+        )
+        check(
+            "Pass 1.5 要求输出 global_glossary 的 JSON 契约",
+            "global_glossary" in p15_system and "JSON" in p15_system,
+            p15_system[:120],
+        )
+
+    pass2_systems = [mock.system_text(c) for c in mock.by_stage("pass2")]
+    check("Pass 2 批次全部拿到纠偏词典", bool(pass2_systems))
+    check(
+        "Pass 1.5 词条进入 Pass 2 全部批次的 system 提示词",
+        all("다혜 => 李多熙" in s and "유진스 => NewJeans" in s for s in pass2_systems),
+        str(pass2_systems[0][-200:] if pass2_systems else ""),
+    )
+
+    # ---- 2) 用户手动 glossary 优先级最高，不被 Pass 1.5 与 Pass 1 覆盖 ----
+    manual = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=8)
+    mock2 = _MockDashScope(handler, global_response=global_body)
+    with _patched_post(mock2):
+        await manual.translate(_make_items(4), glossary={"다혜": "我自定的多熙"})
+
+    manual_system = mock2.system_text(mock2.by_stage("pass2")[0])
+    check(
+        "用户手动 glossary 压过 Pass 1.5",
+        "다혜 => 我自定的多熙" in manual_system and "다혜 => 李多熙" not in manual_system,
+        manual_system[-200:],
+    )
+    check(
+        "用户未覆盖的 Pass 1.5 词条仍然保留",
+        "다희 => 李多熙" in manual_system and "유진스 => NewJeans" in manual_system,
+        manual_system[-200:],
+    )
+    check(
+        "用户手动词表只替换命中的那一条键，同名词条不被连带覆盖",
+        manual_system.count("李多熙") == 1,
+        str([l for l in manual_system.splitlines() if "李多熙" in l]),
+    )
+    check(
+        "Pass 1 自动术语与 Pass 1.5 词表共存（互不抢占）",
+        "김치 => 泡菜" in manual_system and "신세계 => 新世界" in manual_system,
+        str([l for l in manual_system.splitlines() if "=>" in l][:4]),
+    )
+
+    # ---- 2b) 同一键在 Pass 1 与 Pass 1.5 都出现时，Pass 1.5 覆盖 Pass 1 ----
+    overlap_body = json.dumps(
+        {"global_glossary": {"김치": "辛奇（全片统一）"}}, ensure_ascii=False
+    )
+    overlap = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=4)
+    mock4 = _MockDashScope(handler, global_response=overlap_body)
+    with _patched_post(mock4):
+        await overlap.translate(_make_items(4))
+    overlap_system = mock4.system_text(mock4.by_stage("pass2")[0])
+    check(
+        "同一键 Pass 1.5 覆盖 Pass 1 自动术语",
+        "김치 => 辛奇（全片统一）" in overlap_system and "김치 => 泡菜" not in overlap_system,
+        str([l for l in overlap_system.splitlines() if l.startswith("- 김치")]),
+    )
+
+    # ---- 3) Pass 1.5 异常时无痛降级：跳过词典、Pass 2 照常翻完 ----
+    broken = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=4)
+    mock3 = _MockDashScope(handler, global_response=None, global_error=(500, "internal error"))
+    with _patched_post(mock3):
+        out = await broken.translate(_make_items(8))
+
+    check(
+        "Pass 1.5 失败后 Pass 2 仍完整翻完",
+        len(out) == 8 and all(item.zh == "译" for item in out),
+        f"{len(out)} / {[i.zh for i in out]}" if out else "空",
+    )
+    check(
+        "Pass 1.5 失败不记入兜底 id",
+        broken.last_fallback_ids == [],
+        str(broken.last_fallback_ids),
+    )
+    check(
+        "Pass 1.5 失败时 Pass 2 仍只注入 Pass 1 自动术语",
+        "신세계 => 新世界" in mock3.system_text(mock3.by_stage("pass2")[0]),
+        mock3.system_text(mock3.by_stage("pass2")[0])[-200:],
+    )
+
+
 async def main() -> int:
     await check_missing_api_key()
     await check_no_key_leak()
@@ -1165,6 +1322,7 @@ async def main() -> int:
     await check_orchestrator_broadcast()
     await check_bgm_row_filtering()
     await check_v3_2_knobs()
+    await check_global_glossary_pass()
     if "--live" in sys.argv:
         await check_live()
     print()

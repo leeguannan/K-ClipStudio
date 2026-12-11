@@ -153,6 +153,25 @@ _COHERENT_GAP_SECONDS = 0.25
 # 过短片段向前贴靠时允许的最大词间间隔（秒）。
 _TAIL_ATTACH_GAP_SECONDS = 0.35
 
+# ---- v3.3 时间轴整形（收尾统一清理闪屏碎词与时间戳重叠）-------------------
+
+# 时长低于该值的条目在整形阶段尝试并入邻接条目。百炼 ``sentences[]`` 出现
+# ``begin_time == end_time`` 时，:func:`_append_item` 只兜底补 50ms，于是
+# ``오케이.`` / ``아.`` / ``어!`` 这类单字应答会在成片上一闪而过。
+SHORT_ITEM_ATTACH_SECONDS = 0.7
+# 邻接合并允许的最大词间间隔（秒）。与 ``_TAIL_ATTACH_GAP_SECONDS`` 同量级。
+SHORT_ITEM_ATTACH_GAP_SECONDS = 0.35
+# 合并后的条目时长上限（秒）：超过它宁可留两条，也不造出一坨长句。
+SHORT_ITEM_ATTACH_MAX_SECONDS = 4.5
+# 独立超短条的最小可视时长（秒）：低于它的条目向右延长 end。
+MIN_VISIBLE_SECONDS = 0.6
+# 延长 end 时给下一条留的最小间隙（秒），避免把下一条压出零时长。
+MIN_VISIBLE_GUARD_SECONDS = 0.02
+# 防重叠时把 ``prev.end`` 收缩到 ``curr.start`` 的前提：prev 仍不短于该值。
+OVERLAP_MIN_PREV_SECONDS = 0.25
+# 防重叠时顺延 ``curr.start`` 后，curr 至少保留的时长（秒）。
+OVERLAP_MIN_CURR_SECONDS = 0.05
+
 # 提取 WAV 的固定文件名与 demucs 工作目录名（都在任务 workdir 内）。
 _WAV_NAME = "audio_16k.wav"
 _VOCALS_NAME = "vocals_16k.wav"
@@ -1431,7 +1450,180 @@ def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleI
             continue
         pending.append(segment)
     flush_pending()
-    return items
+    return _shape_timeline(items, language)
+
+
+def _shape_timeline(items: list[SubtitleItem], language: str = "ko") -> list[SubtitleItem]:
+    """收尾时间轴整形：消灭闪屏碎词与时间戳重叠，重排连续 id。
+
+    **v3.3**：百炼 ``sentences[]`` 单句 ``begin_time == end_time`` 时，整句保留
+    路径（``verbatim``）跳过词流管线里的 :func:`_merge_short_segments`，于是
+    ``오케이.`` / ``아.`` / ``어!`` / ``좋아!`` 会以 0.05s 的闪屏条目漏到成片上，
+    部分相邻条目起点还与上一条重叠。三步整形（不改变句级语义与文本内容）：
+
+    1. :func:`_attach_short_items`——超短条（< 0.7s）并入间隔更小的邻接条目；
+    2. :func:`_extend_short_items`——仍独立存在的超短条把 ``end`` 延长到最小可视时长；
+    3. :func:`_resolve_overlaps`——按 ``start`` 排序后做一次防重叠扫描。
+
+    最后按新顺序重排 ``id``，保证从 0 严格连续递增。
+    """
+    # 先按 start 升序统一一次：百炼偶有单句时间戳错位（碎词的 start 反而晚于
+    # 下一条），若沿用转写顺序判断「相邻」，合并出的文本顺序与观众听到的相反。
+    # sorted 是稳定排序，start 相同的条目保持转写顺序。
+    ordered = sorted(
+        (item.model_copy() for item in items), key=lambda row: (row.start, row.end)
+    )
+    shaped = _attach_short_items(ordered, language)
+    shaped = _extend_short_items(shaped)
+    shaped = _resolve_overlaps(shaped)
+    for new_id, item in enumerate(shaped):
+        item.id = new_id
+    return shaped
+
+
+def _item_duration(item: SubtitleItem) -> float:
+    """条目时长（秒），不低于 0。"""
+    return max(0.0, item.end - item.start)
+
+
+def _join_item_texts(left: str, right: str, language: str = "ko") -> str:
+    """把两条条目的原文拼成一条，沿用 :func:`_compose_text` 的语种规则。
+
+    韩语按空格分词；日语（含假名）紧凑拼接，仅当相邻两侧都是 ASCII 字母
+    数字时保留一个空格；两侧都为空时返回其一。
+    """
+    left = left.strip()
+    right = right.strip()
+    if not left:
+        return right
+    if not right:
+        return left
+    tokens = [left, right]
+    if _is_japanese_segment(tokens, language):
+        return _join_japanese_tokens(tokens)
+    return f"{left} {right}"
+
+
+def _attach_short_items(
+    items: list[SubtitleItem], language: str = "ko"
+) -> list[SubtitleItem]:
+    """把过短条目并入间隔更小的邻接条目（同时作用于 ``verbatim`` 条目）。
+
+    规则：
+    - 只处理时长 < :data:`SHORT_ITEM_ATTACH_SECONDS` 的条目；
+    - 与前一/后一条的间隔都 < :data:`SHORT_ITEM_ATTACH_GAP_SECONDS` 时，
+      并入**间隔更小**的那一条（间隔相同优先并前一条：保持说话人断句）；
+    - 合并后总时长不得超过 :data:`SHORT_ITEM_ATTACH_MAX_SECONDS`；
+    - 起止时间取两者外包络 ``[min_start, max_end]``。
+
+    前置条件（必要条件）：被并条与目标条必须在时间上相邻，中间不能隔着
+    另一条正常条目——否则会把两段不相邻的台词糊成一句。
+    """
+    if len(items) <= 1:
+        return list(items)
+
+    work = [item.model_copy() for item in items]
+    merged = True
+    while merged and len(work) > 1:
+        merged = False
+        for index, item in enumerate(work):
+            if _item_duration(item) >= SHORT_ITEM_ATTACH_SECONDS:
+                continue
+            prev_item = work[index - 1] if index > 0 else None
+            next_item = work[index + 1] if index + 1 < len(work) else None
+            prev_gap = (
+                item.start - prev_item.end if prev_item is not None else float("inf")
+            )
+            next_gap = (
+                next_item.start - item.end if next_item is not None else float("inf")
+            )
+            candidates: list[tuple[float, int, SubtitleItem]] = []
+            if prev_item is not None and prev_gap < SHORT_ITEM_ATTACH_GAP_SECONDS:
+                candidates.append((max(prev_gap, 0.0), 0, prev_item))
+            if next_item is not None and next_gap < SHORT_ITEM_ATTACH_GAP_SECONDS:
+                candidates.append((max(next_gap, 0.0), 1, next_item))
+            if not candidates:
+                continue
+            # 间隔更小的优先；间隔相同时并前一条（保持说话人断句）。
+            candidates.sort(key=lambda row: (row[0], row[1]))
+            _, direction, neighbour = candidates[0]
+            start = min(item.start, neighbour.start)
+            end = max(item.end, neighbour.end)
+            if end - start > SHORT_ITEM_ATTACH_MAX_SECONDS:
+                continue
+            combined = SubtitleItem(
+                id=0,
+                start=start,
+                end=end,
+                ko=(
+                    _join_item_texts(neighbour.ko, item.ko, language)
+                    if direction == 0
+                    else _join_item_texts(item.ko, neighbour.ko, language)
+                ),
+                zh="",
+            )
+            if direction == 0:
+                work[index - 1 : index + 1] = [combined]
+            else:
+                work[index : index + 2] = [combined]
+            merged = True
+            break
+    return work
+
+
+def _extend_short_items(items: list[SubtitleItem]) -> list[SubtitleItem]:
+    """把仍独立存在的超短条延长到最小可视时长。
+
+    延长 ``end`` 时不得侵入下一条的 ``start``（至少留
+    :data:`MIN_VISIBLE_GUARD_SECONDS` 间隙）；最后一条没有下一条，直接延长。
+    够不着最小可视时长时，延到允许的最大值即可（不强行压缩下一条）。
+    """
+    shaped: list[SubtitleItem] = []
+    total = len(items)
+    for index, item in enumerate(items):
+        current = item.model_copy()
+        if _item_duration(current) < MIN_VISIBLE_SECONDS:
+            limit = current.start + MIN_VISIBLE_SECONDS
+            if index + 1 < total:
+                limit = min(
+                    limit, items[index + 1].start - MIN_VISIBLE_GUARD_SECONDS
+                )
+            if limit > current.end:
+                current.end = round(limit, _TIME_ROUND)
+        shaped.append(current)
+    return shaped
+
+
+def _resolve_overlaps(items: list[SubtitleItem]) -> list[SubtitleItem]:
+    """按 ``start`` 升序排序后做一次防重叠与零时长扫描。
+
+    - ``curr.start < prev.end``（时间戳重叠）时，优先把 ``prev.end`` 收缩到
+      ``curr.start``，前提是收缩后 ``prev`` 仍不短于
+      :data:`OVERLAP_MIN_PREV_SECONDS`；
+    - 收缩会压坏 ``prev`` 时改为顺延 ``curr.start = prev.end``，并保证
+      ``curr.end >= curr.start + 0.05``；
+    - 任何 ``end <= start`` 的条目都补齐到 ``start + 0.05``（SubtitleItem
+      只校验 ``end >= start``，零时长条目会在成片上闪出半帧）。
+    """
+    if not items:
+        return []
+    ordered = sorted(
+        (item.model_copy() for item in items), key=lambda row: (row.start, row.end)
+    )
+    shaped: list[SubtitleItem] = []
+    for item in ordered:
+        if shaped:
+            prev = shaped[-1]
+            if item.start < prev.end:
+                shrunk_end = round(item.start, _TIME_ROUND)
+                if shrunk_end - prev.start >= OVERLAP_MIN_PREV_SECONDS:
+                    prev.end = shrunk_end
+                else:
+                    item.start = round(prev.end, _TIME_ROUND)
+        if item.end < item.start + OVERLAP_MIN_CURR_SECONDS:
+            item.end = round(item.start + OVERLAP_MIN_CURR_SECONDS, _TIME_ROUND)
+        shaped.append(item)
+    return shaped
 
 
 def _append_item(

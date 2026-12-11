@@ -11,12 +11,14 @@ import {
   CircleAlert,
   CircleCheck,
   Download,
+  FileText,
   LoaderCircle,
   Trash2,
 } from "lucide-react";
 
 import { api } from "../api/client";
 import { statusLabel } from "../lib/format";
+import { downloadText, formatSrt, safeFileName } from "../lib/subtitleExport";
 import type { TaskResponse } from "../types/api";
 import { actionFeedbackClass } from "../types/ui";
 import type { ActionState } from "../types/ui";
@@ -44,6 +46,25 @@ export function ExportPanel({
   }, [task.id]);
 
   const completed = task.status === "COMPLETED";
+  /** 成片阶段顺手导出字幕：字幕为空（还没翻译 / 被清空）时按钮置灰。 */
+  const hasSubtitles = task.subtitles.length > 0;
+
+  /**
+   * 导出成片配套的 .srt 外挂字幕。
+   *
+   * 这里取的是**任务已保存的字幕**（`task.subtitles`），与校对台那个按钮
+   * 不同——那个取编辑器里的未保存草稿。成片阶段要匹配的是已经烧录进视频的
+   * 那一版，用库里的才是对的。
+   */
+  const handleExportSrt = () => {
+    if (!hasSubtitles) return;
+    const base = safeFileName((task.title ?? "").trim() || task.id, task.id);
+    downloadText(
+      formatSrt(task.subtitles, "zh"),
+      `${base}.srt`,
+      "application/x-subrip;charset=utf-8",
+    );
+  };
 
   /** 未完成时的原因说明。 */
   const notReadyReason = task.error
@@ -123,14 +144,33 @@ export function ExportPanel({
             <h3 className="mb-2 text-sm font-medium text-zinc-200">
               下载 1080p MP4 到硬盘
             </h3>
-            <a
-              href={api.downloadUrl(task.id)}
-              download={`${task.title ?? task.id}.mp4`}
-              className="studio-btn"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-              下载 MP4
-            </a>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={api.downloadUrl(task.id)}
+                download={`${task.title ?? task.id}.mp4`}
+                className="studio-btn"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                下载 MP4
+              </a>
+              <button
+                type="button"
+                onClick={handleExportSrt}
+                disabled={!hasSubtitles}
+                title={
+                  hasSubtitles
+                    ? "导出与成片配套的纯中文 .srt 外挂字幕"
+                    : "该任务还没有已保存的字幕"
+                }
+                className="studio-btn disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <FileText className="h-4 w-4" aria-hidden="true" />
+                导出 .srt 字幕
+              </button>
+            </div>
+            <p className="mt-2 text-xs text-zinc-500">
+              外挂字幕与成片同源（已保存的字幕表），播放器里可直接切换显示。
+            </p>
           </div>
         </>
       ) : (

@@ -232,6 +232,12 @@ export function TaskDetail({
             rendering={actions.render.pending}
             renderState={actions.render.state}
             subtitleStyle={recipe.subtitle_style}
+            exportMeta={{
+              title: task.title ?? undefined,
+              sourceUrl: task.source_url,
+              sourceLanguage: task.source_language,
+              demucsEnabled: task.demucs_enabled,
+            }}
           />
         ) : null}
 

@@ -31,7 +31,9 @@ import {
 } from "react";
 import {
   CircleAlert,
+  Download,
   Film,
+  FileText,
   LoaderCircle,
   LocateFixed,
   Plus,
@@ -41,6 +43,13 @@ import {
 
 import { api } from "../api/client";
 import { formatSeconds, parseTimecode, roundTenth } from "../lib/format";
+import {
+  downloadText,
+  formatDebugTxt,
+  formatSrt,
+  safeFileName,
+  type DebugTxtMeta,
+} from "../lib/subtitleExport";
 import { DEFAULT_SUBTITLE_STYLE } from "../lib/recipe";
 import type { SubtitleItem, SubtitleStyleConfig } from "../types/api";
 import { actionFeedbackClass } from "../types/ui";
@@ -61,6 +70,12 @@ export interface SubtitleEditorProps {
   renderState: ActionState;
   /** 二创配方的字幕样式：字号 / 主色 / 描边色 / 底部边距，缺省回退默认样式。 */
   subtitleStyle?: SubtitleStyleConfig;
+  /**
+   * 导出对照 `.txt` 的头部元信息（标题 / 源链接 / 源语种 / 人声分离）。
+   *
+   * 可选：父组件没传时导出的 txt 只有字幕本体，功能不降级、只是少了溯源信息。
+   */
+  exportMeta?: DebugTxtMeta;
 }
 
 /**
@@ -444,6 +459,7 @@ export function SubtitleEditor({
   rendering,
   renderState,
   subtitleStyle,
+  exportMeta,
 }: SubtitleEditorProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   /** 播放器容器元素：测量显示宽度，字幕字号按此等比缩放。 */
@@ -550,6 +566,42 @@ export function SubtitleEditor({
   // 总时长取所有字幕结束时间的最大值：改了中间某条的结束时间，统计也要跟着变。
   const totalDuration = subtitles.reduce((max, s) => Math.max(max, s.end), 0);
   const hasSubtitles = subtitles.length > 0;
+
+  /**
+   * 导出文件名主干：优先用视频标题，缺失时退回任务 id。
+   *
+   * 用 `useMemo` 而不是每次点击现算：标题可能含空格与特殊符号，
+   * 清洗一次的代价比每次点击都跑正则小，且保证两次导出文件名一致。
+   */
+  const exportBaseName = useMemo(() => {
+    const title = (exportMeta?.title ?? "").trim();
+    return safeFileName(title || taskId, taskId || "subtitles");
+  }, [exportMeta?.title, taskId]);
+
+  /**
+   * 导出纯中文外挂字幕。
+   *
+   * 取的是**当前草稿** `subtitles`——不是上次保存的版本：用户改了一个字还没点
+   * 保存就导出，拿到的必须是改过的内容，否则这个按钮没有存在意义。
+   */
+  const handleExportSrt = useCallback(() => {
+    if (!subtitles.length) return;
+    downloadText(
+      formatSrt(subtitles, "zh"),
+      `${exportBaseName}.srt`,
+      "application/x-subrip;charset=utf-8",
+    );
+  }, [subtitles, exportBaseName]);
+
+  /** 导出对照 `.txt`：带标题 / 源链接 / 源语种 / 人声分离等复盘信息。 */
+  const handleExportTxt = useCallback(() => {
+    if (!subtitles.length) return;
+    downloadText(
+      formatDebugTxt(subtitles, exportMeta),
+      `${exportBaseName}.对照.txt`,
+      "text/plain;charset=utf-8",
+    );
+  }, [subtitles, exportMeta, exportBaseName]);
 
   /** 跳转到字幕起点并连续播放（不做单句循环）。 */
   const jumpTo = useCallback((item: SubtitleItem) => {
@@ -743,6 +795,34 @@ export function SubtitleEditor({
         <div className="flex items-center gap-3 text-xs text-zinc-400">
           <span>{subtitles.length} 条字幕</span>
           <span>总时长 {formatSeconds(totalDuration)}</span>
+          <button
+            type="button"
+            onClick={handleExportSrt}
+            disabled={!hasSubtitles}
+            title={
+              hasSubtitles
+                ? "导出纯中文标准外挂字幕（.srt），与当前编辑内容实时同步"
+                : "还没有字幕可导出"
+            }
+            className="studio-btn px-2 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            导出 .srt
+          </button>
+          <button
+            type="button"
+            onClick={handleExportTxt}
+            disabled={!hasSubtitles}
+            title={
+              hasSubtitles
+                ? "导出中韩对照文本（.txt），便于复盘与分享"
+                : "还没有字幕可导出"
+            }
+            className="studio-btn px-2 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+            导出对照 .txt
+          </button>
           <button
             type="button"
             onClick={() => setAddingSubtitle((prev) => !prev)}

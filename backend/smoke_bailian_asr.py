@@ -1076,6 +1076,152 @@ def test_sentence_verbatim_and_noise() -> None:
     )
 
 
+def test_timeline_shaping() -> None:
+    """v3.3：0ms 闪屏碎词与时间戳重叠必须被收尾整形消灭。
+
+    实测长片导出里发现：百炼 ``sentences[]`` 返回 ``begin_time == end_time``
+    时，整句保留路径（``verbatim``）绕过了词流管线的 ``_merge_short_segments``，
+    于是 ``오케이.`` / ``아.`` / ``어!`` / ``맞아.`` / ``좋아!`` 以 0.05s 的
+    闪屏条目漏到成片上，部分相邻条目起点还压在上一条的尾巴里。
+    """
+    print("\n== 时间轴整形：闪屏碎词与时间戳重叠（v3.3）==")
+
+    # 1) 构造带 0ms 碎词与起止重叠的百炼返回值。
+    #    - `오케이.` 是 begin==end 的 0ms 单句，且 start(12.5) 晚于下一条
+    #      的 start(12.3) —— 直接输出就是"先播下一条、再闪回碎词"；
+    #    - `아.` 同样是 0ms，与下一条 20.05 起点只差 0.05s。
+    payload: dict[str, Any] = {
+        "transcripts": [
+            {
+                "channel_id": 0,
+                "content_duration_in_milliseconds": 30000,
+                "sentences": [
+                    {
+                        "begin_time": 10000,
+                        "end_time": 12000,
+                        "text": "진짜 재밌었어요",
+                        "words": [],
+                    },
+                    {
+                        "begin_time": 12500,
+                        "end_time": 12500,
+                        "text": "오케이.",
+                        "words": [],
+                    },
+                    {
+                        "begin_time": 12300,
+                        "end_time": 14000,
+                        "text": "다음으로 넘어갈게요",
+                        "words": [],
+                    },
+                    {
+                        "begin_time": 20000,
+                        "end_time": 20000,
+                        "text": "아.",
+                        "words": [],
+                    },
+                    {
+                        "begin_time": 20050,
+                        "end_time": 22000,
+                        "text": "왜 그러세요",
+                        "words": [],
+                    },
+                    {
+                        "begin_time": 28000,
+                        "end_time": 28000,
+                        "text": "좋아!",
+                        "words": [],
+                    },
+                ],
+            }
+        ]
+    }
+    items = asr_mod.build_subtitles(
+        asr_mod._normalize_bailian_transcript(payload), "ko"
+    )
+
+    # 2) 不再有 0.05s / 0.08s 级别的闪屏碎片。
+    shortest = min((item.end - item.start for item in items), default=0.0)
+    check(
+        shortest >= 0.2,
+        f"最短条目时长已脱离 0.05s 闪屏档（实际 {shortest:.3f}s）",
+    )
+    check(
+        not [item for item in items if abs((item.end - item.start) - 0.05) < 1e-6],
+        "不存在 0.05s 的兜底碎词",
+    )
+
+    # 3) 全程严格单调非重叠，且每条都有正的可见时长。
+    check(
+        all(items[i].end <= items[i + 1].start for i in range(len(items) - 1)),
+        f"相邻条目严格非重叠（实际 {[(i.start, i.end) for i in items]}）",
+    )
+    check(
+        all(item.end > item.start for item in items),
+        f"每条时长都大于零（实际 {[(i.start, i.end, i.ko) for i in items]}）",
+    )
+    check(
+        [item.id for item in items] == list(range(len(items))),
+        f"id 严格从 0 连续递增（实际 {[i.id for i in items]}）",
+    )
+
+    # 4) 内容无损：碎词是被并进相邻条目，不是被丢掉。
+    joined = " ".join(item.ko for item in items)
+    for token in ("오케이.", "아.", "좋아!"):
+        check(token in joined, f"碎词 {token!r} 被并入邻接条目而非丢弃")
+    check(
+        any(item.end - item.start >= 0.6 - 1e-6 for item in items),
+        "至少存在被延长到最小可视时长的条目",
+    )
+
+    # 5) 最后一条没有下一条，直接向右延长到最小可视时长。
+    last = items[-1]
+    check(
+        last.end - last.start >= 0.6 - 1e-6,
+        f"末条被延长到最小可视时长（实际 {last.end - last.start:.3f}s）",
+    )
+
+    # 6) 不可合并的超短条（前后都隔得太远）必须靠延长保住，而不是被删。
+    lone_payload: dict[str, Any] = {
+        "transcripts": [
+            {
+                "channel_id": 0,
+                "content_duration_in_milliseconds": 20000,
+                "sentences": [
+                    {
+                        "begin_time": 0,
+                        "end_time": 0,
+                        "text": "어!",
+                        "words": [],
+                    },
+                    {
+                        "begin_time": 5000,
+                        "end_time": 8000,
+                        "text": "멀리 떨어진 다음 대사",
+                        "words": [],
+                    },
+                ],
+            }
+        ]
+    }
+    lone_items = asr_mod.build_subtitles(
+        asr_mod._normalize_bailian_transcript(lone_payload), "ko"
+    )
+    check(
+        [item.ko for item in lone_items] == ["어!", "멀리 떨어진 다음 대사"],
+        f"远距离碎词不被错误合并（实际 {[i.ko for i in lone_items]}）",
+    )
+    check(
+        lone_items[0].end - lone_items[0].start >= 0.6 - 1e-6,
+        f"远距离碎词被延长到最小可视时长（实际 "
+        f"{lone_items[0].end - lone_items[0].start:.3f}s）",
+    )
+    check(
+        lone_items[0].end <= lone_items[1].start,
+        f"延长未侵入下一条起点（实际 {lone_items[0].end} <= {lone_items[1].start}）",
+    )
+
+
 def test_prompt_sanitization(tmp_root: Path) -> None:
     print("\n== 提示词净化（英文前缀不再透传给 mlx-whisper）==")
     prompt = build_source_prompt(
@@ -1177,6 +1323,7 @@ def main() -> int:
         test_context_fallback(tmp_root)
         test_engine_routing()
         test_sentence_verbatim_and_noise()
+        test_timeline_shaping()
         test_prompt_sanitization(tmp_root)
 
     print()

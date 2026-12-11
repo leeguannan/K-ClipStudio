@@ -79,6 +79,18 @@ BGM_MARKER = "[BGM]"
 # Pass 1 结束时的阶段进度占比，其余留给 Pass 2 的批译。
 PASS1_PROGRESS_END = 15.0
 
+# ---- v3.3 Pass 1.5：全片剧本通读 & 全局专名/同音纠偏表 -------------------
+
+# Pass 1.5 开关：默认开启。``KCLIP_ENABLE_GLOBAL_GLOSSARY=0`` 可整条关闭。
+ENABLE_GLOBAL_GLOSSARY_ENV = "KCLIP_ENABLE_GLOBAL_GLOSSARY"
+# 一次送入 Pass 1.5 通读的最大条目数。常规 4~15 分钟综艺（几百条）一次性送
+# 得进去；超过该上限时均匀抽样，避免把上下文撑爆也避免逐批调用变贵。
+GLOBAL_GLOSSARY_MAX_ROWS = 300
+# 抽样时每条原文的最大字符数：通读只需要认出专名，不需要完整台词。
+GLOBAL_GLOSSARY_ROW_MAX_CHARS = 80
+# Pass 1.5 的进度占比（介于 Pass 1 结束与 Pass 2 开始之间）。
+PASS1_5_PROGRESS = 18.0
+
 # 服务级错误（429/5xx/网络）的退避序列：1s → 2s → 4s。
 _RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 
@@ -240,16 +252,36 @@ class SubtitleTranslator:
                 on_progress=on_progress,
                 source_language=language,
             )
-            merged_glossary = {**auto_glossary, **user_glossary}
+            # ---- Pass 1.5：全片剧本通读 & 全局专名/同音纠偏表 ----
+            # Pass 2 逐批翻，批与批之间没有共享记忆：同一个人名会前批译「多熙」
+            # 后批译「多惠」，同一个组合会前批音译 Yujins 后批译 NewJeans。
+            # 先让文本模型把全片剧本通读一遍、把专名与同音误听锁死，再把词表
+            # 注入 Pass 2 的全部批次，跨批一致性才有共同锚点。
+            if on_progress:
+                on_progress(PASS1_PROGRESS_END, "正在通读全片剧本，锁定专名与其错听变体")
+            global_glossary = await self._global_glossary_pass(
+                items=results,
+                show_brief=brief,
+                auto_glossary=auto_glossary,
+                video_meta=video_meta,
+                source_language=language,
+            )
+            # 合并优先级（后者不覆盖前者）：用户手动 > Pass 1.5 全局 > Pass 1 自动。
+            merged_glossary = {
+                **auto_glossary,
+                **global_glossary,
+                **user_glossary,
+            }
             # 缓存本次 Pass 1 产物：AI 解说混剪模式紧接着要用它做导演规划，
             # 复用可避免重复抽关键帧多花一次视觉 API 费用。
             self.last_visual_context = {
                 "show_brief": brief,
                 "auto_glossary": auto_glossary,
+                "global_glossary": global_glossary,
                 "scene_notes": scene_notes,
             }
             if on_progress:
-                on_progress(PASS1_PROGRESS_END, "背景简报就绪，开始批量精译")
+                on_progress(PASS1_5_PROGRESS, "全局纠偏词典就绪，开始批量精译")
 
             # ---- Pass 2：带上下文的批量精译 ----
             fallback_ids: list[int] = []
@@ -287,8 +319,8 @@ class SubtitleTranslator:
                         fallback_ids.append(item.id)
                 done = min(end, total)
                 if on_progress:
-                    span = 100.0 - PASS1_PROGRESS_END
-                    percent = PASS1_PROGRESS_END + span * done / total
+                    span = 100.0 - PASS1_5_PROGRESS
+                    percent = PASS1_5_PROGRESS + span * done / total
                     on_progress(
                         round(percent, 2),
                         f"翻译批次 {start // self.batch_size + 1}/{total_batches}",
@@ -459,6 +491,141 @@ class SubtitleTranslator:
                     }
                 )
         return show_brief, glossary, notes
+
+    # ---- Pass 1.5：全片剧本通读 & 全局专名/同音纠偏表 --------------------
+
+    async def _global_glossary_pass(
+        self,
+        *,
+        items: list[SubtitleItem],
+        show_brief: str,
+        auto_glossary: dict[str, str],
+        video_meta: dict[str, Any] | None,
+        source_language: SourceLanguage = "ko",
+    ) -> dict[str, str]:
+        """通读全片剧本，产出跨批一致的专名 / 同音纠偏词典。
+
+        **v3.3**：实测 ``qwen4-max`` 单批内翻得很好，但跨批后同一个人名或游戏名
+        会失忆——前文 ``다희`` 译「多熙」、后文错听成 ``다혜`` 变「多惠」；
+        ``뉴진스`` 听成 ``유진스`` 音译成 ``Yujins``；``좋아 게임`` 听成
+        ``조합 게임`` 变「组合游戏」。Pass 2 逐批翻、批间无共享记忆，这类跨批
+        漂移只能靠在批译前一次性通读全片、把专名与错听变体全部锁死到同一中文
+        标准译名来解决。
+
+        **容错是硬要求**：本阶段任何异常（Key/网络/JSON 解析）都只降级为
+        ``{}`` 并打 ``warning``，绝不阻断 Pass 2——它是提质环节，不是必经闸门。
+        """
+        if not env_flag(ENABLE_GLOBAL_GLOSSARY_ENV, True):
+            logger.info("Pass 1.5 全局纠偏词典已通过 %s=0 关闭", ENABLE_GLOBAL_GLOSSARY_ENV)
+            return {}
+        if not items:
+            return {}
+
+        rows = self._sample_global_rows(items)
+        if not rows:
+            return {}
+
+        title = str((video_meta or {}).get("title") or "").strip()
+        prompt = self._build_global_text(
+            title=title,
+            show_brief=show_brief,
+            auto_glossary=auto_glossary,
+            rows=rows,
+            source_language=source_language,
+        )
+        payload = {
+            "model": self.text_model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": _global_system_prompt(source_language),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+            "response_format": {"type": "json_object"},
+            "enable_thinking": False,
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=self.request_timeout) as client:
+                raw = await self._request_chat(client, payload)
+            parsed = self._parse_json_object(raw)
+        except Exception as exc:  # noqa: BLE001
+            # 提质环节绝不阻断主链路：降级为空词典，Pass 2 用 Pass 1 + 用户词表照常翻。
+            # 这里刻意捕获所有异常而不只是 httpx/ValueError：_request_chat 在鉴权、
+            # 限流、内容审查等各分支抛的异常类型并不统一，漏掉一种就会让一次词典
+            # 提取失败整集翻译失败——那是本阶段绝不能承担的代价。
+            logger.warning(
+                "Pass 1.5 全局纠偏词典提取失败（已降级为不注入全片词典）：%s",
+                self._scrub(str(exc)),
+            )
+            return {}
+
+        raw_glossary = parsed.get("global_glossary")
+        if not isinstance(raw_glossary, dict):
+            logger.warning(
+                "Pass 1.5 输出缺少 global_glossary 对象（已降级为不注入全片词典）"
+            )
+            return {}
+        glossary: dict[str, str] = {}
+        for key, value in raw_glossary.items():
+            term = str(key).strip()
+            zh = str(value).strip() if value is not None else ""
+            if term and zh:
+                glossary[term] = zh
+        logger.info("Pass 1.5 全局纠偏词典提取 %d 条", len(glossary))
+        return glossary
+
+    @staticmethod
+    def _sample_global_rows(items: list[SubtitleItem]) -> list[SubtitleItem]:
+        """挑送入 Pass 1.5 通读的条目：常规长片全送，过长则均匀抽样。
+
+        4~15 分钟的综艺通常几百条，一次性送得进去；超过
+        :data:`GLOBAL_GLOSSARY_MAX_ROWS` 时均匀抽样，既保住"通读全片"的信息
+        覆盖，也避免把上下文撑爆。
+        """
+        if not items:
+            return []
+        total = len(items)
+        if total <= GLOBAL_GLOSSARY_MAX_ROWS:
+            return list(items)
+        step = total / GLOBAL_GLOSSARY_MAX_ROWS
+        return [items[int(i * step)] for i in range(GLOBAL_GLOSSARY_MAX_ROWS)]
+
+    @staticmethod
+    def _build_global_text(
+        *,
+        title: str,
+        show_brief: str,
+        auto_glossary: dict[str, str],
+        rows: list[SubtitleItem],
+        source_language: SourceLanguage = "ko",
+    ) -> str:
+        """拼装 Pass 1.5 的 user 消息：标题 + 简报 + 自动术语 + 全片精简原文。"""
+        profile = _language_profile(source_language)
+        lines: list[str] = [
+            f"以下是该{profile['content']}视频的全片剧本（{profile['script']}原文，"
+            "已按时间顺序精简）以及已知背景信息。请通读后建立全片统一的译名表。"
+        ]
+        if title:
+            lines.append(f"视频标题：{title}")
+        brief = show_brief.strip()
+        if brief:
+            lines.append(f"全片背景简报：{brief[:800]}")
+        if auto_glossary:
+            known = "、".join(f"{term}=>{zh}" for term, zh in auto_glossary.items())
+            lines.append(f"已识别术语（可补充、可纠正）：{known[:600]}")
+        lines.append("")
+        lines.append(f"全片剧本（{profile['script']}原文）：")
+        for item in rows:
+            text = item.ko.strip()
+            if not text:
+                continue
+            if len(text) > GLOBAL_GLOSSARY_ROW_MAX_CHARS:
+                text = text[:GLOBAL_GLOSSARY_ROW_MAX_CHARS]
+            lines.append(f"[{item.id}] {text}")
+        return "\n".join(lines)
 
     async def _extract_keyframes(
         self,
@@ -1086,6 +1253,50 @@ def _visual_system_prompt(language: str | None) -> str:
 def _batch_system_prompt(language: str | None) -> str:
     """按语种生成 Pass 2 的 system 提示词（不含简报/术语表区块）。"""
     return _BATCH_SYSTEM_PROMPT_TEMPLATE.format(**_language_profile(language))
+
+
+_GLOBAL_SYSTEM_PROMPT_TEMPLATE = """你是{role}的译名统筹。你的任务**不是翻译**，而是通读全片剧本，
+建立一份贯穿全片的统一译名与纠偏词典，供后续逐批翻译时统一参照。
+
+背景：全片原文由语音识别（ASR）自动转写，**同一专名在不同位置常被听成不同写法**
+（同音/近音错词），逐批翻译时各自为战就会译出多个不同中文名，观众会以为是不同的人。
+
+请锁定以下三类词条：
+
+(a) **全片核心人物 / 艺人 / 组合 / 节目常驻**
+    结合视频标题、背景简报与前后文，判断剧中反复出现的人名、艺人、组合、固定
+    角色。把**同一个人/组合的所有 ASR 错听变体**（含明显的同音写法、音译差异、
+    漏字）全部指向同一个中文标准译名。例如：
+      - `다희` / `다혜` / `다이` -> 李多熙
+      - `유진스` -> NewJeans
+      - `용엽` / `동엽` -> 申东烨
+    括号里可以给必要备注。
+
+(b) **本集核心游戏规则 / 综艺黑话 / 文化梗**
+    酒桌游戏名、整集的核心游戏、电影梗、只有本节目才有的固定称呼。
+    例如 `조합 게임` 其实是 `좋아 게임` 的错听，应锁定到该游戏的中文通名。
+
+(c) **贯穿上下文的明显 ASR 同音误听**
+    反复出现、且直译会闹笑话的词（不是人名也算）。只收**有证据的**，
+    拿不准的宁可不收——错误的强制译名比不统一伤害更大。
+
+输出**一个 JSON 对象**，只包含一个字段：
+{{
+  "global_glossary": {{"原片词或ASR错听写法": "统一中文译名（必要纠偏用简短括号备注）"}}
+}}
+
+要求：
+1. 只输出 JSON，不要输出解释、markdown 代码块或多余文字；
+2. 键名必须是**原片原文或它的 ASR 错听写法**（{script}），值必须是中文译名；
+3. 每个错听变体都要**单独列一条键**，让它们全部映射到同一个中文名；
+4. 若全片没有稳定的专名可锁定，输出 `{{"global_glossary": {{}}}}`；
+5. 不要收录普通词汇、语气词与一次性提及的路人。
+""".strip()
+
+
+def _global_system_prompt(language: str | None) -> str:
+    """按语种生成 Pass 1.5 的 system 提示词。"""
+    return _GLOBAL_SYSTEM_PROMPT_TEMPLATE.format(**_language_profile(language))
 
 
 # ---- 小工具 ---------------------------------------------------------------
