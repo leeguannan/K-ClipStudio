@@ -62,6 +62,8 @@ FAKE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 GLOBAL_PROMPT_MARK = "通读全片剧本"
 # 发布文案（v3.4）的 system 提示词独有标记，同样需要一个分流依据。
 PUBLISH_META_MARK = "运营文案专家"
+# 发布文案重试轮次追加的形状复述片段（v3.5 缺陷修复），测试用来区分首轮与重试轮。
+_PUBLISH_META_RETRY_HINT_MARK = "上一轮输出结构错误"
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -1382,9 +1384,13 @@ async def check_publish_meta_generation() -> None:
         check(
             "发布文案走文本模型且关闭思考",
             payload.get("model") == translator.text_model
-            and payload.get("enable_thinking") is False
-            and payload.get("response_format") == {"type": "json_object"},
+            and payload.get("enable_thinking") is False,
             f"model={payload.get('model')} thinking={payload.get('enable_thinking')}",
+        )
+        check(
+            "发布文案默认不发送 response_format（v3.5 缺陷修复）",
+            "response_format" not in payload,
+            str(payload.get("response_format")),
         )
         check(
             "user 消息携带原视频标题与标签",
@@ -1485,6 +1491,135 @@ async def check_publish_meta_generation() -> None:
     )
 
 
+async def check_publish_meta_shape_recovery() -> None:
+    """v3.5：模型把顶层写成裸数组时的重试与开关行为。
+
+    真实缺陷（2026-12-12 生产复现）：``qwen4-max`` 无视 ``response_format``
+    与提示词，直接输出 ``["标题1","标题2","标题3"]``，用户点「生成发布文案」
+    收到「期望 JSON 对象，实际得到 list」。修复后有两条契约要守住：
+
+    1. 首轮拿到裸数组必须**重试**，第二轮拿到合规对象就算成功；
+    2. 两轮都拿数组才失败，且错误文本仍是可读的「期望 JSON 对象…」。
+    """
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+    bare_array = json.dumps(
+        ["被当假小子的她换装后全场男生疯了", "兄弟说她不算女的换条短裤真香"],
+        ensure_ascii=False,
+    )
+    good_object = json.dumps(
+        {
+            "titles": ["他一句反问让全场沉默", "这哥们的嘴是真的不饶人", "李多熙被怼到笑场"],
+            "description": "开场还在聊家常，下一秒就被嘉宾的反问噎住。值得看到最后。",
+            "tags": ["综艺", "爆笑", "李多熙"],
+        },
+        ensure_ascii=False,
+    )
+
+    # ---- 首轮数组、次轮对象 → 应该成功，且恰好 2 次请求 ----
+    replies = [bare_array, good_object]
+    retry_mock = _MockDashScope(
+        lambda index, url, payload, headers: _ok(replies.pop(0) if replies else good_object)
+    )
+    retry_meta = None
+    retry_error: str | None = None
+    with _patched_post(retry_mock):
+        try:
+            retry_meta = await translator.generate_publish_meta(_make_items(4))
+        except TranslatorError as exc:
+            retry_error = str(exc)
+
+    publish_calls = retry_mock.by_stage("publish_meta")
+    check(
+        "裸数组首轮失败后重试成功",
+        retry_meta is not None and len(publish_calls) == 2,
+        f"error={retry_error} calls={len(publish_calls)}",
+    )
+    check(
+        "重试轮次在 user 消息末尾追加形状复述",
+        bool(publish_calls)
+        and _PUBLISH_META_RETRY_HINT_MARK in retry_mock.user_text(publish_calls[-1]),
+        repr(retry_mock.user_text(publish_calls[-1])[-120:] if publish_calls else ""),
+    )
+    check(
+        "首轮 user 消息不带形状复述（避免无谓变长）",
+        bool(publish_calls)
+        and _PUBLISH_META_RETRY_HINT_MARK not in retry_mock.user_text(publish_calls[0]),
+        repr(retry_mock.user_text(publish_calls[0])[-120:] if publish_calls else ""),
+    )
+
+    # ---- 两轮都是数组 → 失败，且只请求 2 次 ----
+    always_mock = _MockDashScope(lambda index, url, payload, headers: _ok(bare_array))
+    always_error: str | None = None
+    with _patched_post(always_mock):
+        try:
+            await translator.generate_publish_meta(_make_items(4))
+        except TranslatorError as exc:
+            always_error = str(exc)
+    always_calls = always_mock.by_stage("publish_meta")
+    check(
+        "两轮都返回裸数组时失败且请求数等于上限",
+        always_error is not None
+        and len(always_calls) == translator_mod.PUBLISH_META_PARSE_ATTEMPTS,
+        f"error={always_error} calls={len(always_calls)}",
+    )
+    check(
+        "失败文本仍是可读的结构错误说明",
+        always_error is not None and "期望 JSON 对象，实际得到 list" in always_error,
+        str(always_error),
+    )
+
+    # ---- 开关：KCLIP_LLM_JSON_MODE=1 时恢复发送 response_format ----
+    for flag, expect_present in (("1", True), ("0", False), ("", False)):
+        saved = os.environ.get(translator_mod.JSON_MODE_ENV)
+        try:
+            if flag:
+                os.environ[translator_mod.JSON_MODE_ENV] = flag
+            else:
+                os.environ.pop(translator_mod.JSON_MODE_ENV, None)
+            probe = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+            forced = probe._apply_json_mode({"model": "m"})
+            plain = probe._apply_json_mode({"model": "m"})
+        finally:
+            if saved is None:
+                os.environ.pop(translator_mod.JSON_MODE_ENV, None)
+            else:
+                os.environ[translator_mod.JSON_MODE_ENV] = saved
+        check(
+            f"KCLIP_LLM_JSON_MODE={flag or '(未设)'} → response_format "
+            f"{'存在' if expect_present else '不存在'}",
+            ("response_format" in forced) is expect_present
+            and ("response_format" in plain) is expect_present
+            and forced.get("model") == "m",
+            str(forced),
+        )
+
+    # ---- 不变量：Pass 1 视觉摘要保留原有 payload 行为 ----
+    # 只验证「没被顺手改坏」：视觉链路实测未受该缺陷影响，修复不该波及它。
+    p1_mock = _MockDashScope(
+        lambda index, url, payload, headers: _ok(
+            json.dumps({"show_brief": "简报", "auto_glossary": {}, "scene_notes": []},
+                       ensure_ascii=False)
+        )
+    )
+    with _patched_post(p1_mock):
+        await SubtitleTranslator(
+            api_key=FAKE_KEY, base_url=FAKE_BASE_URL
+        )._visual_pass(
+            items=_make_items(3),
+            video_path=None,
+            workdir=None,
+            keyframe_dir=None,
+            duration=None,
+            video_meta={},
+        )
+    p1_payloads = [c["payload"] for c in p1_mock.calls if "response_format" in c["payload"]]
+    check(
+        "Pass 1 视觉摘要仍发送 response_format（未受影响，不动）",
+        bool(p1_payloads),
+        f"calls={len(p1_mock.calls)} with_rf={len(p1_payloads)}",
+    )
+
+
 async def main() -> int:
     await check_missing_api_key()
     await check_no_key_leak()
@@ -1505,6 +1640,7 @@ async def main() -> int:
     await check_v3_2_knobs()
     await check_global_glossary_pass()
     await check_publish_meta_generation()
+    await check_publish_meta_shape_recovery()
     if "--live" in sys.argv:
         await check_live()
     print()

@@ -102,6 +102,31 @@ PUBLISH_META_MAX_TITLES = 3
 PUBLISH_META_MAX_TAGS = 10
 # 单条标签的最大字数：超长的「标签」写进话题里没有意义。
 PUBLISH_META_TAG_MAX_CHARS = 12
+# 发布文案的解析轮数：首轮 + 1 次重试。实测去掉 response_format 后仍有约 7%
+# 的输出把顶层写成裸数组（只给三条标题），一次复述式重试几乎全部救回。
+PUBLISH_META_PARSE_ATTEMPTS = 2
+
+# ---- 结构化输出（JSON mode）开关 -------------------------------------------
+# 百炼的 ``response_format={"type": "json_object"}`` 在文本模型上**不是保证，
+# 而是干扰**。2026-12-12 用真实生产字幕实测（每臂 8~15 次真实请求）：
+#   带该参数：发布文案 6/15 成功（40%）、Pass 1.5 全局词典 3/8 成功（38%），
+#              失败输出多为裸数组——``["标题1","标题2","标题3"]`` 或 ``[0]``；
+#   去掉它：  发布文案 14/15 成功（93%）、Pass 1.5 8/8 成功（100%）。
+#   视觉模型 ``qwen3-vl-plus`` 的 Pass 1（8/8）与文本模型的 Pass 2 批译
+#   （6/6 FULL）两种情况下都不受影响，说明该参数的害处只落在这两处。
+# 因此默认**不发送**该参数。换到严格支持 JSON mode 的模型、或确实需要强制
+# 结构化输出时，设 ``KCLIP_LLM_JSON_MODE=1`` 恢复原来的行为。
+JSON_MODE_ENV = "KCLIP_LLM_JSON_MODE"
+
+# 发布文案重试时的复述式提醒：明确指出顶层必须是对象并给出正确示例。
+# 复述要求比调高温度更有效，也不给输出引入随机性。
+_PUBLISH_META_RETRY_HINT = (
+    "\n\n【上一轮输出结构错误】你的回复被解析成了数组，而这里要求的是一个 "
+    "JSON 对象。请重新输出：整个回复必须以半角 { 开头、以半角 } 结尾，"
+    "顶层键恰好是 titles、description、tags 三个。正确形状如："
+    '{"titles":["标题1","标题2","标题3"],'
+    '"description":"简介正文","tags":["标签1","标签2"]}'
+)
 
 # 服务级错误（429/5xx/网络）的退避序列：1s → 2s → 4s。
 _RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
@@ -545,19 +570,20 @@ class SubtitleTranslator:
             rows=rows,
             source_language=source_language,
         )
-        payload = {
-            "model": self.text_model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": _global_system_prompt(source_language),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "stream": False,
-            "response_format": {"type": "json_object"},
-            "enable_thinking": False,
-        }
+        payload = self._apply_json_mode(
+            {
+                "model": self.text_model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": _global_system_prompt(source_language),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "stream": False,
+                "enable_thinking": False,
+            }
+        )
 
         try:
             async with httpx.AsyncClient(timeout=self.request_timeout) as client:
@@ -670,32 +696,56 @@ class SubtitleTranslator:
             source_language=source_language,
             creation_mode=creation_mode,
         )
-        payload = {
-            "model": self.text_model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": _publish_meta_system_prompt(source_language),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "stream": False,
-            "response_format": {"type": "json_object"},
-            "enable_thinking": False,
-        }
+        base_payload = self._apply_json_mode(
+            {
+                "model": self.text_model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": _publish_meta_system_prompt(source_language),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "stream": False,
+                "enable_thinking": False,
+            }
+        )
 
-        try:
-            async with httpx.AsyncClient(timeout=self.request_timeout) as client:
-                raw = await self._request_chat(client, payload)
-            parsed = self._parse_json_object(raw)
-        except TranslatorError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise TranslatorError(
-                "发布文案生成失败：" + self._scrub(str(exc))
-            ) from exc
+        last_exc: Exception | None = None
+        for attempt in range(PUBLISH_META_PARSE_ATTEMPTS):
+            payload = dict(base_payload)
+            if attempt:
+                # 顶层写成裸数组是实测最常见的一种跑偏，且同一提示词重发即可
+                # 自行纠正——复述形状要求比换参数更稳，也不引入输出随机性。
+                payload["messages"] = [
+                    base_payload["messages"][0],
+                    {
+                        "role": "user",
+                        "content": prompt + _PUBLISH_META_RETRY_HINT,
+                    },
+                ]
+            try:
+                async with httpx.AsyncClient(timeout=self.request_timeout) as client:
+                    raw = await self._request_chat(client, payload)
+                parsed = self._parse_json_object(raw)
+            except TranslatorError:
+                raise
+            except ValueError as exc:
+                # 形状不合（含"顶层是数组"）：可重试，留作下一轮。
+                last_exc = exc
+                logger.warning(
+                    "发布文案第 %d 轮输出结构不合: %s", attempt + 1, exc
+                )
+                continue
+            except Exception as exc:  # noqa: BLE001
+                raise TranslatorError(
+                    "发布文案生成失败：" + self._scrub(str(exc))
+                ) from exc
+            return self._clean_publish_meta(parsed)
 
-        return self._clean_publish_meta(parsed)
+        raise TranslatorError(
+            "发布文案生成失败：" + self._scrub(str(last_exc))
+        ) from last_exc
 
     @staticmethod
     def _sample_publish_rows(items: list[SubtitleItem]) -> list[SubtitleItem]:
@@ -1095,6 +1145,22 @@ class SubtitleTranslator:
 
     # ---- 百炼 HTTP 适配 --------------------------------------------------
 
+    @staticmethod
+    def _apply_json_mode(payload: dict[str, Any]) -> dict[str, Any]:
+        """按 ``KCLIP_LLM_JSON_MODE`` 决定是否给请求体加 JSON mode。
+
+        默认**不加**：见 :data:`JSON_MODE_ENV` 处的实测——该参数在百炼文本模型上
+        会把「要求 JSON 对象」反向诱导成裸数组，发布文案与 Pass 1.5 双双踩中。
+        只有显式设 ``KCLIP_LLM_JSON_MODE=1`` 才恢复发送。
+
+        Pass 1 视觉摘要与 Pass 2 批译**不使用**本方法（它们保留原有行为）：
+        实测 ``qwen3-vl-plus`` 与批译链路带不带该参数都 8/8、6/6 全对，没有
+        证据支持去动每集几十批的核心链路——最小修复只落在真正受害的两处。
+        """
+        if env_flag(JSON_MODE_ENV, False):
+            return {**payload, "response_format": {"type": "json_object"}}
+        return {**payload}
+
     async def _request_chat(self, client: httpx.AsyncClient, payload: dict[str, Any]) -> str:
         """调用百炼 ``/chat/completions``，返回消息文本内容。
 
@@ -1481,7 +1547,9 @@ _GLOBAL_SYSTEM_PROMPT_TEMPLATE = """你是{role}的译名统筹。你的任务**
 2. 键名必须是**原片原文或它的 ASR 错听写法**（{script}），值必须是中文译名；
 3. 每个错听变体都要**单独列一条键**，让它们全部映射到同一个中文名；
 4. 若全片没有稳定的专名可锁定，输出 `{{"global_glossary": {{}}}}`；
-5. 不要收录普通词汇、语气词与一次性提及的路人。
+5. 不要收录普通词汇、语气词与一次性提及的路人；
+6. **顶层必须是 JSON 对象**，即整个回复以 `{{` 开头、以 `}}` 结尾，唯一键名是
+   global_glossary；绝不可把词条数组或字幕行数组直接作为顶层输出。
 """.strip()
 
 
@@ -1508,7 +1576,7 @@ titles —— 恰好 3 条，每条 12~28 个简体中文字：
   2. 第二条走**搞笑吐槽**：用网友口吻吐槽最出圈的那个笑点，可带梗词；
   3. 第三条走**直接高能看点**：不绕弯，直接点明最抓人的看点是什么。
   三条必须紧扣真实剧情与台词，**不得编造人名、嘉宾、情节、数字**；
-  不要用「震惊」「必看」「你不知道」这类已经被用烂的标题屎。
+  不要用「震惊」「必看」「你不知道」这类已经被用烂的标题套路。
 
 description —— 60~150 个简体中文字，恰好两段：
   第一段是前两句吸睛钩子（抛出冲突或笑点，让人愿意点开）；
@@ -1524,7 +1592,9 @@ tags —— 6~10 个精准中文标签：
 硬约束：
 1. 只输出 JSON，不要输出解释、markdown 代码块或任何多余文字；
 2. 全部使用简体中文（人名品牌可用通用中文译名）；
-3. 三个字段都必须有内容；某字段确实无信息可写时才留空。""".strip()
+3. **顶层必须是 JSON 对象**，即整个回复以 `{{` 开头、以 `}}` 结尾，键名恰好是
+   titles、description、tags 三个；**绝不可把 titles 数组直接作为顶层输出**；
+4. 三个字段都必须有内容；某字段确实无信息可写时才留空。""".strip()
 
 
 def _publish_meta_system_prompt(language: str | None) -> str:

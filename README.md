@@ -121,7 +121,9 @@ pnpm dev
 - **发布文案（v3.4）**：`TRANSLATING` 出字幕之后自动写一份「标题 ×3 / 简介 / 标签」发布套件，
   落库到 `tasks.publish_meta`；生成失败**不阻断流水线**，只在事件流里挂一条提示，
   导出面板可随时手动重生成。人工校对过字幕、或历史老任务，都能点「重新生成」按
-  **当前库内字幕**重算，不必重跑整条流水线。
+  **当前库内字幕**重算，不必重跑整条流水线。v3.5 起该链路不再发送
+  `response_format`，并对「模型输出裸数组」自动复述形状重试一次（见
+  [关于 `KCLIP_LLM_JSON_MODE`](#关于-kclip_llm_json_modev35)）。
 - **成片只烧录中文**：v3.0 起成片字幕**只有一行中文**（译文优先，缺失时回退原片原文），
   v2.x 的「中 + 外」双语对照已整体退役；历史配方里的旧 `mode` 在读取期归一化为
   `zh_only`，不写回、不删历史数据。
@@ -241,12 +243,35 @@ YouTube 对匿名或高频请求会返回 `Sign in to confirm you're not a bot`�
 | `KCLIP_LLM_MODEL` | `qwen3-vl-flash` | 视觉+翻译主模型（默认视觉与文本共用） |
 | `KCLIP_LLM_VISION_MODEL` | 空（回退主模型） | Pass 1 看片模型；全片只调用 1 次，建议 `qwen3-vl-plus` |
 | `KCLIP_LLM_TEXT_MODEL` | 空（回退主模型） | Pass 2 纯文本批译模型 |
+| `KCLIP_LLM_JSON_MODE` | `0`（关） | 是否给「发布文案」与「Pass 1.5 全片纠偏词典」发送 `response_format={"type":"json_object"}`；默认关闭，见下方说明 |
 | `KCLIP_LLM_TIMEOUT` | `120` | 单次百炼请求超时（秒） |
 | `KCLIP_MAX_KEYFRAMES` | `36` | Pass 1 抽帧张数上限（至少 1；非法值回退 36） |
 | `KCLIP_KEYFRAME_SHORT_SIDE` | `720` | 关键帧短边像素（低于 240 忽略） |
 | `KCLIP_FILTER_BGM` | `1`（开） | 是否剔除 Pass 2 判定为 `[BGM]` 的残余 BGM 幻听行 |
 | `KCLIP_DEFAULT_DEMUCS` | `0`（关） | 新建任务时人声分离的默认开关；请求体显式传 `demucs_enabled` 可覆盖 |
 | `KCLIP_YTDLP_EJS` | `1`（开） | yt-dlp 的 EJS（JS 挑战求解）开关；**与反爬无关**，反爬靠登录态 |
+
+### 关于 `KCLIP_LLM_JSON_MODE`（v3.5）
+
+百炼的 `response_format={"type": "json_object"}` 在文本模型上**不是保证，而是干扰**。
+2026-12-12 用真实生产字幕实测（每臂 8~15 次真实请求，非 mock）：
+
+| 调用点 | 模型 | 带 `response_format` | 不带 | 结论 |
+| --- | --- | --- | --- | --- |
+| 发布文案（标题/简介/标签） | `qwen4-max` | 6/15（40%） | 14/15（93%） | 受害 |
+| Pass 1.5 全片纠偏词典 | `qwen4-max` | 3/8（38%） | 8/8（100%） | 受害 |
+| Pass 1 视觉摘要 | `qwen3-vl-plus` | 8/8 | 8/8 | 不受影响 |
+| Pass 2 批译 | `qwen4-max` | 6/6 | 6/6 | 不受影响 |
+
+失败输出的典型形态是**裸数组**——`["标题1","标题2","标题3"]` 或 `[0]`，即模型把
+「要求一个 JSON 对象」理解成了「输出那个数组」，于是用户点「生成发布文案」会收到
+`发布文案生成失败：期望 JSON 对象，实际得到 list`。
+
+因此默认**不发送**该参数；发布文案另有「首轮失败 → 复述形状重试一次」的兜底。
+只有显式设 `KCLIP_LLM_JSON_MODE=1` 才恢复发送。Pass 1 与 Pass 2 保留原行为——
+实测未受影响，不动每集几十批的核心链路。
+
+> 换模型（尤其是换成严格支持 JSON mode 的模型）后可重新实测再决定是否开启。
 
 ---
 
