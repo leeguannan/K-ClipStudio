@@ -113,6 +113,29 @@ export interface SubtitleStyleConfig {
   outline_color: string;
   /** 底部垂直边距 0 ~ 500 */
   margin_v: number;
+  /** 是否启用高对比度字幕底色块（v3.4；与 backend SubtitleStyleConfig 对齐） */
+  bg_enabled: boolean;
+  /** 字幕底色块颜色 */
+  bg_color: string;
+  /** 字幕底色块不透明度 0 ~ 1 */
+  bg_opacity: number;
+  /** 是否加粗字体 */
+  bold: boolean;
+}
+
+/**
+ * 发布文案套件（与 schemas.PublishMeta 一致）。
+ *
+ * 任务可能没有该字段（老任务 / 尚未生成），因此 TaskResponse 里是可选可空。
+ */
+export interface PublishMeta {
+  /** 推荐爆款标题（3 条不同风格） */
+  titles: string[];
+  /** 视频简介（含钩子与剧情看点） */
+  description: string;
+  /** 话题标签（纯词条，不含 # 前缀） */
+  tags: string[];
+  generated_at?: string | null;
 }
 
 export interface RemixRecipe {
@@ -218,6 +241,8 @@ export interface TaskResponse {
   media_info: Record<string, unknown>;
   subtitles: SubtitleItem[];
   recipe: RemixRecipe | null;
+  /** 发布文案（标题/简介/标签）；老任务或尚未生成时为 null */
+  publish_meta?: PublishMeta | null;
   error: string | null;
   /** 最新一条持久化事件的 seq：SSE 续传游标的权威来源（0 表示尚无事件）。 */
   last_event_seq?: number;

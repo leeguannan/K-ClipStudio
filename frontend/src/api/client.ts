@@ -10,7 +10,8 @@
  *           POST /api/tasks/{id}/trim、POST /api/tasks/{id}/render、
  *           GET /api/tasks/{id}/media/proxy、
  *           GET /api/tasks/{id}/download、DELETE /api/tasks/{id}、
- *           PUT /api/tasks/{id}/narration、POST /api/tts/preview
+ *           PUT /api/tasks/{id}/narration、POST /api/tts/preview、
+ *           POST/PUT /api/tasks/{id}/publish-meta
  * 调用方仍须据 ApiError.status 优雅降级（如任务运行中返回 409、产物缺失返回 404）。
  */
 
@@ -19,6 +20,7 @@ import type {
   Capabilities,
   LoginSourceInfo,
   NarrationSegment,
+  PublishMeta,
   RemixRecipe,
   SubtitleItem,
   TaskCreate,
@@ -184,6 +186,34 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     });
+  },
+
+  /**
+   * 基于当前字幕重新生成发布文案（标题 / 简介 / 标签）。
+   *
+   * 老任务与人工校对过的任务都可以调用：后端取库里最新的 subtitles 重算。
+   * 运行中的任务、尚未生成字幕的任务返回 409。
+   */
+  generatePublishMeta(taskId: string): Promise<TaskResponse> {
+    return request<TaskResponse>(
+      `/tasks/${encodeURIComponent(taskId)}/publish-meta`,
+      { method: "POST" },
+    );
+  },
+
+  /**
+   * 保存人工微调后的发布文案。
+   *
+   * 运行中的任务返回 409。
+   */
+  savePublishMeta(taskId: string, body: PublishMeta): Promise<TaskResponse> {
+    return request<TaskResponse>(
+      `/tasks/${encodeURIComponent(taskId)}/publish-meta`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+      },
+    );
   },
 
   /**

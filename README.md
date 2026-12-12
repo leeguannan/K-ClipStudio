@@ -118,6 +118,10 @@ pnpm dev
 - **原片语种**：新建任务时选 `韩语（ko）` / `日语（ja）` / `自动检测（auto）`，默认 `ko`。
   语种决定两件事——① whisper 的转写语言与**日文紧凑拼接**（日语没有词间空格）；
   ② 百炼提示词的语境措辞（韩综 / 日综 / 原片）。翻译目标恒为简体中文。
+- **发布文案（v3.4）**：`TRANSLATING` 出字幕之后自动写一份「标题 ×3 / 简介 / 标签」发布套件，
+  落库到 `tasks.publish_meta`；生成失败**不阻断流水线**，只在事件流里挂一条提示，
+  导出面板可随时手动重生成。人工校对过字幕、或历史老任务，都能点「重新生成」按
+  **当前库内字幕**重算，不必重跑整条流水线。
 - **成片只烧录中文**：v3.0 起成片字幕**只有一行中文**（译文优先，缺失时回退原片原文），
   v2.x 的「中 + 外」双语对照已整体退役；历史配方里的旧 `mode` 在读取期归一化为
   `zh_only`，不写回、不删历史数据。
@@ -139,6 +143,11 @@ pnpm dev
 | 操作 | 入口 | 删什么 | 留什么 |
 | --- | --- | --- | --- |
 | 清缓存 | 成片导出面板「清理缓存」 | 原始大视频、音频等中间产物 | **保留成片** `out_1080p.mp4` |
+| 删任务 | 任务列表卡片右上角垃圾桶 → 二次确认 | 任务记录、全部事件历史、**整个工作目录（含成片）** | 什么都不留 |
+
+- 删任务走 `DELETE /api/tasks/{task_id}`，**连已渲染的成片一起删**，不可撤销。
+- 运行中的任务拒绝删除（`409`），避免与正在写入的 ffmpeg 抢文件。
+- 后端会校验工作目录必须落在 `data/tasks/` 之内，越界直接拒绝（防路径穿越）。
 
 ### 导出字幕（.srt / 对照 .txt）
 
@@ -153,11 +162,47 @@ pnpm dev
 - 时间轴整形收口后（v3.3）不会再导出 `0.05s` 闪屏碎词，条目严格非重叠、`id` 从 0 连续。
 - `.srt` 时间码恒为 `HH:MM:SS,mmm`，写 UTF-8 BOM，Windows 记事本与老播放器都不乱码；
   `zh` 为空时回退原文，不输出空字幕块。字幕为空时导出按钮置灰。
-| 删任务 | 任务列表卡片右上角垃圾桶 → 二次确认 | 任务记录、全部事件历史、**整个工作目录（含成片）** | 什么都不留 |
 
-- 删任务走 `DELETE /api/tasks/{task_id}`，**连已渲染的成片一起删**，不可撤销。
-- 运行中的任务拒绝删除（`409`），避免与正在写入的 ffmpeg 抢文件。
-- 后端会校验工作目录必须落在 `data/tasks/` 之内，越界直接拒绝（防路径穿越）。
+### 字幕样式（色块 / 加粗 / 绝不溢出）
+
+v3.4 起字幕不再可能顶出画面：**折行在前、缩字号在后**，两侧永远留安全边距。
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `font_size` | `52` | 目标字号（20~120） |
+| `primary_color` / `outline_color` | `#FFFFFF` / `#000000` | 主色 / 描边色 |
+| `margin_v` | `160` | 底部垂直边距；色块模式下额外占位会按字号自动加高 |
+| `bg_enabled` | `true` | 是否加高对比度底色块 |
+| `bg_color` / `bg_opacity` | `#000000` / `0.72` | 色块颜色与不透明度（ASS 的 alpha 与 CSS opacity 语义相反，内部已换算） |
+| `bold` | `true` | 是否加粗 |
+
+- **排版是服务端权威**：`ass_builder` 按「逐字宽度估算 → 子句优先折行 → 行首禁排标点
+  修正 → 超 2 行缩字号」四步算，`subtitleFit.ts` 在前端用同一套宽度常量复现，
+  预览与成片逐行一致（`smoke_ass.py` 用 node 对拍校验）。
+- 色块走 ASS `BorderStyle=3`（`OutlineColour` = `BackColour` = 底色），描边走
+  `BorderStyle=1`；内边距与描边宽度都按**实际字号**计算，缩字号后不会白丢可用宽度。
+- 前端预览用半透明圆角块而非 `WebkitTextStroke`（它会向内吞笔画）。
+- 重混面板提供三档预设：黑底白字（推荐）/ 黑框黄字 / 纯描边。
+
+### 发布文案（标题 / 简介 / 标签）
+
+成片与字幕之外，每片还会自动产出一份可直接发布的文案套件，独立成面板：
+
+| 能力 | 位置 | 行为 |
+| --- | --- | --- |
+| 自动生成 | 翻译阶段收尾 | 按抽样字幕（上限 120 行）+ 原视频标题/简介/标签 + 全片背景简报生成，落库 `publish_meta` |
+| 手动重生成 | 成片导出面板「重新生成」 | 取**当前库内字幕**（含人工校对修改）重算，老任务同样可用；运行中的任务返回 `409` |
+| 微调保存 | 面板内就地编辑简介 | `PUT /api/tasks/{id}/publish-meta` 整体覆盖三字段 |
+| 一键复制 | 面板顶部 | 复制「标题 + 简介 + #标签行」整段，可直接粘进发布框 |
+
+- 三条标题分别走**反差悬念 / 搞笑吐槽 / 直接高能看点**，去重后最多保留 3 条。
+- 标签会剥掉模型多加的 `#` / `＃` 与内部空格，逐条限长 12 字、去重、最多 10 条
+  （话题里的空格会被平台断成两个标签，所以统一压成无空格词条）。
+- `generated_at` 一律以服务端时间为准，不信任模型返回的任何时间。
+- **失败即真失败**：模型返回空文案时抛 `TranslatorError` 而不是写入空的 `PublishMeta`，
+  面板会显示失败原因并允许重试；自动生成阶段的失败则降级为一条提示。
+- 剪辑器局域网访问时 `navigator.clipboard` 可能不可用（非安全上下文），复制会
+  自动降级到 `execCommand`，失败时在面板内留一行提示而不是弹 `alert`。
 
 ---
 
@@ -218,13 +263,15 @@ backend/app/
     downloader.py    yt-dlp 采集 + 代理视频 + 精准剪裁 + 富元数据
     asr.py           音频抽取 / demucs 分离 / mlx_whisper 隔离转写
     translator.py    百炼看图精翻（Pass 1 摘要 + Pass 2 双向滑窗批译）
-    ass_builder.py   ASS 字幕生成
+    ass_builder.py   ASS 字幕生成（自动折行 + 色块/描边双模式）
     renderer.py      ffmpeg 1080p 合成
 frontend/src/
   App.tsx            页面编排与 SSE 订阅
   api/client.ts      后端 API 客户端
   types/api.ts       后端契约的强类型镜像
-  components/        TopBar / TaskList / TaskDetail / SubtitleEditor / ExportPanel …
+  components/        TopBar / TaskList / TaskDetail / SubtitleEditor / ExportPanel /
+                     PublishMetaPanel / RemixStudio / RecipePreview …
+  lib/               subtitleFit.ts（与后端同口径折行）/ clipboard.ts（复制降级）…
 data/                运行时数据（SQLite + tasks 工作区，已 gitignore）
 ```
 
@@ -267,12 +314,12 @@ cd frontend && pnpm run build
 
 # 后端冒烟（全部走临时目录，不污染 data/）
 cd backend
-.venv/bin/python smoke_m5.py        # 五个预留端点 + capabilities（含 cloud_llm 脱敏校验 / demucs 默认开关）
+.venv/bin/python smoke_m5.py        # 五端点 + capabilities + 发布文案路由 + v3.3 旧库自动补列
 .venv/bin/python smoke_pipeline.py  # 八阶段状态机 + 成片渲染 + 剪裁闭环 + 日语场景
-.venv/bin/python smoke_translator.py # 百炼看图精翻离线自检（Mock 端点，不发网络请求）
+.venv/bin/python smoke_translator.py # 百炼看图精翻 + 发布文案离线自检（Mock 端点，不发网络请求）
 .venv/bin/python smoke_asr.py       # whisper 后处理纯函数（幻觉过滤 / 弹性断句 / 日语拼接）
 .venv/bin/python smoke_bailian_asr.py # 云端百炼 filetrans（本地 relay + mock 百炼）：句级保留 / 鬼畜清洗 / context 净化
-.venv/bin/python smoke_ass.py       # ASS 编译（纯中文单行 / 旧双语模式归一化）
+.venv/bin/python smoke_ass.py       # ASS 编译（折行不溢出不劈词 / 色块与加粗 / 旧双语归一化）
 .venv/bin/python smoke_delete.py    # 删任务端点（404/409/200 与副作用）
 .venv/bin/python smoke_downloader.py # 采集层登录态/反爬/退避重试自检（离线，不发网络请求）
 .venv/bin/python smoke_narration.py # 解说混剪：段内进度回调 + 字幕重映射 + 进度映射（真 ffmpeg）

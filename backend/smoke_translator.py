@@ -60,6 +60,8 @@ FAKE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 # Pass 1.5 的 system 提示词独有标记：mock 据此把「全片纠偏词典」请求从 Pass 2
 # 批译请求里分流出来（两者都是纯文本 content，只靠 content 类型分不动）。
 GLOBAL_PROMPT_MARK = "通读全片剧本"
+# 发布文案（v3.4）的 system 提示词独有标记，同样需要一个分流依据。
+PUBLISH_META_MARK = "运营文案专家"
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -116,6 +118,8 @@ class _MockDashScope:
         if isinstance(content, list):
             return "pass1"
         system = str(msgs[0].get("content") or "") if msgs else ""
+        if PUBLISH_META_MARK in system:
+            return "publish_meta"
         if GLOBAL_PROMPT_MARK in system:
             return "pass1_5"
         return "pass2"
@@ -1304,6 +1308,183 @@ async def check_global_glossary_pass() -> None:
     )
 
 
+async def check_publish_meta_generation() -> None:
+    """v3.4 发布文案：字段解析、标签清洗、语种提示词、失败语义。"""
+    from app.schemas import PublishMeta
+
+    check(
+        "PUBLISH_META 提示词标记存在于模块常量",
+        PUBLISH_META_MARK in translator_mod._publish_meta_system_prompt("ko"),
+        translator_mod._publish_meta_system_prompt("ko")[:60],
+    )
+
+    meta_body = json.dumps(
+        {
+            "titles": [
+                "《他一句反问让全场沉默》",
+                "这哥们的嘴是真的不饶人",
+                "李多熙被怼到笑场",
+                "多余的第 4 条",
+            ],
+            "description": "开场还在聊家常，下一秒就被嘉宾的反问噎住。\n\n\n\n"
+            "全场笑成一片，连主持人都接不上话。\n\n"
+            "值得看到最后的那句反击。",
+            "tags": ["#综艺", "＃爆笑", "解 说", "李多熙", "综艺", "", "视频"],
+        },
+        ensure_ascii=False,
+    )
+
+    translator = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL)
+    mock = _MockDashScope(lambda index, url, payload, headers: _ok(meta_body))
+    with _patched_post(mock):
+        meta = await translator.generate_publish_meta(
+            _make_items(6),
+            title="SNL 코리아",
+            show_brief="一档韩国综艺访谈节目。",
+            video_meta={
+                "title": "원제",
+                "tags": ["원본태그"],
+                "description": "원본 소개",
+            },
+            source_language="ko",
+        )
+
+    check("发布文案返回 PublishMeta 实例", isinstance(meta, PublishMeta), type(meta).__name__)
+    check(
+        "标题最多保留 3 条",
+        meta.titles == ["他一句反问让全场沉默", "这哥们的嘴是真的不饶人", "李多熙被怼到笑场"],
+        str(meta.titles),
+    )
+    check("标题已剥离书名号", "《" not in "".join(meta.titles), str(meta.titles))
+    check(
+        "标签剥掉 # 与 ＃、去掉内部空格、去重、丢空",
+        meta.tags == ["综艺", "爆笑", "解说", "李多熙", "视频"],
+        str(meta.tags),
+    )
+    check(
+        "简介折叠三行以上连续空行",
+        "\n\n\n" not in meta.description and "\n\n" in meta.description,
+        repr(meta.description),
+    )
+    check(
+        "generated_at 由服务端写入",
+        meta.generated_at is not None and meta.generated_at.tzinfo is not None,
+        str(meta.generated_at),
+    )
+
+    publish_calls = mock.by_stage("publish_meta")
+    check("发布文案恰好 1 次请求", len(publish_calls) == 1, str(len(mock.calls)))
+    if publish_calls:
+        call = publish_calls[0]
+        user_text = mock.user_text(call)
+        system_text = mock.system_text(call)
+        payload = call["payload"]
+        check(
+            "发布文案走文本模型且关闭思考",
+            payload.get("model") == translator.text_model
+            and payload.get("enable_thinking") is False
+            and payload.get("response_format") == {"type": "json_object"},
+            f"model={payload.get('model')} thinking={payload.get('enable_thinking')}",
+        )
+        check(
+            "user 消息携带原视频标题与标签",
+            "原视频标题：원제" in user_text and "原视频标签：원본태그" in user_text,
+            str([l for l in user_text.splitlines() if l.startswith("原视频")]),
+        )
+        check(
+            "user 消息携带全片背景简报",
+            "全片背景简报：一档韩国综艺访谈节目。" in user_text,
+            str([l for l in user_text.splitlines() if l.startswith("全片背景简报")]),
+        )
+        check(
+            "user 消息带 [id] 行字幕原文",
+            "[1] 한국어 문장 1" in user_text and "[6] 한국어 문장 6" in user_text,
+            str([l for l in user_text.splitlines() if l.startswith("[")][:2]),
+        )
+        check("ko 语种提示词按韩综生成", "韩综" in system_text, system_text[:40])
+
+    for language, expected in (("ja", "日综"), ("auto", "综艺"), ("乱填", "韩综")):
+        prompt = translator_mod._publish_meta_system_prompt(language)
+        check(
+            f"PUBLISH_META 提示词语种 {language} → 含「{expected}」",
+            expected in prompt and PUBLISH_META_MARK in prompt,
+            prompt[:40],
+        )
+
+    # ---- 抽样：超长片按上限均匀抽样，短片全送 ----
+    check(
+        "短片字幕全部送入（不超过上限）",
+        len(SubtitleTranslator._sample_publish_rows(_make_items(10))) == 10,
+        str(len(SubtitleTranslator._sample_publish_rows(_make_items(10)))),
+    )
+    long_rows = SubtitleTranslator._sample_publish_rows(_make_items(1000))
+    check(
+        "长片按 PUBLISH_META_MAX_ROWS 抽样",
+        len(long_rows) == translator_mod.PUBLISH_META_MAX_ROWS,
+        str(len(long_rows)),
+    )
+    check(
+        "抽样覆盖到全片首尾",
+        long_rows[0].id == 1 and long_rows[-1].id >= translator_mod.PUBLISH_META_MAX_ROWS,
+        f"{long_rows[0].id}..{long_rows[-1].id}",
+    )
+    empty_rows = [SubtitleItem(id=1, start=0.0, end=1.0, ko="   ", zh="")]
+    check(
+        "全空白字幕不产生抽样行",
+        SubtitleTranslator._sample_publish_rows(empty_rows) == [],
+        str(SubtitleTranslator._sample_publish_rows(empty_rows)),
+    )
+
+    # ---- 空字幕：显式失败，而不是静默返回空文案 ----
+    empty_error: str | None = None
+    try:
+        await translator.generate_publish_meta(empty_rows)
+    except TranslatorError as exc:
+        empty_error = str(exc)
+    check(
+        "无可用字幕时抛 TranslatorError",
+        empty_error is not None and "没有可用字幕内容" in empty_error,
+        str(empty_error),
+    )
+
+    # ---- 模型给出形状正确但内容为空的对象 → 视为失败 ----
+    blank_error: str | None = None
+    blank_mock = _MockDashScope(
+        lambda index, url, payload, headers: _ok(
+            json.dumps({"titles": [], "description": "", "tags": []}, ensure_ascii=False)
+        )
+    )
+    with _patched_post(blank_mock):
+        try:
+            await translator.generate_publish_meta(_make_items(3))
+        except TranslatorError as exc:
+            blank_error = str(exc)
+    check(
+        "空文案判定为生成失败",
+        blank_error is not None and "发布文案生成结果为空" in blank_error,
+        str(blank_error),
+    )
+
+    # ---- HTTP 失败：不重试、直接抛 TranslatorError 且不含密钥 ----
+    http_error: str | None = None
+    http_mock = _MockDashScope(lambda index, url, payload, headers: _err(401, "bad key"))
+    with _patched_post(http_mock):
+        try:
+            await translator.generate_publish_meta(_make_items(3))
+        except TranslatorError as exc:
+            http_error = str(exc)
+    check(
+        "401 直接抛出 TranslatorError 且只请求一次",
+        http_error is not None and len(http_mock.calls) == 1,
+        f"{http_error} calls={len(http_mock.calls)}",
+    )
+    check(
+        "发布文案失败文本不含密钥",
+        FAKE_KEY not in (http_error or ""),
+        str(http_error),
+    )
+
+
 async def main() -> int:
     await check_missing_api_key()
     await check_no_key_leak()
@@ -1323,6 +1504,7 @@ async def main() -> int:
     await check_bgm_row_filtering()
     await check_v3_2_knobs()
     await check_global_glossary_pass()
+    await check_publish_meta_generation()
     if "--live" in sys.argv:
         await check_live()
     print()

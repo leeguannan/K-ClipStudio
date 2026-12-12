@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -40,7 +41,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..env import env_flag
-from ..schemas import SourceLanguage, SubtitleItem
+from ..schemas import CreationMode, PublishMeta, SourceLanguage, SubtitleItem
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,17 @@ GLOBAL_GLOSSARY_MAX_ROWS = 300
 GLOBAL_GLOSSARY_ROW_MAX_CHARS = 80
 # Pass 1.5 的进度占比（介于 Pass 1 结束与 Pass 2 开始之间）。
 PASS1_5_PROGRESS = 18.0
+
+# ---- v3.4 发布文案（标题 / 简介 / 标签）------------------------------------
+# 一次送入生成的最大条目数：发布文案看的是剧情与人设，不需要逐句读完全片。
+PUBLISH_META_MAX_ROWS = 120
+# 抽样时每条台词的最大字符数：够判断笑点与情节，不撑爆上下文。
+PUBLISH_META_ROW_MAX_CHARS = 80
+# 标题条数上限与标签条数上限（模型偶尔多给，落库前统一裁剪）。
+PUBLISH_META_MAX_TITLES = 3
+PUBLISH_META_MAX_TAGS = 10
+# 单条标签的最大字数：超长的「标签」写进话题里没有意义。
+PUBLISH_META_TAG_MAX_CHARS = 12
 
 # 服务级错误（429/5xx/网络）的退避序列：1s → 2s → 4s。
 _RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
@@ -626,6 +638,185 @@ class SubtitleTranslator:
                 text = text[:GLOBAL_GLOSSARY_ROW_MAX_CHARS]
             lines.append(f"[{item.id}] {text}")
         return "\n".join(lines)
+
+    async def generate_publish_meta(
+        self,
+        subtitles: list[SubtitleItem],
+        title: str = "",
+        show_brief: str = "",
+        video_meta: dict[str, Any] | None = None,
+        source_language: SourceLanguage = "ko",
+        creation_mode: CreationMode = "subtitle",
+    ) -> PublishMeta:
+        """根据字幕内容生成「标题 / 简介 / 标签」发布套件（v3.4）。
+
+        素材优先级：已译字幕（``zh`` 优先、缺失回退 ``ko``）+ 原视频标题 +
+        ``video_meta`` 里的简介/标签 + 画面简报 ``show_brief``。长片按
+        :data:`PUBLISH_META_MAX_ROWS` 均匀抽样，既保住剧情走向也控制成本。
+
+        **与 Pass 1.5 不同，这里失败必须抛异常**：这是用户显式点击的动作
+        （或翻译阶段的一次可选补充），失败要让调用方知道并提示重试，
+        静默返回空文案等于骗用户「生成好了」。
+        """
+        rows = self._sample_publish_rows(subtitles)
+        if not rows:
+            raise TranslatorError("没有可用字幕内容，无法生成发布文案")
+
+        prompt = self._build_publish_meta_text(
+            title=title,
+            show_brief=show_brief,
+            video_meta=video_meta,
+            rows=rows,
+            source_language=source_language,
+            creation_mode=creation_mode,
+        )
+        payload = {
+            "model": self.text_model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": _publish_meta_system_prompt(source_language),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+            "response_format": {"type": "json_object"},
+            "enable_thinking": False,
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=self.request_timeout) as client:
+                raw = await self._request_chat(client, payload)
+            parsed = self._parse_json_object(raw)
+        except TranslatorError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise TranslatorError(
+                "发布文案生成失败：" + self._scrub(str(exc))
+            ) from exc
+
+        return self._clean_publish_meta(parsed)
+
+    @staticmethod
+    def _sample_publish_rows(items: list[SubtitleItem]) -> list[SubtitleItem]:
+        """挑送入发布文案生成的条目：过短片全送，过长则均匀抽样。"""
+        usable = [item for item in items if (item.zh or item.ko or "").strip()]
+        if not usable:
+            return []
+        total = len(usable)
+        if total <= PUBLISH_META_MAX_ROWS:
+            return usable
+        step = total / PUBLISH_META_MAX_ROWS
+        return [usable[int(i * step)] for i in range(PUBLISH_META_MAX_ROWS)]
+
+    @staticmethod
+    def _build_publish_meta_text(
+        *,
+        title: str,
+        show_brief: str,
+        video_meta: dict[str, Any] | None,
+        rows: list[SubtitleItem],
+        source_language: SourceLanguage = "ko",
+        creation_mode: CreationMode = "subtitle",
+    ) -> str:
+        """拼装发布文案生成的 user 消息。"""
+        profile = _language_profile(source_language)
+        meta = video_meta or {}
+        mode_hint = (
+            "本片为 AI 解说混剪成片（第三方旁白讲述剧情）"
+            if creation_mode == "narration"
+            else "本片为原片字幕直译成片"
+        )
+        lines: list[str] = [
+            f"以下是该{profile['content']}视频的中文字幕内容（按时间顺序抽样）"
+            f"与已知背景信息。请据此写出可直接发布的标题、简介与标签。{mode_hint}。"
+        ]
+        original_title = str(meta.get("title") or title or "").strip()
+        if original_title:
+            lines.append(f"原视频标题：{original_title}")
+        original_desc = str(meta.get("description") or "").strip()
+        if original_desc:
+            lines.append(f"原视频简介：{original_desc[:800]}")
+        original_tags = meta.get("tags")
+        if isinstance(original_tags, list):
+            tag_text = "、".join(
+                str(tag).strip() for tag in original_tags if str(tag).strip()
+            )
+            if tag_text:
+                lines.append(f"原视频标签：{tag_text[:600]}")
+        brief = show_brief.strip()
+        if brief:
+            lines.append(f"全片背景简报：{brief[:800]}")
+        lines.append("")
+        lines.append("字幕内容：")
+        for item in rows:
+            text = (item.zh or item.ko or "").strip()
+            if not text:
+                continue
+            if len(text) > PUBLISH_META_ROW_MAX_CHARS:
+                text = text[:PUBLISH_META_ROW_MAX_CHARS]
+            lines.append(f"[{item.id}] {text}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _clean_publish_meta(parsed: dict[str, Any]) -> PublishMeta:
+        """把模型输出清洗成 :class:`PublishMeta`。
+
+        - ``titles``：去空白、去重、最多保留 :data:`PUBLISH_META_MAX_TITLES` 条；
+        - ``tags``：剥掉前导 ``#``／全角 ``＃``、去空白、去重、逐条限长；
+        - ``description``：折叠多余空行；
+        - ``generated_at``：一律以服务端时间为准，不信任模型给的任何时间。
+
+        清洗后仍然空无一物时抛 :class:`TranslatorError`——模型返回了形状正确
+        但内容为空的对象，等同于生成失败。
+        """
+        raw_titles = parsed.get("titles")
+        titles: list[str] = []
+        if isinstance(raw_titles, list):
+            for raw_title in raw_titles:
+                if not isinstance(raw_title, str):
+                    continue
+                cleaned = raw_title.strip().strip("《》「」\"'")
+                if cleaned and cleaned not in titles:
+                    titles.append(cleaned)
+                if len(titles) >= PUBLISH_META_MAX_TITLES:
+                    break
+        elif isinstance(raw_titles, str) and raw_titles.strip():
+            titles = [raw_titles.strip()]
+        titles = titles[:PUBLISH_META_MAX_TITLES]
+
+        raw_tags = parsed.get("tags")
+        tags: list[str] = []
+        if isinstance(raw_tags, list):
+            for raw_tag in raw_tags:
+                if not isinstance(raw_tag, str):
+                    continue
+                cleaned = raw_tag.strip().lstrip("#＃").strip()
+                # 话题里的空格会被平台断开成两个标签，统一压成无空格词条。
+                cleaned = re.sub(r"\s+", "", cleaned)
+                if not cleaned or len(cleaned) > PUBLISH_META_TAG_MAX_CHARS:
+                    continue
+                if cleaned not in tags:
+                    tags.append(cleaned)
+                if len(tags) >= PUBLISH_META_MAX_TAGS:
+                    break
+        tags = tags[:PUBLISH_META_MAX_TAGS]
+
+        raw_description = parsed.get("description")
+        description = ""
+        if isinstance(raw_description, str):
+            # 折叠三行以上连续空行，避免文案在平台上撑出一堆空白。
+            description = re.sub(r"\n{3,}", "\n\n", raw_description.strip())
+
+        if not titles and not description and not tags:
+            raise TranslatorError("发布文案生成结果为空")
+
+        return PublishMeta(
+            titles=titles,
+            description=description,
+            tags=tags,
+            generated_at=datetime.now(timezone.utc),
+        )
 
     async def _extract_keyframes(
         self,
@@ -1297,6 +1488,48 @@ _GLOBAL_SYSTEM_PROMPT_TEMPLATE = """你是{role}的译名统筹。你的任务**
 def _global_system_prompt(language: str | None) -> str:
     """按语种生成 Pass 1.5 的 system 提示词。"""
     return _GLOBAL_SYSTEM_PROMPT_TEMPLATE.format(**_language_profile(language))
+
+
+_PUBLISH_META_SYSTEM_PROMPT_TEMPLATE = """你是{content}短视频的运营文案专家，负责为二创成片写发布套件（标题 / 简介 / 标签）。
+
+你会看到该视频的中文字幕抽样、原视频标题与简介标签、以及全片背景简报。
+
+请输出**一个 JSON 对象**，只包含以下三个字段：
+{{
+  "titles": ["标题1", "标题2", "标题3"],
+  "description": "视频简介正文",
+  "tags": ["标签1", "标签2", "..."]
+}}
+
+各字段要求：
+
+titles —— 恰好 3 条，每条 12~28 个简体中文字：
+  1. 第一条走**反差悬念**：先抛一个违背预期的结论或问句，把好奇心顶到最高；
+  2. 第二条走**搞笑吐槽**：用网友口吻吐槽最出圈的那个笑点，可带梗词；
+  3. 第三条走**直接高能看点**：不绕弯，直接点明最抓人的看点是什么。
+  三条必须紧扣真实剧情与台词，**不得编造人名、嘉宾、情节、数字**；
+  不要用「震惊」「必看」「你不知道」这类已经被用烂的标题屎。
+
+description —— 60~150 个简体中文字，恰好两段：
+  第一段是前两句吸睛钩子（抛出冲突或笑点，让人愿意点开）；
+  第二段交代剧情看点与嘉宾/角色背景，收在「值得看到最后」的理由上。
+  适合抖音 / B站 / 小红书 / YouTube Shorts 直接发布，不要写「本期视频」「记得点赞」
+  这类空话，也不要用 emoji 堆砌。
+
+tags —— 6~10 个精准中文标签：
+  涵盖节目名、艺人/角色译名、出圈梗词、内容类型（如「综艺」「爆笑」「解说」）；
+  **不要带 # 号**，不要带空格，单条不超过 12 个字，不要重复，不要写泛词
+  （如「视频」「好看」「推荐」）。
+
+硬约束：
+1. 只输出 JSON，不要输出解释、markdown 代码块或任何多余文字；
+2. 全部使用简体中文（人名品牌可用通用中文译名）；
+3. 三个字段都必须有内容；某字段确实无信息可写时才留空。""".strip()
+
+
+def _publish_meta_system_prompt(language: str | None) -> str:
+    """按语种生成发布文案的 system 提示词。"""
+    return _PUBLISH_META_SYSTEM_PROMPT_TEMPLATE.format(**_language_profile(language))
 
 
 # ---- 小工具 ---------------------------------------------------------------

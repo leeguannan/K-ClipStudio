@@ -50,7 +50,8 @@ import {
   safeFileName,
   type DebugTxtMeta,
 } from "../lib/subtitleExport";
-import { DEFAULT_SUBTITLE_STYLE } from "../lib/recipe";
+import { DEFAULT_SUBTITLE_STYLE, hexToRgba } from "../lib/recipe";
+import { fitSubtitleText, subtitleSafeWidth } from "../lib/subtitleFit";
 import type { SubtitleItem, SubtitleStyleConfig } from "../types/api";
 import { actionFeedbackClass } from "../types/ui";
 import type { ActionState } from "../types/ui";
@@ -779,7 +780,7 @@ export function SubtitleEditor({
   /** 译文缺失时回退原片原文，与后端 ASS 编译行为一致。 */
   const overlayText = activeSubtitle ? activeSubtitle.zh || activeSubtitle.ko : "";
 
-  /** 描边 + 投影：亮画面压得住，暗画面也不糊。 */
+  /** 描边 + 投影：亮画面压得住，暗画面也不糊（色块模式改用柔和投影）。 */
   const outlineText = {
     WebkitTextStroke: `${strokeWidth}px ${style.outline_color}`,
     textShadow: `0 ${Math.max(1, Math.round(strokeWidth * 0.8))}px ${Math.max(
@@ -787,6 +788,19 @@ export function SubtitleEditor({
       strokeWidth * 2,
     )}px rgba(0,0,0,0.6)`,
   };
+
+  // ---- v3.4 叠加层安全排版 ----------------------------------------------
+  //
+  // 这里的字号是**逻辑画幅字号等比缩放后**的显示字号。折行必须在逻辑画幅
+  // 坐标系里算（与后端 _layout 同口径），再按行切开渲染——否则在缩放之后的
+  // 像素上算，断行位置会随后续布局抖动而漂移。
+  const overlayBgEnabled = style.bg_enabled !== false;
+  const overlayFitted = useMemo(() => {
+    if (!overlayText) return null;
+    return fitSubtitleText(overlayText, style.font_size, (size) =>
+      subtitleSafeWidth(LOGICAL_CANVAS_WIDTH, size, overlayBgEnabled),
+    );
+  }, [overlayText, style.font_size, overlayBgEnabled]);
 
   return (
     <section className="studio-panel p-4">
@@ -873,21 +887,73 @@ export function SubtitleEditor({
                   syncTime(event.currentTarget.currentTime)
                 }
               />
-              {overlayOn && activeSubtitle ? (
+              {overlayOn && activeSubtitle && overlayFitted ? (
                 <div
-                  className="pointer-events-none absolute inset-x-0 z-10 flex flex-col items-center px-3 select-none"
-                  style={{ bottom: overlayBottom }}
+                  className="pointer-events-none absolute inset-x-0 z-10 flex flex-col items-center select-none"
+                  style={{
+                    bottom: overlayBottom,
+                    // 左右安全边距与成片一致：画幅的 5%。
+                    paddingLeft: Math.max(6, Math.round(frameWidth * 0.05)),
+                    paddingRight: Math.max(6, Math.round(frameWidth * 0.05)),
+                  }}
                 >
-                  <div className="rounded-md bg-black/45 px-2 py-1 text-center">
+                  <div
+                    className={`max-w-full text-center ${
+                      overlayBgEnabled
+                        ? ""
+                        : "rounded-md bg-black/45 px-2 py-1"
+                    }`}
+                    style={
+                      overlayBgEnabled
+                        ? {
+                            backgroundColor: hexToRgba(
+                              style.bg_color,
+                              style.bg_opacity,
+                            ),
+                            padding: `${Math.max(
+                              2,
+                              Math.round(
+                                (overlayFitted.fontSize / LOGICAL_CANVAS_WIDTH) *
+                                  frameWidth *
+                                  0.16,
+                              ),
+                            )}px ${Math.max(
+                              4,
+                              Math.round(
+                                (overlayFitted.fontSize / LOGICAL_CANVAS_WIDTH) *
+                                  frameWidth *
+                                  0.28,
+                              ),
+                            )}px`,
+                            borderRadius: Math.max(
+                              3,
+                              Math.round(
+                                (overlayFitted.fontSize / LOGICAL_CANVAS_WIDTH) *
+                                  frameWidth *
+                                  0.14,
+                              ),
+                            ),
+                          }
+                        : undefined
+                    }
+                  >
                     <p
-                      className="m-0 font-bold leading-tight"
+                      className={`m-0 max-w-full whitespace-pre-wrap break-words leading-tight [overflow-wrap:anywhere] ${
+                        style.bold ? "font-bold" : "font-normal"
+                      }`}
                       style={{
-                        fontSize: zhFontSize,
+                        fontSize:
+                          Math.max(
+                            12,
+                            Math.round(overlayFitted.fontSize * scale),
+                          ) || zhFontSize,
                         color: style.primary_color,
-                        ...outlineText,
+                        ...(overlayBgEnabled
+                          ? { textShadow: "0 2px 6px rgba(0,0,0,0.45)" }
+                          : outlineText),
                       }}
                     >
-                      {overlayText}
+                      {overlayFitted.lines.join("\n")}
                     </p>
                   </div>
                 </div>

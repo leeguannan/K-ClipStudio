@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp(prefix="kclip-smoke-"))
@@ -422,6 +424,299 @@ with TestClient(app) as client:
         )
     finally:
         orch.spawn_pipeline = orig_spawn2  # type: ignore[method-assign]
+
+    # --- 8) 发布文案 publish-meta（v3.4）---
+    # 生成走 orchestrator.translator，这里换成固定回包，不发网络请求。
+    from app import main as main_mod
+    from app.schemas import PublishMeta as PublishMetaModel
+
+    orch = main_mod._orchestrator
+    original_generate = orch.translator.generate_publish_meta
+    generate_calls: list[dict] = []
+
+    async def _fake_generate(subtitles, **kwargs):  # noqa: ANN001
+        generate_calls.append({"count": len(subtitles), **kwargs})
+        return PublishMetaModel(
+            titles=["反差标题", "搞笑标题", "看点标题"],
+            description="第一段钩子。\n\n第二段看点。",
+            tags=["综艺", "爆笑"],
+            generated_at=datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc),
+        )
+
+    orch.translator.generate_publish_meta = _fake_generate  # type: ignore[method-assign]
+    try:
+        # 不存在的任务 → 404
+        r = client.post("/api/tasks/nope/publish-meta")
+        check(
+            "POST /api/tasks/nope/publish-meta → 404",
+            r.status_code == 404,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+
+        # 无字幕的任务 → 409。这里必须拦住流水线：任务一创建就会 spawn 后台
+        # 流程并进入 _running，未等「无字幕」判定就会先撞上「运行中」。
+        original_spawn_pm = orch.spawn_pipeline
+        orch.spawn_pipeline = lambda task_id: None  # type: ignore[method-assign]
+        r = client.post(
+            "/api/tasks",
+            json={"source_url": "https://example.invalid/video", "auto_pipeline": False},
+        )
+        orch.spawn_pipeline = original_spawn_pm  # type: ignore[method-assign]
+        empty_task_id = r.json()["id"] if r.status_code == 201 else ""
+        if empty_task_id:
+            r = client.post(f"/api/tasks/{empty_task_id}/publish-meta")
+            check(
+                "POST publish-meta → 409（尚无字幕）",
+                r.status_code == 409 and "尚无字幕内容" in r.text,
+                f"got {r.status_code} {r.text[:160]}",
+            )
+            check(
+                "无字幕时不触达翻译器",
+                generate_calls == [],
+                str(generate_calls),
+            )
+            client.delete(f"/api/tasks/{empty_task_id}")
+        else:
+            check("POST publish-meta → 409（尚无字幕）", False, f"{r.status_code} {r.text[:160]}")
+
+        # 运行中的任务 → 409
+        orch._running.add(TASK_ID)
+        try:
+            r = client.post(f"/api/tasks/{TASK_ID}/publish-meta")
+            check(
+                "POST publish-meta → 409（任务运行中）",
+                r.status_code == 409 and "任务正在运行" in r.text,
+                f"got {r.status_code} {r.text[:160]}",
+            )
+        finally:
+            orch._running.discard(TASK_ID)
+
+        # 正常生成 → 200 且落库
+        generate_calls.clear()
+        r = client.post(f"/api/tasks/{TASK_ID}/publish-meta")
+        check(
+            "POST publish-meta → 200（生成并落库）",
+            r.status_code == 200,
+            f"got {r.status_code} {r.text[:200]}",
+        )
+        if r.status_code == 200:
+            body = r.json()
+            meta = body.get("publish_meta") or {}
+            check(
+                "返回体带 publish_meta 三个字段",
+                meta.get("titles") == ["反差标题", "搞笑标题", "看点标题"]
+                and meta.get("tags") == ["综艺", "爆笑"]
+                and "第一段钩子" in (meta.get("description") or ""),
+                str(meta),
+            )
+            check(
+                "generated_at 随 JSON 往返完整保留",
+                str(meta.get("generated_at") or "").startswith("2026-12-12T10:00"),
+                str(meta.get("generated_at")),
+            )
+            check(
+                "生成时把当前库内字幕交给翻译器（含人工校对后的内容）",
+                generate_calls
+                and generate_calls[0]["count"] == 2
+                and generate_calls[0].get("source_language") == "ko"
+                and generate_calls[0].get("creation_mode") == "subtitle",
+                str(generate_calls),
+            )
+
+        r = client.get(f"/api/tasks/{TASK_ID}")
+        check(
+            "GET 任务回读 publish_meta（已持久化）",
+            r.status_code == 200
+            and (r.json().get("publish_meta") or {}).get("titles") == ["反差标题", "搞笑标题", "看点标题"],
+            f"got {r.status_code} {str(r.json().get('publish_meta'))[:200]}",
+        )
+
+        # 人工微调保存 → 200
+        r = client.put(
+            f"/api/tasks/{TASK_ID}/publish-meta",
+            json={
+                "titles": ["我改的标题"],
+                "description": "我改的简介",
+                "tags": ["我改的标签"],
+            },
+        )
+        check(
+            "PUT publish-meta → 200（保存人工微调）",
+            r.status_code == 200,
+            f"got {r.status_code} {r.text[:200]}",
+        )
+        if r.status_code == 200:
+            meta = r.json().get("publish_meta") or {}
+            check(
+                "人工微调完整覆盖三个字段",
+                meta.get("titles") == ["我改的标题"]
+                and meta.get("description") == "我改的简介"
+                and meta.get("tags") == ["我改的标签"],
+                str(meta),
+            )
+
+        # 运行中的任务禁止改文案 → 409
+        orch._running.add(TASK_ID)
+        try:
+            r = client.put(
+                f"/api/tasks/{TASK_ID}/publish-meta",
+                json={"titles": ["抢改"], "description": "", "tags": []},
+            )
+            check(
+                "PUT publish-meta → 409（任务运行中）",
+                r.status_code == 409,
+                f"got {r.status_code} {r.text[:160]}",
+            )
+        finally:
+            orch._running.discard(TASK_ID)
+
+        # 形状非法 → 422
+        r = client.put(f"/api/tasks/{TASK_ID}/publish-meta", json={"titles": 123})
+        check(
+            "PUT publish-meta 形状非法 → 422",
+            r.status_code == 422,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+
+        r = client.put("/api/tasks/nope/publish-meta", json={"titles": [], "tags": []})
+        check(
+            "PUT /api/tasks/nope/publish-meta → 404",
+            r.status_code == 404,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+
+        # 翻译器报错 → 409（显式失败，不装作成功）
+        async def _boom(subtitles, **kwargs):  # noqa: ANN001
+            from app.workers.translator import TranslatorError
+
+            raise TranslatorError("模型暂时不可用")
+
+        orch.translator.generate_publish_meta = _boom  # type: ignore[method-assign]
+        r = client.post(f"/api/tasks/{TASK_ID}/publish-meta")
+        check(
+            "POST publish-meta 翻译失败 → 409 且透出原因",
+            r.status_code == 409 and "模型暂时不可用" in r.text,
+            f"got {r.status_code} {r.text[:160]}",
+        )
+    finally:
+        orch.translator.generate_publish_meta = original_generate  # type: ignore[method-assign]
+
+    # --- 9) 旧库兼容：v3.3 形状（无 publish_meta 列）自动补列 ---
+    legacy_path = TMP / "legacy-v33.db"
+    legacy_conn = sqlite3.connect(str(legacy_path))
+    try:
+        legacy_conn.executescript(
+            """
+            CREATE TABLE tasks (
+                id               TEXT PRIMARY KEY,
+                source_url       TEXT NOT NULL,
+                cookies_path     TEXT,
+                title            TEXT,
+                status           TEXT NOT NULL,
+                progress         REAL NOT NULL DEFAULT 0,
+                current_stage    TEXT,
+                completed_stages TEXT NOT NULL DEFAULT '[]',
+                auto_pipeline    INTEGER NOT NULL DEFAULT 0,
+                demucs_enabled   INTEGER NOT NULL DEFAULT 0,
+                pause_for_trim   INTEGER NOT NULL DEFAULT 1,
+                glossary         TEXT NOT NULL DEFAULT '{}',
+                source_language  TEXT NOT NULL DEFAULT 'ko',
+                creation_mode    TEXT NOT NULL DEFAULT 'subtitle',
+                tts_voice        TEXT NOT NULL DEFAULT 'Vivian',
+                narration_segments TEXT NOT NULL DEFAULT '[]',
+                workdir          TEXT,
+                source_path      TEXT,
+                proxy_path       TEXT,
+                output_path      TEXT,
+                media_info       TEXT NOT NULL DEFAULT '{}',
+                subtitles        TEXT NOT NULL DEFAULT '[]',
+                recipe           TEXT,
+                error            TEXT,
+                last_event_seq   INTEGER NOT NULL DEFAULT 0,
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL
+            );
+            """
+        )
+        legacy_recipe = json.dumps(
+            {
+                "output_preset": "portrait_1080p",
+                "subtitle_style": {
+                    "font_size": 52,
+                    "margin_v": 160,
+                    "outline_color": "#FFFFFF",
+                },
+            },
+            ensure_ascii=False,
+        )
+        legacy_conn.execute(
+            """
+            INSERT INTO tasks (
+                id, source_url, status, workdir, subtitles, recipe,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy-task-0001",
+                "https://example.invalid/legacy",
+                "COMPLETED",
+                str(TMP / "workspace" / "tasks" / "legacy-task-0001"),
+                json.dumps([{"id": 1, "start": 0.0, "end": 2.0, "ko": "안녕", "zh": "你好"}]),
+                legacy_recipe,
+                "2026-12-01T00:00:00+00:00",
+                "2026-12-01T00:00:00+00:00",
+            ),
+        )
+        legacy_conn.commit()
+        legacy_columns = {row[1] for row in legacy_conn.execute("PRAGMA table_info(tasks)")}
+    finally:
+        legacy_conn.close()
+
+    check(
+        "旧库 v3.3 形状确实没有 publish_meta 列",
+        "publish_meta" not in legacy_columns,
+        str(sorted(legacy_columns)),
+    )
+
+    async def _migrate_legacy() -> tuple[bool, object]:
+        legacy_db = Database(legacy_path)
+        await legacy_db.connect()
+        try:
+            assert legacy_db._conn is not None
+            columns = {
+                row["name"]
+                for row in legacy_db._conn.execute("PRAGMA table_info(tasks)")
+            }
+            task = await legacy_db.get_task("legacy-task-0001")
+            return "publish_meta" in columns, task
+        finally:
+            await legacy_db.close()
+
+    migrated, legacy_task = asyncio.run(_migrate_legacy())
+    check("连接旧库后自动补出 publish_meta 列", migrated, str(migrated))
+    check(
+        "旧任务反序列化成功且 publish_meta 为 None",
+        legacy_task is not None and legacy_task.publish_meta is None,
+        str(getattr(legacy_task, "publish_meta", "MISSING")),
+    )
+    if legacy_task is not None:
+        style = legacy_task.recipe.subtitle_style
+        check(
+            "旧 recipe 缺的新字段自动补默认值",
+            (style.bg_enabled, style.bg_color, style.bg_opacity, style.bold)
+            == (True, "#000000", 0.72, True),
+            f"{(style.bg_enabled, style.bg_color, style.bg_opacity, style.bold)}",
+        )
+        check(
+            "旧 recipe 已有字段原样保留",
+            (style.font_size, style.margin_v, style.outline_color) == (52, 160, "#FFFFFF"),
+            f"{(style.font_size, style.margin_v, style.outline_color)}",
+        )
+        check(
+            "旧任务字幕原样保留",
+            len(legacy_task.subtitles) == 1 and legacy_task.subtitles[0].zh == "你好",
+            str([(s.id, s.zh) for s in legacy_task.subtitles]),
+        )
 
     # --- capabilities：新增滤镜字段 ---
     r = client.get("/api/system/capabilities")

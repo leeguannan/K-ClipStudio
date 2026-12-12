@@ -23,6 +23,7 @@ import type {
   FrameStyle,
   OutputPreset,
   RemixRecipe,
+  SubtitleStyleConfig,
 } from "../types/api";
 import type { ActionState } from "../types/ui";
 import { actionFeedbackClass } from "../types/ui";
@@ -165,6 +166,71 @@ function SliderRow({
         onChange={(event) => onChange(event.currentTarget.valueAsNumber)}
       />
     </div>
+  );
+}
+
+/**
+ * 字幕快捷预设（v3.4）。
+ *
+ * 只覆盖配色与开关相关的字段——字号/边距属于「和这条片子相关」的个体决策，
+ * 预设不该改它，否则用户点了就能把已经调好的字号打回默认。
+ */
+interface SubtitlePreset {
+  key: string;
+  label: string;
+  hint: string;
+  style: Partial<SubtitleStyleConfig>;
+}
+
+const SUBTITLE_PRESETS: SubtitlePreset[] = [
+  {
+    key: "box-white",
+    label: "黑底白字（推荐）",
+    hint: "黑色半透明底框 + 白色加粗，任何画面上都清晰",
+    style: {
+      primary_color: "#FFFFFF",
+      outline_color: "#000000",
+      bg_enabled: true,
+      bg_color: "#000000",
+      bg_opacity: 0.72,
+      bold: true,
+    },
+  },
+  {
+    key: "box-yellow",
+    label: "黑框黄字",
+    hint: "综艺感的黄字黑底，抓眼球但对比依然够",
+    style: {
+      primary_color: "#FFE800",
+      outline_color: "#000000",
+      bg_enabled: true,
+      bg_color: "#000000",
+      bg_opacity: 0.78,
+      bold: true,
+    },
+  },
+  {
+    key: "outline-only",
+    label: "纯描边无底框",
+    hint: "不挡画面，靠粗描边保证可读性",
+    style: {
+      primary_color: "#FFFFFF",
+      outline_color: "#000000",
+      bg_enabled: false,
+      bg_color: "#000000",
+      bg_opacity: 0.72,
+      bold: true,
+    },
+  },
+];
+
+/** 预设是否已生效：只比对预设声明过的字段，字号边距不参与判断。 */
+function isPresetActive(
+  style: SubtitleStyleConfig,
+  preset: Partial<SubtitleStyleConfig>,
+): boolean {
+  return (Object.keys(preset) as (keyof SubtitleStyleConfig)[]).every(
+    (key) => style[key] === preset[key],
   );
 }
 
@@ -465,6 +531,107 @@ export function RemixStudio({
             </div>
           </div>
         </div>
+
+        {/* v3.4 快捷预设：一键把主色/描边/底框/加粗整套换掉，不用逐个调 */}
+        <div className="mt-1">
+          <span className="studio-label">快捷预设</span>
+          <div className="flex flex-wrap gap-2">
+            {SUBTITLE_PRESETS.map((preset) => {
+              const active = isPresetActive(subtitle, preset.style);
+              return (
+                <button
+                  key={preset.key}
+                  type="button"
+                  className={`studio-btn px-2.5 py-1 text-xs ${
+                    active ? "border-brand-400/70 bg-brand-300/10" : ""
+                  }`}
+                  aria-pressed={active}
+                  title={preset.hint}
+                  onClick={() =>
+                    onRecipeChange({
+                      ...recipe,
+                      subtitle_style: { ...subtitle, ...preset.style },
+                    })
+                  }
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2">
+          <ToggleSwitch
+            label="字幕色块底框"
+            checked={subtitle.bg_enabled}
+            onChange={(checked) =>
+              onRecipeChange({
+                ...recipe,
+                subtitle_style: { ...subtitle, bg_enabled: checked },
+              })
+            }
+          />
+          <ToggleSwitch
+            label="加粗字体"
+            checked={subtitle.bold}
+            onChange={(checked) =>
+              onRecipeChange({
+                ...recipe,
+                subtitle_style: { ...subtitle, bold: checked },
+              })
+            }
+          />
+        </div>
+
+        {/* 底框颜色与不透明度只在开启底框时才有意义 */}
+        {subtitle.bg_enabled && (
+          <>
+            <div className="mt-2 flex flex-wrap items-end gap-4">
+              <div className="min-w-[140px] flex-1">
+                <label className="studio-label" htmlFor="remix-bg-color">
+                  底框颜色
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="remix-bg-color"
+                    type="color"
+                    className="studio-input h-9 w-16 cursor-pointer p-0"
+                    value={normalizeHex(subtitle.bg_color)}
+                    aria-label="字幕底框颜色"
+                    onChange={(event) =>
+                      onRecipeChange({
+                        ...recipe,
+                        subtitle_style: {
+                          ...subtitle,
+                          bg_color: event.currentTarget.value,
+                        },
+                      })
+                    }
+                  />
+                  <span className="font-mono text-xs text-zinc-500">
+                    {normalizeHex(subtitle.bg_color)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <SliderRow
+              label="底框不透明度"
+              value={Math.round(subtitle.bg_opacity * 100)}
+              min={0}
+              max={100}
+              step={1}
+              display={`${Math.round(subtitle.bg_opacity * 100)}%`}
+              onChange={(value) =>
+                onRecipeChange({
+                  ...recipe,
+                  subtitle_style: { ...subtitle, bg_opacity: value / 100 },
+                })
+              }
+            />
+          </>
+        )}
 
         <SliderRow
           label="底部边距"

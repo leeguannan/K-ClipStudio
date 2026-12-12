@@ -18,8 +18,9 @@ import {
 
 import { api } from "../api/client";
 import { statusLabel } from "../lib/format";
+import { PublishMetaPanel } from "./PublishMetaPanel";
 import { downloadText, formatSrt, safeFileName } from "../lib/subtitleExport";
-import type { TaskResponse } from "../types/api";
+import type { PublishMeta, TaskResponse } from "../types/api";
 import { actionFeedbackClass } from "../types/ui";
 import type { ActionState } from "../types/ui";
 
@@ -29,6 +30,14 @@ export interface ExportPanelProps {
   onClearCache: () => void;
   clearing: boolean;
   clearState: ActionState;
+  /** 父组件执行 `POST /api/tasks/{id}/publish-meta`（重新生成发布文案）。 */
+  onGeneratePublishMeta: () => void;
+  /** 父组件执行 `PUT /api/tasks/{id}/publish-meta`（保存人工微调）。 */
+  onSavePublishMeta: (next: PublishMeta) => void;
+  generatingPublishMeta: boolean;
+  publishMetaState: ActionState;
+  savingPublishMeta: boolean;
+  publishMetaSaveState: ActionState;
 }
 
 export function ExportPanel({
@@ -36,6 +45,12 @@ export function ExportPanel({
   onClearCache,
   clearing,
   clearState,
+  onGeneratePublishMeta,
+  onSavePublishMeta,
+  generatingPublishMeta,
+  publishMetaState,
+  savingPublishMeta,
+  publishMetaSaveState,
 }: ExportPanelProps) {
   /** 成片下载接口不可用时的降级标记。 */
   const [previewFailed, setPreviewFailed] = useState(false);
@@ -91,6 +106,21 @@ export function ExportPanel({
       {!completed ? (
         <p className="mb-3 text-xs text-zinc-500">{notReadyReason}</p>
       ) : null}
+
+      {/*
+        发布文案只依赖字幕，**不等渲染完成**：任务停在 AWAITING_REVIEW 时
+        用户就能先把文案拿走做封面与首发排期。放在成片区块之前正是这个考虑。
+      */}
+      <PublishMetaPanel
+        publishMeta={task.publish_meta}
+        hasSubtitles={hasSubtitles}
+        onGenerate={onGeneratePublishMeta}
+        onSave={onSavePublishMeta}
+        generating={generatingPublishMeta}
+        generateState={publishMetaState}
+        saving={savingPublishMeta}
+        saveState={publishMetaSaveState}
+      />
 
       {task.error ? (
         <div className="mb-3 rounded-lg border border-rose-800/70 bg-rose-950/40 px-3 py-2 text-sm text-rose-300">

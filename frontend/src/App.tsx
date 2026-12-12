@@ -23,6 +23,7 @@ import { normalizeRecipe } from "./lib/recipe";
 import { formatBytes } from "./lib/format";
 import type {
   NarrationSegment,
+  PublishMeta,
   RemixRecipe,
   SubtitleItem,
   TaskCreate,
@@ -110,6 +111,11 @@ export default function App() {
   const [narrationState, setNarrationState] = useState<ActionState>(IDLE_ACTION);
   const [renderState, setRenderState] = useState<ActionState>(IDLE_ACTION);
   const [clearState, setClearState] = useState<ActionState>(IDLE_ACTION);
+  /** 发布文案：生成与保存分开反馈，避免「正在生成…」被保存结果覆盖。 */
+  const [publishMetaState, setPublishMetaState] =
+    useState<ActionState>(IDLE_ACTION);
+  const [publishMetaSaveState, setPublishMetaSaveState] =
+    useState<ActionState>(IDLE_ACTION);
   const [trimState, setTrimState] = useState<ActionState>(IDLE_ACTION);
   /** 删除任务的结果提示（成功或失败）。 */
   const [deleteNotice, setDeleteNotice] = useState<{
@@ -447,6 +453,53 @@ export default function App() {
     }
   }, [selectedTask, applyTaskUpdate, loadTasks]);
 
+  const handleGeneratePublishMeta = useCallback(async () => {
+    if (!selectedTask) return;
+    setPublishMetaState(pendingAction("正在生成发布文案…"));
+    try {
+      const updated = await api.generatePublishMeta(selectedTask.id);
+      applyTaskUpdate(updated);
+      const meta = updated.publish_meta;
+      setPublishMetaState(
+        successAction(
+          `发布文案已生成（${meta?.titles.length ?? 0} 条标题 / ` +
+            `${meta?.tags.length ?? 0} 个标签）`,
+        ),
+      );
+    } catch (cause) {
+      setPublishMetaState(
+        errorAction(
+          describeError(
+            cause,
+            "发布文案生成失败（POST /api/tasks/{id}/publish-meta）",
+          ),
+        ),
+      );
+    }
+  }, [selectedTask, applyTaskUpdate]);
+
+  const handleSavePublishMeta = useCallback(
+    async (next: PublishMeta) => {
+      if (!selectedTask) return;
+      setPublishMetaSaveState(pendingAction("正在保存发布文案…"));
+      try {
+        const updated = await api.savePublishMeta(selectedTask.id, next);
+        applyTaskUpdate(updated);
+        setPublishMetaSaveState(successAction("发布文案已保存"));
+      } catch (cause) {
+        setPublishMetaSaveState(
+          errorAction(
+            describeError(
+              cause,
+              "发布文案保存失败（PUT /api/tasks/{id}/publish-meta）",
+            ),
+          ),
+        );
+      }
+    },
+    [selectedTask, applyTaskUpdate],
+  );
+
   // ---- 人工剪裁关卡 -----------------------------------------------------
 
   const handleTrim = useCallback(
@@ -650,6 +703,16 @@ export default function App() {
                   run: () => void handleClearCache(),
                   pending: clearState.status === "pending",
                   state: clearState,
+                },
+                generatePublishMeta: {
+                  run: () => void handleGeneratePublishMeta(),
+                  pending: publishMetaState.status === "pending",
+                  state: publishMetaState,
+                },
+                savePublishMeta: {
+                  run: (next: PublishMeta) => void handleSavePublishMeta(next),
+                  pending: publishMetaSaveState.status === "pending",
+                  state: publishMetaSaveState,
                 },
                 trim: {
                   run: (body) => void handleTrim(body),

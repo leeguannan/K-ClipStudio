@@ -182,6 +182,16 @@ class SubtitleStyleConfig(BaseModel):
     outline_color: str = Field(default="#000000", description="字幕描边色（十六进制）")
     margin_v: int = Field(default=160, ge=0, le=500, description="底部垂直边距（像素）")
 
+    # ---- v3.4 新增：高对比度底色块与加粗 -----------------------------------
+    # 四个字段全部带默认值，历史 recipe JSON（本地 SQLite 里没有这些键）反序列化
+    # 时自动取默认值，不会报错；默认值与前端 DEFAULT_SUBTITLE_STYLE 逐一对齐。
+    bg_enabled: bool = Field(default=True, description="是否启用高对比度字幕底色块")
+    bg_color: str = Field(default="#000000", description="字幕底色块颜色（十六进制）")
+    bg_opacity: float = Field(
+        default=0.72, ge=0.0, le=1.0, description="字幕底色块不透明度 0-1"
+    )
+    bold: bool = Field(default=True, description="是否加粗字体")
+
     @field_validator("mode", mode="before")
     @classmethod
     def _normalize_mode(cls, v: object) -> str:
@@ -208,6 +218,27 @@ class RemixRecipe(BaseModel):
     frame: FrameConfig = Field(default_factory=FrameConfig)
     effects: EffectsConfig = Field(default_factory=EffectsConfig)
     subtitle_style: SubtitleStyleConfig = Field(default_factory=SubtitleStyleConfig)
+
+
+class PublishMeta(BaseModel):
+    """发布文案套件：标题 / 简介 / 话题标签（v3.4 新增）。
+
+    与 ``recipe`` 同为**可空**的任务附属产物：翻译完并落库字幕后自动生成，
+    老任务可以在界面上一键补齐或重刷。三个字段都带安全默认值，
+    ``publish_meta`` 列在历史库里不存在或为 ``NULL`` 时整份为 ``None``，
+    不影响任何既有字段的反序列化。
+    """
+
+    titles: list[str] = Field(
+        default_factory=list, description="推荐爆款标题（3 条不同风格）"
+    )
+    description: str = Field(
+        default="", description="视频简介（含钩子与剧情看点）"
+    )
+    tags: list[str] = Field(
+        default_factory=list, description="话题标签（纯词条不含#，去重）"
+    )
+    generated_at: datetime | None = Field(default=None, description="生成时间")
 
 
 class SubtitlesUpdate(BaseModel):
@@ -361,6 +392,9 @@ class TaskResponse(BaseModel):
     recipe: RemixRecipe | None = None
     narration_segments: list[NarrationSegment] = Field(
         default_factory=list, description="AI 解说混剪模式下的分镜脚本"
+    )
+    publish_meta: PublishMeta | None = Field(
+        default=None, description="发布文案（标题/简介/标签）；老任务可能为空"
     )
 
     error: str | None = None

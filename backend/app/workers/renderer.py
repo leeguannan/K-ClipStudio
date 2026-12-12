@@ -101,6 +101,9 @@ _WATERMARK_SIZE_RATIO = 0.030
 _MARGIN_RATIO = 0.030
 _TITLE_TOP_RATIO = 0.055
 
+# v3.4：色块模式（BorderStyle=3）字幕上下额外的内边距，相对字号的比例。
+_SUBTITLE_BOX_VERTICAL_PAD_RATIO = 0.35
+
 # ffmpeg stderr 只保留尾部若干字符用于异常信息，避免日志被长输出淹没。
 _STDERR_TAIL = 1200
 
@@ -203,8 +206,17 @@ def _subtitle_reserved_height(style: SubtitleStyleConfig) -> int:
     ``margin_v`` 是字幕基线距底边的距离，字幕本身再向上延伸 ``font_size``。
     v3.0 起成片只排一行中文（双语对照已退役），故按单行字号估算。这个值用于
     检查顶部标题是否会压到字幕、以及底部进度条是否会切字。
+
+    v3.4 起色块模式会在文字上下各加一圈内边距（BorderStyle=3 下由 ``Outline``
+    撑开），重叠加起来会让字幕实际占高比 ``font_size`` 更多，因此按
+    ``round(font_size * 0.35)`` 计入上下两圈 padding——取 0.35 而不是
+    ``2 * 0.16``，是因为 libass 的框会随行数与字高略胖，留一点余量让
+    `_guard_style_conflicts` 的告警更偏保守（宁可多报，不可漏报）。
     """
-    return style.margin_v + style.font_size
+    reserved = style.margin_v + style.font_size
+    if style.bg_enabled:
+        reserved += round(style.font_size * _SUBTITLE_BOX_VERTICAL_PAD_RATIO)
+    return reserved
 
 
 # ---- 主类 ---------------------------------------------------------------

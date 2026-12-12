@@ -46,6 +46,7 @@ from .schemas import (
     EventStreamState,
     LoginSourceInfo,
     NarrationPlanUpdate,
+    PublishMeta,
     RemixRecipe,
     SubtitlesUpdate,
     TaskCreate,
@@ -272,6 +273,34 @@ async def update_task_subtitles(
     """整体替换字幕（人工校对阶段）；请求体形状为 {"subtitles": [...]}。"""
     try:
         return await _orchestrator.update_subtitles(task_id, body.subtitles)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.post("/api/tasks/{task_id}/publish-meta", response_model=TaskResponse)
+async def generate_task_publish_meta(task_id: str) -> TaskResponse:
+    """基于当前字幕重新生成发布文案（标题/简介/标签）。
+
+    老任务或人工校对过的任务都可以调用：取库里最新 ``subtitles`` 与
+    ``video_meta.json`` 重算并持久化。运行中的任务、无字幕的任务返回 409。
+    """
+    try:
+        return await _orchestrator.generate_publish_meta(task_id)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except TaskConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.put("/api/tasks/{task_id}/publish-meta", response_model=TaskResponse)
+async def update_task_publish_meta(
+    task_id: str, body: PublishMeta
+) -> TaskResponse:
+    """保存人工微调后的发布文案；运行中的任务返回 409。"""
+    try:
+        return await _orchestrator.save_publish_meta(task_id, body)
     except TaskNotFoundError:
         raise _not_found(task_id) from None
     except TaskConflictError as exc:

@@ -29,6 +29,7 @@ import { TrimEditor } from "./TrimEditor";
 import type { TaskMonitor } from "../hooks/useTaskMonitor";
 import type {
   NarrationSegment,
+  PublishMeta,
   RemixRecipe,
   SubtitleItem,
   TaskResponse,
@@ -63,6 +64,14 @@ export interface TaskDetailProps {
     };
     render: { run: () => void; pending: boolean; state: ActionState };
     clearCache: { run: () => void; pending: boolean; state: ActionState };
+    /** 重新生成发布文案（标题/简介/标签）。 */
+    generatePublishMeta: { run: () => void; pending: boolean; state: ActionState };
+    /** 保存人工微调后的发布文案。 */
+    savePublishMeta: {
+      run: (next: PublishMeta) => void;
+      pending: boolean;
+      state: ActionState;
+    };
     trim: {
       run: (body: { skip?: boolean; start?: number | null; end?: number | null }) => void;
       pending: boolean;
@@ -247,6 +256,12 @@ export function TaskDetail({
             onClearCache={actions.clearCache.run}
             clearing={actions.clearCache.pending}
             clearState={actions.clearCache.state}
+            onGeneratePublishMeta={actions.generatePublishMeta.run}
+            onSavePublishMeta={actions.savePublishMeta.run}
+            generatingPublishMeta={actions.generatePublishMeta.pending}
+            publishMetaState={actions.generatePublishMeta.state}
+            savingPublishMeta={actions.savePublishMeta.pending}
+            publishMetaSaveState={actions.savePublishMeta.state}
           />
         ) : null}
       </div>

@@ -14,6 +14,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AudioLines } from "lucide-react";
 import type { RemixRecipe } from "../types/api";
 import { presetCanvasSize } from "../lib/format";
+import { hexToRgba } from "../lib/recipe";
+import { fitSubtitleText, subtitleSafeWidth } from "../lib/subtitleFit";
 
 export interface RecipePreviewProps {
   recipe: RemixRecipe;
@@ -161,6 +163,14 @@ export function RecipePreview({
   const strokeWidth = Math.max(2, Math.round(subtitle.font_size * 0.07));
   const zhText = subtitleZh ?? DEFAULT_ZH;
 
+  // ---- v3.4 字幕安全排版：与烘焙成片同一口径的折行 / 字号兜底 ----------
+  //
+  // 左右安全边距取画幅的 5%（1080 宽至少 54px），与后端
+  // `ass_builder._effective_margin_h` 一致；可用宽度再按**每条字幕实际
+  // 使用的字号**重算（色块内边距随字号缩放），因此这里逐条算、逐条 fit。
+  const subtitleMarginH = Math.max(0, Math.round(canvasWidth * 0.05));
+  const subtitleBgEnabled = subtitle.bg_enabled !== false;
+
   const gridBackground = {
     backgroundColor: "#18181b",
     backgroundImage:
@@ -296,20 +306,49 @@ export function RecipePreview({
 
           {/* 字幕：底部偏移即 margin_v（逻辑像素），与真实渲染一致 */}
           <div
-            className="absolute inset-x-0 flex flex-col items-center gap-[16px] px-[90px]"
-            style={{ bottom: subtitle.margin_v }}
+            className="absolute inset-x-0 flex flex-col items-center gap-[16px]"
+            style={{
+              bottom: subtitle.margin_v,
+              paddingLeft: subtitleMarginH,
+              paddingRight: subtitleMarginH,
+            }}
           >
-            <p
-              className="line-clamp-2 text-center font-bold"
-              style={{
-                fontSize: subtitle.font_size,
-                lineHeight: 1.22,
-                color: subtitle.primary_color,
-                ...outlineStyle(subtitle.outline_color, strokeWidth),
-              }}
-            >
-              {zhText}
-            </p>
+            {(() => {
+              // 预览里的字号按画幅等比缩放后渲染，折行也按同一缩放后的量算，
+              // 这样断行位置与成片一致（逻辑像素 vs PlayRes 像素不影响比例）。
+              const fitted = fitSubtitleText(
+                zhText,
+                subtitle.font_size,
+                (size) => subtitleSafeWidth(canvasWidth, size, subtitleBgEnabled),
+              );
+              return (
+                <p
+                  className={`text-center max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${
+                    subtitle.bold ? "font-bold" : "font-normal"
+                  }`}
+                  style={{
+                    fontSize: fitted.fontSize,
+                    lineHeight: 1.32,
+                    color: subtitle.primary_color,
+                    // 色块模式：底色块 + 内边距 + 圆角；不用 WebkitTextStroke，
+                    // 它会向内吞笔画，叠在色块上尤其脏。
+                    ...(subtitleBgEnabled
+                      ? {
+                          backgroundColor: hexToRgba(
+                            subtitle.bg_color,
+                            subtitle.bg_opacity,
+                          ),
+                          padding: `${Math.max(8, Math.round(fitted.fontSize * 0.16))}px ${Math.max(12, Math.round(fitted.fontSize * 0.28))}px`,
+                          borderRadius: Math.max(6, Math.round(fitted.fontSize * 0.14)),
+                          textShadow: "0 2px 6px rgba(0,0,0,0.45)",
+                        }
+                      : outlineStyle(subtitle.outline_color, strokeWidth)),
+                  }}
+                >
+                  {fitted.lines.join("\n")}
+                </p>
+              );
+            })()}
           </div>
 
           {/* 底部进度条 */}

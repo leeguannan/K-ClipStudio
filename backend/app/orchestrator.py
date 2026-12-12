@@ -51,6 +51,7 @@ from .schemas import (
     EventStreamState,
     EventType,
     NarrationSegment,
+    PublishMeta,
     RemixRecipe,
     SubtitleItem,
     TaskResponse,
@@ -68,7 +69,7 @@ from .workers.downloader import MediaInfo, VideoDownloader
 from .workers.narrator import NarrationAssembler, NarrationPlanner
 from .workers.renderer import VideoRenderer
 from .workers.tts import TTS_VOICES, BailianTTS
-from .workers.translator import SubtitleTranslator
+from .workers.translator import SubtitleTranslator, TranslatorError
 
 logger = logging.getLogger(__name__)
 
@@ -1017,6 +1018,38 @@ class Orchestrator:
         except (OSError, ValueError):
             return {}
 
+    @staticmethod
+    def _show_brief_path(workdir: Path) -> Path:
+        """翻译阶段背景简报的落盘位置（与 ``video_meta.json`` 同级的中间产物）。"""
+        return workdir / "show_brief.txt"
+
+    @classmethod
+    def _save_show_brief(cls, workdir: Path, show_brief: str) -> None:
+        """把翻译阶段的整集背景简报落盘，供日后手动重生成发布文案时复用。
+
+        不落盘的话，``show_brief`` 只活在 translator 的内存上下文里：进程重启后
+        用户在导出面板点「重新生成」就再也拿不到剧情背景，文案质量会明显变差。
+        """
+        brief = (show_brief or "").strip()
+        if not brief:
+            return
+        try:
+            cls._show_brief_path(workdir).write_text(brief, encoding="utf-8")
+        except OSError as exc:
+            # 中间产物写不进去不影响主流程，只是手动重生成少了背景信息。
+            logger.warning("写入 show_brief.txt 失败（不影响主流程）: %s", exc)
+
+    @classmethod
+    def _load_show_brief(cls, workdir: Path) -> str:
+        """读取翻译阶段落盘的背景简报；没有就返回空串。"""
+        path = cls._show_brief_path(Path(workdir))
+        try:
+            if not path.is_file():
+                return ""
+            return path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
     async def _stage_translating(self, task_id: str) -> None:
         """字幕翻译（阿里云百炼看图精翻），落库带中文字幕。"""
         task = await self._require_task(task_id)
@@ -1033,6 +1066,14 @@ class Orchestrator:
                     task=task,
                     subtitles=task.subtitles,
                     duration=float((task.media_info or {}).get("duration") or 0.0),
+                )
+            # v3.4：老任务（v3.4 之前跑完翻译）没有发布文案，断点续跑时顺手补一次。
+            if task.publish_meta is None and task.subtitles:
+                await self._maybe_generate_publish_meta(
+                    task_id=task_id,
+                    task=task,
+                    subtitles=task.subtitles,
+                    workdir=workdir,
                 )
             return
         if not task.subtitles:
@@ -1094,6 +1135,15 @@ class Orchestrator:
             {"progress": 100.0, "stage": TaskStatus.TRANSLATING.value},
         )
 
+        # v3.4：翻译落库后自动生成发布文案（标题/简介/标签）。
+        # 放在 narration 规划之前，因为它只依赖字幕，越早生成用户越早看到。
+        await self._maybe_generate_publish_meta(
+            task_id=task_id,
+            task=task,
+            subtitles=translated,
+            workdir=workdir,
+        )
+
         # AI 解说混剪模式：翻译完成后紧接着跑导演规划，产出分镜脚本。
         # 复用 translator 本次 Pass 1 的剧情简报与画面台账（translator.last_visual_context），
         # **避免重复抽关键帧多花一次视觉 API 费用**。
@@ -1139,6 +1189,61 @@ class Orchestrator:
             f"解说脚本已生成：共 {len(segments)} 段（旁白 {narration_count} 段 / "
             f"原声 {len(segments) - narration_count} 段）",
             {"stage": "narration_plan", "segments": len(segments)},
+        )
+
+    async def _maybe_generate_publish_meta(
+        self,
+        *,
+        task_id: str,
+        task: TaskResponse,
+        subtitles: list[SubtitleItem],
+        workdir: Path,
+    ) -> None:
+        """翻译阶段的可选补充：自动生成发布文案并落库（v3.4）。
+
+        **容错铁律**：这是锦上添花的环节，任何异常（网络、限流、模型输出
+        不合规）都只打 ``warning`` 并推一条提示日志，**绝不阻断**翻译与后续
+        渲染。用户随时可以在界面上点「生成发布文案」重来一次。
+        """
+        if not subtitles:
+            return
+        context = dict(getattr(self.translator, "last_visual_context", {}) or {})
+        show_brief = str(context.get("show_brief") or "")
+        # 顺手落盘：手动「重新生成」在进程重启后仍能用上整集剧情背景。
+        self._save_show_brief(workdir, show_brief)
+        try:
+            publish_meta = await self.translator.generate_publish_meta(
+                subtitles,
+                title=task.title or "",
+                show_brief=show_brief,
+                video_meta=self._load_video_meta(workdir),
+                source_language=task.source_language,
+                creation_mode=task.creation_mode,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 刻意捕获所有异常：translator 在鉴权/限流/JSON/空结果各分支抛的类型
+            # 并不统一，漏掉一种就会让一次文案生成失败拖垮整条翻译链路。
+            logger.warning(
+                "发布文案自动生成失败（不影响翻译与渲染）：%s",
+                str(exc)[:300],
+            )
+            await self._publish(
+                task_id,
+                EventType.LOG,
+                "提示：发布文案自动生成未成功，可在导出面板手动点击「生成发布文案」重试",
+            )
+            return
+
+        await self.db.update_task(task_id, publish_meta=publish_meta)
+        await self._publish(
+            task_id,
+            EventType.LOG,
+            "发布文案（标题/简介/标签）已生成",
+            {
+                "stage": "publish_meta",
+                "titles": len(publish_meta.titles),
+                "tags": len(publish_meta.tags),
+            },
         )
 
     async def _stage_rendering(self, task_id: str) -> None:
@@ -1327,6 +1432,65 @@ class Orchestrator:
         await self._publish(
             task_id, EventType.LOG, f"字幕已更新，共 {len(subtitles)} 条"
         )
+        refreshed = await self.db.get_task(task_id)
+        assert refreshed is not None
+        return refreshed
+
+    async def generate_publish_meta(self, task_id: str) -> TaskResponse:
+        """手动生成 / 重刷发布文案（标题 · 简介 · 标签）。
+
+        支持 ``AWAITING_REVIEW`` / ``COMPLETED`` / ``FAILED`` 等**任何已有字幕
+        的静态任务**：直接用当前库里的 ``task.subtitles``（含人工校对修改）与
+        ``video_meta.json`` 重新生成并持久化。运行中的任务无法预测其字幕会
+        变成什么样，直接拒绝。
+        """
+        task = await self._require_task(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，无法生成发布文案")
+        if not task.subtitles:
+            raise TaskConflictError("尚无字幕内容，无法生成发布文案")
+
+        workdir = self._workdir_of(task_id, task)
+        await self._publish(
+            task_id, EventType.LOG, "正在生成发布文案（标题/简介/标签）",
+            {"stage": "publish_meta"},
+        )
+        try:
+            publish_meta = await self.translator.generate_publish_meta(
+                task.subtitles,
+                title=task.title or "",
+                show_brief=self._load_show_brief(workdir),
+                video_meta=self._load_video_meta(workdir),
+                source_language=task.source_language,
+                creation_mode=task.creation_mode,
+            )
+        except TranslatorError as exc:
+            raise TaskConflictError(str(exc)) from exc
+
+        await self.db.update_task(task_id, publish_meta=publish_meta)
+        await self._publish(
+            task_id,
+            EventType.LOG,
+            "发布文案（标题/简介/标签）已生成",
+            {
+                "stage": "publish_meta",
+                "titles": len(publish_meta.titles),
+                "tags": len(publish_meta.tags),
+            },
+        )
+        refreshed = await self.db.get_task(task_id)
+        assert refreshed is not None
+        return refreshed
+
+    async def save_publish_meta(
+        self, task_id: str, publish_meta: PublishMeta
+    ) -> TaskResponse:
+        """保存人工微调后的发布文案。运行中的任务禁止修改。"""
+        task = await self._require_task(task_id)
+        if task_id in self._running:
+            raise TaskConflictError("任务正在运行，无法修改发布文案")
+        await self.db.update_task(task_id, publish_meta=publish_meta)
+        await self._publish(task_id, EventType.LOG, "发布文案已保存")
         refreshed = await self.db.get_task(task_id)
         assert refreshed is not None
         return refreshed

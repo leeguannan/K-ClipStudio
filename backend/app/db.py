@@ -22,6 +22,7 @@ from pathlib import Path
 from .schemas import (
     EventType,
     NarrationSegment,
+    PublishMeta,
     RemixRecipe,
     SubtitleItem,
     TaskResponse,
@@ -31,7 +32,8 @@ from .schemas import (
 # 可 JSON 序列化、需要在编/解码时特殊处理的列。
 _JSON_LIST_FIELDS = ("subtitles", "completed_stages", "narration_segments")
 _JSON_DICT_FIELDS = ("media_info", "glossary")
-_JSON_MODEL_FIELDS = ("recipe",)
+# v3.4 起 recipe 与 publish_meta 同为 JSON 序列化的 Pydantic 模型列。
+_JSON_MODEL_FIELDS = ("recipe", "publish_meta")
 _DATETIME_FIELDS = ("created_at", "updated_at")
 _STATUS_FIELDS = ("status", "current_stage")
 _BOOL_FIELDS = ("auto_pipeline", "demucs_enabled", "pause_for_trim")
@@ -125,6 +127,7 @@ class Database:
                 media_info       TEXT NOT NULL DEFAULT '{}',
                 subtitles        TEXT NOT NULL DEFAULT '[]',
                 recipe           TEXT,
+                publish_meta     TEXT,
                 error            TEXT,
                 last_event_seq   INTEGER NOT NULL DEFAULT 0,
                 created_at       TEXT NOT NULL,
@@ -183,6 +186,9 @@ class Database:
             # 让「最新事件序号」在任务行上直接可读，不必每次扫事件表。
             "last_event_seq":
                 "ALTER TABLE tasks ADD COLUMN last_event_seq INTEGER NOT NULL DEFAULT 0",
+            # v3.4 新增发布文案（标题/简介/标签）。列可空：老任务补列后为 NULL，
+            # 反序列化为 publish_meta=None，界面上点「生成发布文案」即可补齐。
+            "publish_meta": "ALTER TABLE tasks ADD COLUMN publish_meta TEXT",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -540,6 +546,16 @@ class Database:
         subtitles = [SubtitleItem(**item) for item in subtitles_raw]
         recipe_raw = row["recipe"]
         recipe = RemixRecipe(**json.loads(recipe_raw)) if recipe_raw else None
+        # v3.4：publish_meta 列可能不存在（旧库未迁移）或为 NULL（老任务未生成）。
+        # 两层防御与 recipe 之外的其它新增列保持同一口径，绝不因缺列整行反序列化失败。
+        publish_raw = (
+            row["publish_meta"]
+            if "publish_meta" in row.keys() and row["publish_meta"]
+            else None
+        )
+        publish_meta = (
+            PublishMeta(**json.loads(publish_raw)) if publish_raw else None
+        )
         completed = [TaskStatus(s) for s in json.loads(row["completed_stages"])]
         current = row["current_stage"]
         return TaskResponse(
@@ -583,6 +599,7 @@ class Database:
             media_info=json.loads(row["media_info"]),
             subtitles=subtitles,
             recipe=recipe,
+            publish_meta=publish_meta,
             narration_segments=[
                 NarrationSegment(**item)
                 for item in json.loads(

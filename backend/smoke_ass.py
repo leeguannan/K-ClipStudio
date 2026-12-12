@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -22,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.schemas import SubtitleItem, SubtitleStyleConfig  # noqa: E402
+from app.workers import ass_builder as ass_builder_mod  # noqa: E402
 from app.workers.ass_builder import ASSBuilder  # noqa: E402
 
 FAILED: list[str] = []
@@ -63,6 +66,69 @@ def _build(items: list[SubtitleItem], mode: str | None = None) -> str:
         ASSBuilder().build(items, style, "portrait_1080p", out)
         # utf-8-sig 会在正文前加 BOM，读回来时去掉便于断言。
         return out.read_text(encoding="utf-8-sig")
+
+
+def _build_texts(
+    items: list[SubtitleItem],
+    style: SubtitleStyleConfig,
+    preset: str = "portrait_1080p",
+) -> tuple[str, list[str]]:
+    """按给定样式编译一次，返回 ``(完整正文, 每条 Dialogue 的 Text 字段)``。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "subs.ass"
+        ASSBuilder().build(items, style, preset, out)
+        ass = out.read_text(encoding="utf-8-sig")
+    texts = [line.split(",", 9)[-1] for line in _dialogue_lines(ass)]
+    return ass, texts
+
+
+def _style_fields(ass_text: str) -> dict[str, str]:
+    """把 ``Style:`` 行解析成 ``{Format 字段名: 值}``。
+
+    直接按 header 里的 ``Format:`` 行取字段名，避免在断言里写死下标——
+    字段顺序一旦调整，这里的断言会立刻失效而不是静默误判。
+    """
+    format_line = next(
+        line for line in ass_text.splitlines() if line.startswith("Format: Name,")
+    )
+    names = [name.strip() for name in format_line.split(":", 1)[1].split(",")]
+    style_line = next(
+        line for line in ass_text.splitlines() if line.startswith("Style: ")
+    )
+    values = [value.strip() for value in style_line.split(":", 1)[1].split(",")]
+    return dict(zip(names, values))
+
+
+def _strip_override(text: str) -> tuple[int | None, str]:
+    """剥离散条字幕开头的 ``{\\fsN}``，返回 ``(override 字号 or None, 正文)``。
+
+    v3.4 起，只有发生字号下调的条目才会带这个行内 override；短句必须是零标签。
+    """
+    match = re.match(r"^\{\\fs(\d+)\}", text)
+    if not match:
+        return None, text
+    return int(match.group(1)), text[match.end() :]
+
+
+def _rows_within_safe_width(
+    text: str, style: SubtitleStyleConfig, preset: str = "portrait_1080p"
+) -> tuple[bool, list[float], float]:
+    """校验一条 Dialogue 的每一行估算宽度都不超过该字号下的安全宽度。
+
+    估算函数直接复用 :mod:`app.workers.ass_builder` 里渲染时实际使用的同一个
+    宽度模型——不是另写一份近似公式，否则断言通过也证明不了成片不溢出。
+    """
+    width, _height = ass_builder_mod._RESOLUTION_PRESET[preset]  # noqa: SLF001
+    override_font_size, body = _strip_override(text)
+    eff_font_size = override_font_size or style.font_size
+    # 安全宽度必须按**实际字号**重算：色块内边距与描边宽度随字号等比缩放，
+    # 用目标字号算出的边距去判下调后的字号会判得过宽。
+    safe_width = ASSBuilder()._layout(style, width, eff_font_size)[2]
+    rows = body.split("\\N")
+    widths = [
+        ass_builder_mod._text_width(row, eff_font_size) for row in rows
+    ]
+    return all(w <= safe_width for w in widths), widths, safe_width
 
 
 def check_zh_only_entry_has_no_line_break() -> None:
@@ -190,6 +256,200 @@ def check_missing_translation_falls_back_to_source() -> None:
     check("현장검증" in text, f"缺译文回退到原片原文（实际: {text!r}）")
 
 
+def check_large_font_wraps_without_overflow() -> None:
+    """v3.4 铁律：竖屏 110 号字的长句必须折行、每行不溢出、``MT`` 不被劈开。"""
+    print("check_large_font_wraps_without_overflow")
+    body = "三年才搞一次MT，老子期待半天，结果就这？"
+    style = SubtitleStyleConfig(font_size=110)
+    ass, texts = _build_texts(
+        [SubtitleItem(id=0, start=1.0, end=3.0, ko="", zh=body)], style
+    )
+    check(len(texts) == 1, f"长句生成 1 条事件（实际 {len(texts)} 条）")
+    if not texts:
+        return
+    text = texts[0]
+    _font_size, plain = _strip_override(text)
+    rows = plain.split("\\N")
+    check("\\N" in plain, f"110 号字长句必须折行（实际: {text!r}）")
+    check(len(rows) >= 2, f"折行后至少 2 行（实际 {len(rows)} 行）")
+    check(
+        all("MT" in row for row in rows if "M" in row or "T" in row),
+        f"英文缩写 MT 未被劈开（实际: {rows!r}）",
+    )
+    ok, widths, safe = _rows_within_safe_width(text, style)
+    check(
+        ok,
+        f"每行估算宽度均不超过安全宽度 {safe:.0f}px（实际: "
+        f"{[round(w) for w in widths]}）",
+    )
+    # 折行不得把禁排标点甩到行首（「，」出现在行首是明显的排版事故）。
+    bad_start = [row for row in rows[1:] if row and row[0] in "，。！？、；：,.!?"]
+    check(not bad_start, f"无行首标点（实际: {bad_start!r}）")
+
+
+def check_large_font_shrinks_instead_of_overflowing() -> None:
+    """极端长句 + 大字号：允许下调字号，但绝不允许溢出画面。"""
+    print("check_large_font_shrinks_instead_of_overflowing")
+    body = (
+        "我跟你说这个人真的特别搞笑，他三年才搞一次MT，老子期待半天，"
+        "结果就这？全场都笑翻了，主持人直接问他要不要再来一次！"
+    )
+    style = SubtitleStyleConfig(font_size=120)
+    ass, texts = _build_texts(
+        [SubtitleItem(id=0, start=1.0, end=3.0, ko="", zh=body)], style
+    )
+    if not texts:
+        check("生成 1 条事件", False, "没有 Dialogue")
+        return
+    text = texts[0]
+    override_font_size, plain = _strip_override(text)
+    rows = plain.split("\\N")
+    eff_font_size = override_font_size or style.font_size
+    width, _height = ass_builder_mod._RESOLUTION_PRESET["portrait_1080p"]
+    safe_width = ASSBuilder()._layout(style, width, eff_font_size)[2]
+    check(
+        override_font_size is None or override_font_size < style.font_size,
+        f"若带了 \\fs override 则必小于目标字号 {style.font_size}"
+        f"（实际: {override_font_size}）",
+    )
+    # 行数上限口径：每行安全宽度下装得下的**理论最少行数**再加 1 行容差。
+    # 这条断言真正要防的是「折行算法浪费行数」（比如把小句强行拆散），
+    # 而不是要求 51 个字塞进 3 行——那是宽度约束下做不到的。
+    total_width = ass_builder_mod._text_width(plain, eff_font_size)
+    min_lines = max(1, math.ceil(total_width / safe_width))
+    check(
+        len(rows) <= min_lines + 1,
+        f"折行行数不浪费（实际 {len(rows)} 行，理论最少 {min_lines} 行）",
+    )
+    ok, widths, safe = _rows_within_safe_width(text, style)
+    check(
+        ok,
+        f"极端长句每行仍不超安全宽度 {safe:.0f}px（实际: "
+        f"{[round(w) for w in widths]}）",
+    )
+    # 全字号区间扫描：20~120 任意字号都不许出现溢出。
+    overflow: list[str] = []
+    for font_size in range(20, 121, 4):
+        sampled = SubtitleStyleConfig(font_size=font_size)
+        _ass, sampled_texts = _build_texts(
+            [SubtitleItem(id=0, start=1.0, end=3.0, ko="", zh=body)], sampled
+        )
+        for sampled_text in sampled_texts:
+            passed, sampled_widths, sampled_safe = _rows_within_safe_width(
+                sampled_text, sampled
+            )
+            if not passed:
+                overflow.append(
+                    f"fs={font_size} widths={[round(w) for w in sampled_widths]} "
+                    f"safe={sampled_safe:.0f} text={sampled_text!r}"
+                )
+    check(not overflow, f"20~120 全字号区间无溢出（违规: {overflow[:3]}）")
+
+
+def check_background_box_style_fields() -> None:
+    """v3.4 铁律：默认色块模式输出 BorderStyle=3 / Bold=-1 / 正确的 alpha。"""
+    print("check_background_box_style_fields")
+    style = SubtitleStyleConfig()
+    ass, _texts = _build_texts(
+        [SubtitleItem(id=0, start=1.0, end=3.0, ko="", zh="现场验证")], style
+    )
+    fields = _style_fields(ass)
+
+    check("WrapStyle: 1" in ass, "头文件 WrapStyle 为 1（行尾自动折行兜底）")
+    check(
+        "WrapStyle: 0" not in ass,
+        "头文件不再是 WrapStyle: 0（会被中文断行规则接管）",
+    )
+    check(fields.get("BorderStyle") == "3", f"默认启用色块 → BorderStyle=3（实际 {fields.get('BorderStyle')}）")
+    check(fields.get("Bold") == "-1", f"默认加粗 → Bold=-1（实际 {fields.get('Bold')}）")
+    check(fields.get("Shadow") == "0", f"色块模式 Shadow 必须为 0（实际 {fields.get('Shadow')}）")
+    # 0.72 不透明度 → alpha = round((1-0.72)*255) = 71 = 0x47。
+    check(
+        fields.get("OutlineColour") == "&H47000000",
+        f"底色块 0.72 不透明度 → OutlineColour &H47000000（实际 {fields.get('OutlineColour')}）",
+    )
+    check(
+        fields.get("BackColour") == fields.get("OutlineColour"),
+        f"BackColour 与 OutlineColour 同色以兼容老渲染器"
+        f"（实际 {fields.get('BackColour')}）",
+    )
+    # 色块内边距：max(8, round(52 * 0.16)) = 8。
+    check(
+        fields.get("Outline") == "8",
+        f"色块内边距 Outline=max(8, 52*0.16)=8（实际 {fields.get('Outline')}）",
+    )
+    # 安全左右边距：max(40, round(1080 * 0.05)) = 54。
+    check(
+        fields.get("MarginL") == "54" and fields.get("MarginR") == "54",
+        f"竖屏安全左右边距至少 54px（实际 {fields.get('MarginL')}/"
+        f"{fields.get('MarginR')}）",
+    )
+
+
+def check_bold_and_bg_toggles() -> None:
+    """Bold 开关与色块开关必须如实映射到 Style 字段。"""
+    print("check_bold_and_bg_toggles")
+    items = [SubtitleItem(id=0, start=1.0, end=3.0, ko="", zh="现场验证")]
+
+    no_bold, _ = _build_texts(items, SubtitleStyleConfig(bold=False))
+    check(
+        _style_fields(no_bold).get("Bold") == "0",
+        f"bold=False → Bold=0（实际 {_style_fields(no_bold).get('Bold')}）",
+    )
+
+    custom_color, _ = _build_texts(
+        items, SubtitleStyleConfig(bg_color="#FF0000", bg_opacity=0.5)
+    )
+    # 0.5 → alpha = round(0.5*255) = 128 = 0x80；#FF0000 → BBGGRR = 0000FF。
+    check(
+        _style_fields(custom_color).get("OutlineColour") == "&H800000FF",
+        f"自定义底色/透明度 → &H800000FF（实际 "
+        f"{_style_fields(custom_color).get('OutlineColour')}）",
+    )
+
+
+def check_outline_mode_scales_with_font_size() -> None:
+    """关闭色块时必须回到 BorderStyle=1，描边宽度随字号等比放大。"""
+    print("check_outline_mode_scales_with_font_size")
+    items = [SubtitleItem(id=0, start=1.0, end=3.0, ko="", zh="现场验证")]
+
+    small, _ = _build_texts(items, SubtitleStyleConfig(bg_enabled=False, font_size=52))
+    large, _ = _build_texts(items, SubtitleStyleConfig(bg_enabled=False, font_size=110))
+    small_fields = _style_fields(small)
+    large_fields = _style_fields(large)
+
+    check(
+        small_fields.get("BorderStyle") == "1",
+        f"bg_enabled=False → BorderStyle=1（实际 {small_fields.get('BorderStyle')}）",
+    )
+    check(
+        small_fields.get("BackColour") == "&H66000000",
+        f"描边模式投影色为半透明黑（实际 {small_fields.get('BackColour')}）",
+    )
+    check(
+        int(large_fields["Outline"]) > int(small_fields["Outline"]),
+        f"描边宽度随字号放大（52号={small_fields['Outline']} → "
+        f"110号={large_fields['Outline']}）",
+    )
+    check(
+        len(small.splitlines()) > 0 and "WrapStyle: 1" in small,
+        "描边模式同样使用 WrapStyle: 1",
+    )
+
+
+def check_short_sentence_keeps_zero_override() -> None:
+    """短句必须零 override 标签、零 \\N——成片大多数条目都是这个形态。"""
+    print("check_short_sentence_keeps_zero_override")
+    for preset in ("portrait_1080p", "landscape_1080p"):
+        items = [SubtitleItem(id=0, start=1.0, end=3.0, ko="현장검증", zh="现场验证")]
+        _ass, texts = _build_texts(items, SubtitleStyleConfig(), preset)
+        text = texts[0]
+        check(
+            "\\N" not in text and "\\fs" not in text,
+            f"{preset} 短句无折行无 override（实际: {text!r}）",
+        )
+
+
 def main() -> int:
     print("ASS SMOKE (纯函数, 无 ffmpeg / 无网络)")
     check_zh_only_entry_has_no_line_break()
@@ -198,6 +458,13 @@ def main() -> int:
     check_dialogue_sorted_by_time()
     check_zh_only_mode_unaffected()
     check_missing_translation_falls_back_to_source()
+    # ---- v3.4 -----------------------------------------------------------
+    check_large_font_wraps_without_overflow()
+    check_large_font_shrinks_instead_of_overflowing()
+    check_background_box_style_fields()
+    check_bold_and_bg_toggles()
+    check_outline_mode_scales_with_font_size()
+    check_short_sentence_keeps_zero_override()
     if FAILED:
         print(f"\nASS SMOKE FAILED ({len(FAILED)})")
         for item in FAILED:
