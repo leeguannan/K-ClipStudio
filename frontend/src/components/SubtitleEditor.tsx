@@ -26,6 +26,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
@@ -37,8 +38,10 @@ import {
   LoaderCircle,
   LocateFixed,
   Plus,
+  RotateCcw,
   Save,
   Trash2,
+  Upload,
 } from "lucide-react";
 
 import { api } from "../api/client";
@@ -50,6 +53,10 @@ import {
   safeFileName,
   type DebugTxtMeta,
 } from "../lib/subtitleExport";
+import {
+  parseSubtitleImport,
+  type SubtitleImportResult,
+} from "../lib/subtitleImport";
 import { DEFAULT_SUBTITLE_STYLE, hexToRgba } from "../lib/recipe";
 import { fitSubtitleText, subtitleSafeWidth } from "../lib/subtitleFit";
 import type { SubtitleItem, SubtitleStyleConfig } from "../types/api";
@@ -108,6 +115,11 @@ const JUMP_HOLD_MS = 1200;
  * 这里给每条留 0.1 秒的最小呼吸空间。
  */
 const MIN_SUBTITLE_DURATION = 0.1;
+
+/** 「翻译后导入」实时预览的结果：成功带完整解析结果，失败带中文原因。 */
+type ImportPreview =
+  | { ok: true; result: SubtitleImportResult }
+  | { ok: false; error: string };
 
 /**
  * 重新编号：字幕 id 必须严格从 0 连续递增。
@@ -478,6 +490,22 @@ export function SubtitleEditor({
   const [isPlaying, setIsPlaying] = useState(false);
   /** 是否展开「新增字幕」内联录入卡片。 */
   const [addingSubtitle, setAddingSubtitle] = useState(false);
+  /** 是否展开「翻译后导入」内联面板。 */
+  const [importOpen, setImportOpen] = useState(false);
+  /** 导入面板：文件内容与粘贴共用同一份文本。 */
+  const [importText, setImportText] = useState("");
+  /** 导入面板：`.srt` 时是否按时间轴保留左侧原片原文对照，默认勾选。 */
+  const [importPreserveSource, setImportPreserveSource] = useState(true);
+  /** 导入面板：文件读取失败等本次输入级错误（优先于解析错误展示）。 */
+  const [importReadError, setImportReadError] = useState<string | null>(null);
+  const importFileRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * 上一次确认导入前的字幕快照：用于「撤销本次导入」。
+   * `null` 表示当前没有可撤销的导入。
+   */
+  const [undoSnapshot, setUndoSnapshot] = useState<SubtitleItem[] | null>(null);
+  /** 覆盖成功后展示的内联提示条内容（导入条数）。 */
+  const [importBanner, setImportBanner] = useState<string | null>(null);
 
   /** 精确播放位置放在 ref 里，避免每帧 setState 引发整张表重渲染。 */
   const currentTimeRef = useRef(0);
@@ -494,7 +522,22 @@ export function SubtitleEditor({
     setPlayingId(null);
     currentTimeRef.current = 0;
     jumpHoldRef.current = null;
+    // 「撤销本次导入」只对导入当时那个任务有效：换任务即失效。
+    setUndoSnapshot(null);
+    setImportBanner(null);
+    setImportOpen(false);
+    setImportText("");
+    setImportReadError(null);
+    setImportPreserveSource(true);
   }, [taskId]);
+
+  // 保存成功后自动清理撤销快照与提示条：新快照已落盘，不再允许回滚到保存前。
+  const saveSucceeded = saveState.status === "success";
+  useEffect(() => {
+    if (!saveSucceeded) return;
+    setUndoSnapshot(null);
+    setImportBanner(null);
+  }, [saveSucceeded]);
 
   /** 按播放位置命中字幕：落在 [start, end] 闭区间内的第一条即为当前句。 */
   const matchPlayingId = useCallback(
@@ -580,19 +623,22 @@ export function SubtitleEditor({
   }, [exportMeta?.title, taskId]);
 
   /**
-   * 导出纯中文外挂字幕。
+   * 导出原片原文外挂字幕（供外部翻译软件 / Agent 翻译）。
    *
    * 取的是**当前草稿** `subtitles`——不是上次保存的版本：用户改了一个字还没点
    * 保存就导出，拿到的必须是改过的内容，否则这个按钮没有存在意义。
+   * 文件名带源语种后缀（`.ko.srt` / `.ja.srt`），未知语种退回 `.orig.srt`。
    */
-  const handleExportSrt = useCallback(() => {
+  const handleExportSourceSrt = useCallback(() => {
     if (!subtitles.length) return;
+    const lang = (exportMeta?.sourceLanguage ?? "").trim();
+    const suffix = lang === "ko" || lang === "ja" ? `.${lang}` : ".orig";
     downloadText(
-      formatSrt(subtitles, "zh"),
-      `${exportBaseName}.srt`,
+      formatSrt(subtitles, "source"),
+      `${exportBaseName}${suffix}.srt`,
       "application/x-subrip;charset=utf-8",
     );
-  }, [subtitles, exportBaseName]);
+  }, [subtitles, exportBaseName, exportMeta?.sourceLanguage]);
 
   /** 导出对照 `.txt`：带标题 / 源链接 / 源语种 / 人声分离等复盘信息。 */
   const handleExportTxt = useCallback(() => {
@@ -603,6 +649,80 @@ export function SubtitleEditor({
       "text/plain;charset=utf-8",
     );
   }, [subtitles, exportMeta, exportBaseName]);
+
+  /**
+   * 「翻译后导入」实时解析预览：输入非空即解析。
+   *
+   * 失败不抛到渲染层，捕获为 `{ ok: false, error }` 供红框展示；
+   * 成功则原样带上 format / items / warnings / matchedSourceCount 给面板渲染。
+   * `.srt` 时匹配原片原文依赖 `subtitles` 与勾选项，所以这三者都是依赖。
+   */
+  const importPreview = useMemo((): ImportPreview | null => {
+    if (!importText.trim()) return null;
+    try {
+      return {
+        ok: true,
+        result: parseSubtitleImport(importText, subtitles, {
+          preserveSourceByTime: importPreserveSource,
+        }),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }, [importText, subtitles, importPreserveSource]);
+
+  /** 选择导入文件：按 UTF-8 读取并填入共享的 `importText`；读完重置 input 以便重选同一文件。 */
+  const handleImportFile = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const input = event.currentTarget;
+      const file = input.files?.[0];
+      if (!file) {
+        input.value = "";
+        return;
+      }
+      setImportReadError(null);
+      void file
+        .text()
+        .then((text) => {
+          setImportText(text);
+        })
+        .catch((error: unknown) => {
+          setImportReadError(
+            `读取文件失败：${error instanceof Error ? error.message : String(error)}`,
+          );
+        })
+        .finally(() => {
+          input.value = "";
+        });
+    },
+    [],
+  );
+
+  /** 确认覆盖：先备份当前字幕到 undoSnapshot，再整表替换；绝不在这里直接触发保存。 */
+  const handleConfirmImport = useCallback(() => {
+    if (!importPreview || !importPreview.ok) return;
+    const next = importPreview.result.items;
+    if (!next.length) return;
+    setUndoSnapshot(subtitles.map((item) => ({ ...item })));
+    onSubtitlesChange(next);
+    setSelectedId(null);
+    setImportOpen(false);
+    setImportBanner(
+      `已导入 ${next.length} 条字幕覆盖当前草稿，请核对后点击左下角『保存字幕』生效`,
+    );
+  }, [importPreview, onSubtitlesChange, subtitles]);
+
+  /** 撤销本次导入：立刻恢复备份快照，并清掉提示条。 */
+  const handleUndoImport = useCallback(() => {
+    if (!undoSnapshot) return;
+    onSubtitlesChange(undoSnapshot.map((item) => ({ ...item })));
+    setUndoSnapshot(null);
+    setImportBanner(null);
+    setSelectedId(null);
+  }, [onSubtitlesChange, undoSnapshot]);
 
   /** 跳转到字幕起点并连续播放（不做单句循环）。 */
   const jumpTo = useCallback((item: SubtitleItem) => {
@@ -811,17 +931,33 @@ export function SubtitleEditor({
           <span>总时长 {formatSeconds(totalDuration)}</span>
           <button
             type="button"
-            onClick={handleExportSrt}
+            onClick={handleExportSourceSrt}
             disabled={!hasSubtitles}
             title={
               hasSubtitles
-                ? "导出纯中文标准外挂字幕（.srt），与当前编辑内容实时同步"
+                ? "导出原视频原文外挂字幕（.srt），便于交由外部翻译软件或 Agent 翻译"
                 : "还没有字幕可导出"
             }
             className="studio-btn px-2 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            导出 .srt
+            原字幕导出
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setImportOpen((prev) => !prev);
+              setImportReadError(null);
+            }}
+            aria-expanded={importOpen}
+            aria-controls="subtitle-import-panel"
+            title="导入翻译后的纯中文 .srt 或对照 .txt，覆盖当前字幕草稿"
+            className={`studio-btn px-2 py-1 text-xs ${
+              importOpen ? "border-brand-400/60 text-brand-100" : ""
+            }`}
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            翻译后导入
           </button>
           <button
             type="button"
@@ -849,6 +985,203 @@ export function SubtitleEditor({
           </button>
         </div>
       </header>
+
+      {/* ---- 翻译后导入：覆盖成功后展示的撤销提示条 ---- */}
+      {importBanner ? (
+        <div
+          role="status"
+          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-700/70 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"
+        >
+          <span className="flex items-start gap-1.5">
+            <CircleAlert
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400"
+              aria-hidden="true"
+            />
+            {importBanner}
+          </span>
+          {undoSnapshot ? (
+            <button
+              type="button"
+              onClick={handleUndoImport}
+              className="studio-btn shrink-0 px-2 py-1 text-xs"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              撤销本次导入
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* ---- 翻译后导入：内联导入面板（顶栏下方、双栏主体上方） ---- */}
+      {importOpen ? (
+        <div
+          id="subtitle-import-panel"
+          className="mb-3 rounded-lg border border-zinc-700 bg-zinc-900/60 p-3"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-medium text-zinc-200">
+                翻译后导入（覆盖当前字幕草稿）
+              </p>
+              <p className="text-[11px] text-zinc-500">
+                支持外部翻译软件 / Agent 产出的纯中文 .srt，或本工具导出的对照 .txt；也可直接粘贴文本。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => importFileRef.current?.click()}
+              className="studio-btn px-2 py-1 text-xs"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              选择文件（.srt / .txt）
+            </button>
+            <input
+              ref={importFileRef}
+              type="file"
+              accept=".srt,.txt"
+              className="hidden"
+              onChange={handleImportFile}
+            />
+          </div>
+
+          <textarea
+            value={importText}
+            onChange={(event) => {
+              setImportText(event.target.value);
+              setImportReadError(null);
+            }}
+            rows={6}
+            spellCheck={false}
+            placeholder="在此粘贴翻译后的纯中文 .srt，或对照 .txt……"
+            aria-label="导入字幕文本"
+            className="w-full resize-y rounded-md border border-zinc-700 bg-zinc-950/70 px-2 py-1.5 font-mono text-xs text-zinc-100 outline-none transition focus:border-brand-400"
+          />
+
+          <label className="mt-2 flex items-start gap-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={importPreserveSource}
+              disabled={
+                importPreview === null ||
+                !importPreview.ok ||
+                importPreview.result.format !== "srt"
+              }
+              onChange={(event) => setImportPreserveSource(event.target.checked)}
+              className="mt-0.5 accent-brand-300 disabled:opacity-40"
+            />
+            <span className="flex-1">
+              按时间轴保留左侧原片原文对照（取消勾选则清空原文，仅保留纯中文）
+              <span className="block text-[11px] text-zinc-500">
+                仅识别为纯中文 .srt 时生效；时间轴吻合的原条目才会保留原文。
+              </span>
+            </span>
+          </label>
+
+          {/* 实时解析预览：只要输入非空即解析 */}
+          {importReadError ? (
+            <div
+              role="alert"
+              className="mt-2 rounded-md border border-rose-800/70 bg-rose-950/50 px-2.5 py-2 text-xs text-rose-300"
+            >
+              <span className="flex items-start gap-1.5">
+                <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {importReadError}
+              </span>
+            </div>
+          ) : importPreview === null ? null : !importPreview.ok ? (
+            <div
+              role="alert"
+              className="mt-2 rounded-md border border-rose-800/70 bg-rose-950/50 px-2.5 py-2 text-xs text-rose-300"
+            >
+              <span className="flex items-start gap-1.5">
+                <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {importPreview.error}
+              </span>
+            </div>
+          ) : (
+            <div className="mt-2 rounded-md border border-zinc-700 bg-zinc-950/50 px-2.5 py-2 text-xs text-zinc-300">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="rounded border border-emerald-800/70 bg-emerald-950/40 px-1.5 py-0.5 text-[11px] text-emerald-300">
+                  识别格式：
+                  {importPreview.result.format === "srt" ? "纯中文 .srt" : "对照 .txt"}
+                </span>
+                <span>
+                  解析条数：
+                  <strong className="text-zinc-100">
+                    {importPreview.result.items.length}
+                  </strong>{" "}
+                  条（将覆盖当前 {subtitles.length} 条）
+                </span>
+                <span>
+                  已自动匹配保留原文对照：
+                  <strong className="text-zinc-100">
+                    {importPreview.result.matchedSourceCount}
+                  </strong>{" "}
+                  条
+                </span>
+              </div>
+
+              {importPreview.result.warnings.length ? (
+                <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-amber-300/90">
+                  {importPreview.result.warnings.slice(0, 6).map((warning, index) => (
+                    <li key={`${index}-${warning}`}>{warning}</li>
+                  ))}
+                  {importPreview.result.warnings.length > 6 ? (
+                    <li>另有 {importPreview.result.warnings.length - 6} 条提示未展示</li>
+                  ) : null}
+                </ul>
+              ) : null}
+
+              {/* 前 3 条紧凑预览：时间 + 中文 + 原文 */}
+              <div className="mt-2 space-y-1 border-t border-zinc-800 pt-1.5">
+                {importPreview.result.items.slice(0, 3).map((item) => (
+                  <div key={item.id} className="flex gap-2 text-[11px] leading-4">
+                    <span className="shrink-0 font-mono text-zinc-500">
+                      {formatSeconds(item.start)}–{formatSeconds(item.end)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-zinc-100">
+                      {item.zh || <span className="text-zinc-600">（无中文）</span>}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-zinc-500">
+                      {item.ko || "—"}
+                    </span>
+                  </div>
+                ))}
+                {importPreview.result.items.length > 3 ? (
+                  <p className="text-[11px] text-zinc-500">
+                    ……仅展示前 3 条，共 {importPreview.result.items.length} 条
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          )}
+
+          <div className="mt-2 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setImportOpen(false);
+                setImportReadError(null);
+              }}
+              className="studio-btn px-2 py-1 text-xs"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={
+                !importPreview ||
+                !importPreview.ok ||
+                importPreview.result.items.length === 0
+              }
+              onClick={handleConfirmImport}
+              className="studio-btn-primary px-2.5 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              确认覆盖当前字幕
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,0.78fr)_minmax(0,1.22fr)] xl:grid-cols-[minmax(0,0.82fr)_minmax(0,1.18fr)]">
         {/* ---- 左：代理预览流 + 实时挂载字幕 ---- */}

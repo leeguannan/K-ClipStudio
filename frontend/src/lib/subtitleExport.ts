@@ -13,8 +13,13 @@
 
 import type { SubtitleItem } from "../types/api";
 
-/** 导出 srt 的模式：纯中文单语 / 中韩对照双语。 */
-export type SrtMode = "zh" | "bilingual";
+/**
+ * 导出 srt 的模式：
+ * - `zh`：纯中文单语（成片导出页仍用这个）；
+ * - `source`：原片原文单语（校对台「原字幕导出」，交给外部翻译）；
+ * - `bilingual`：中韩对照双语。
+ */
+export type SrtMode = "zh" | "source" | "bilingual";
 
 /** 对照 txt 的头部元信息（由 TaskDetail 从任务详情里可选透传）。 */
 export interface DebugTxtMeta {
@@ -92,7 +97,12 @@ export function formatSrt(
     const end = Math.max(item.end, item.start);
     index += 1;
     const lines = [`${formatSrtTimecode(item.start)} --> ${formatSrtTimecode(end)}`];
-    if (mode === "bilingual") {
+    if (mode === "source") {
+      // 只出原片原文；个别 `ko` 为空的纯中文花字条目回退中文，保证条目数不变、
+      // 序号连续，不会让外部翻译拿到的序号与时间轴对不上。`source || zh`
+      // 与 `formatSrt` 的 zh 回退同一口径：两列都空才跳过。
+      lines.push(source || zh);
+    } else if (mode === "bilingual") {
       // 中文在上：观众的视线先落在母语上，原文作为参照在下方。
       if (zh) lines.push(zh);
       if (source && source !== zh) lines.push(source);
