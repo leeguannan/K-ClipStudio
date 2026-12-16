@@ -2,17 +2,21 @@
 
 离线自检，**不发任何网络请求**（yt_dlp 用假模块替换）：
 
-1. json3 解析：跳过 aAppend 滚动补丁、清洗 ``>>`` 前缀、毫秒→秒；
+1. json3 解析：aAppend 带实词时拼接到上一条（不丢字）、纯空白补丁跳过、清洗 ``>>`` 前缀；
 2. 重叠封顶：滚动字幕的 ``dDurationMs`` 延伸到后续多条 → 按「下一条 start」封顶；
 3. 闪屏碎条：<0.7s 的条目并入邻条（文本同步合并）；
 4. VTT/SRT 解析：标签剥离、时间戳解析、NOTE 块跳过；
 5. 选轨：原文轨 <lang>-orig + zh-Hans；缺原文轨 / 缺 zh-Hans 给出可执行中文报错；
-6. 对齐：原文轨为主轴，中文按起点最近匹配（容差内才配对，不硬凑）；
+6. 对齐：原文轨为主轴（完整 normalize），中文轻量整形后按区间重叠归属，
+   一条原文命中多条中文时顺序拼接不丢后半句；无重叠时 0.35s 容差内就近归属；
 7. 剪裁重映射：平移减 start、裁剪到 [start,end]、丢弃区间外条目、id 重排；
-8. 下载器：use_platform_subtitles=True 时装配平台字幕轨下载并落盘两个文件；
+8. 下载器：use_platform_subtitles=True 时先取元数据 → 选轨 → 抓轨校验（429 退避重试、
+   空体不重试）→ 再 process_ie_result 下载视频；无字幕轨 Fail-Fast 不触发视频下载；
+   重试覆盖旧 source.mp4 时 _locate_new_file 按 mtime 识别且绝不误选字幕文件；
    默认 False 时行为与旧版一致（不抓轨）；
 9. 流水线：平台字幕模式跳过 TRANSCRIBING / TRANSLATING（ASR / Translator 桩不被调用），
    仍走完 AWAITING_REVIEW；剪裁后字幕按新时间轴重映射且只重映射一次；
+   平台任务不读 translator 单例残留的 last_visual_context["show_brief"]（不串台）；
 10. API 契约：use_platform_subtitles 落库/回读，narration 模式同时勾选被 422 拒绝。
 
 用法::
@@ -38,7 +42,7 @@ os.environ["KCLIP_WORKSPACE"] = str(TMP / "workspace")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.db import Database  # noqa: E402
-from app.orchestrator import Orchestrator  # noqa: E402
+from app.orchestrator import Orchestrator, TaskConflictError  # noqa: E402
 from app.schemas import SubtitleItem, TaskStatus, TrimRequest  # noqa: E402
 from app.workers import platform_subs as ps  # noqa: E402
 from app.workers import downloader as dl  # noqa: E402
@@ -101,6 +105,27 @@ NOTE this is a comment
 def test_json3_and_align() -> None:
     cues = ps.parse_json3(SAMPLE_JSON3)
     check("json3：跳过 aAppend 且清洗 >> 前缀", len(cues) == 5 and cues[0].text == "안녕하세요", str([c.text for c in cues]))
+    check(
+        "json3：aAppend 带实词拼接到上一条不丢字",
+        cues[3].text == "좋습니다 (추가)",
+        cues[3].text,
+    )
+    append_json = json.dumps(
+        {
+            "events": [
+                {"tStartMs": 1000, "dDurationMs": 1000, "segs": [{"utf8": "첫 문장"}]},
+                {"tStartMs": 1000, "aAppend": 1, "segs": [{"utf8": " 덧붙임"}]},
+                {"tStartMs": 2000, "aAppend": 1, "segs": [{"utf8": " >> "}]},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    appended = ps.parse_json3(append_json)
+    check(
+        "json3：aAppend 实词追加、纯空白补丁跳过",
+        len(appended) == 1 and appended[0].text == "첫 문장 덧붙임",
+        str([c.text for c in appended]),
+    )
     zh_cues = ps.parse_json3(SAMPLE_ZH_JSON3)
     check("json3：中文轨解析", len(zh_cues) == 5 and zh_cues[1].text == "很高兴见到你", str(len(zh_cues)))
 
@@ -134,6 +159,38 @@ def test_json3_and_align() -> None:
         str([(i.start, i.end) for i in items]),
     )
 
+    # 一条原文对应两条中文：按区间重叠归到同一条原文，按时间顺序拼接不丢后半句。
+    one_src = [ps.Cue(0.0, 4.0, "안녕하세요 반갑습니다")]
+    two_zh = [ps.Cue(0.0, 1.8, "你好"), ps.Cue(2.0, 4.0, "很高兴见到你")]
+    merged = ps.build_subtitles(one_src, two_zh, source_language="ko", duration=10.0)
+    check(
+        "对齐：1 条原文对应 2 条中文不丢后半句",
+        len(merged) == 1 and merged[0].zh == "你好很高兴见到你",
+        str([(i.ko, i.zh) for i in merged]),
+    )
+
+    # 两边短条合并边界不同：原文整形成 2 条、中文不做 0.7s 合并保留 4 条；
+    # 按区间重叠分配到原文条目后，全部中文都在。
+    src_short = [
+        ps.Cue(0.0, 0.2, "음"),
+        ps.Cue(0.2, 2.0, "안녕하세요"),
+        ps.Cue(2.0, 4.0, "반갑습니다"),
+    ]
+    zh_short = [
+        ps.Cue(0.0, 0.15, "嗯"),
+        ps.Cue(0.15, 1.9, "你好"),
+        ps.Cue(2.0, 2.2, "好"),
+        ps.Cue(2.2, 4.0, "再见"),
+    ]
+    aligned = ps.build_subtitles(src_short, zh_short, source_language="ko", duration=10.0)
+    check(
+        "对齐：两边短条合并边界不同仍完整对齐",
+        len(aligned) == 2
+        and aligned[0].zh == "嗯你好"
+        and aligned[1].zh == "好再见",
+        str([(i.start, i.end, i.ko, i.zh) for i in aligned]),
+    )
+
 
 def test_short_merge_and_vtt() -> None:
     cues = [
@@ -165,6 +222,24 @@ def test_short_merge_and_vtt() -> None:
         "SRT 解析：逗号毫秒 + 多行文本",
         len(srt_cues) == 2 and srt_cues[0].text == "첫 줄 둘째 줄" and abs(srt_cues[1].start - 60.0) < 1e-6,
         str([(c.start, c.end, c.text) for c in srt_cues]),
+    )
+    # VTT：&gt;&gt; 实体还原成说话人前缀后清洗；滚屏块首行与上一块尾行相同只留新增行。
+    scroll_vtt = (
+        "WEBVTT\n\n"
+        "00:00:01.000 --> 00:00:02.000\n"
+        "&gt;&gt; 안녕하세요\n"
+        "반갑습니다\n\n"
+        "00:00:02.000 --> 00:00:03.000\n"
+        "반갑습니다\n"
+        "오늘 날씨가\n"
+    )
+    scroll = ps.parse_vtt_like(scroll_vtt)
+    check(
+        "VTT：&gt;&gt; 实体还原清洗 + 滚屏双行去重",
+        len(scroll) == 2
+        and scroll[0].text == "안녕하세요 반갑습니다"
+        and scroll[1].text == "오늘 날씨가",
+        str([(c.start, c.end, c.text) for c in scroll]),
     )
 
 
@@ -234,6 +309,41 @@ def test_select_tracks() -> None:
         "ja",
     )
     check("选轨：ja 无 -orig 时退到 ja 键", c3.source_key == "ja" and c3.source_lower == "ja", c3.source_key)
+
+    # 人工字幕 subtitles["zh-CN"] 优先于机翻 automatic_captions["zh-Hans"]。
+    c4 = ps.select_tracks(
+        {
+            "automatic_captions": {
+                "ko-orig": [{"ext": "json3", "url": "ko-orig.json3"}],
+                "zh-Hans": [{"ext": "json3", "url": "zh-auto.json3"}],
+            },
+            "subtitles": {
+                "zh-CN": [{"ext": "json3", "url": "zh-human-cn.json3"}],
+            },
+        },
+        "ko",
+    )
+    check(
+        "选轨：人工 subtitles['zh-CN'] 优先于机翻 automatic_captions['zh-Hans']",
+        c4.zh_key == "zh-CN" and c4.zh_entry.get("url") == "zh-human-cn.json3",
+        str((c4.zh_key, c4.zh_entry.get("url"))),
+    )
+
+    # ko 原文只有地区变体键 ko-KR 时也能命中。
+    c5 = ps.select_tracks(
+        {
+            "automatic_captions": {
+                "ko-KR": [{"ext": "json3", "url": "ko-kr.json3"}],
+                "zh-Hans": [{"ext": "json3", "url": "zh.json3"}],
+            }
+        },
+        "ko",
+    )
+    check(
+        "选轨：ko 命中 ko-KR 地区变体键",
+        c5.source_key == "ko-KR" and c5.source_lower == "ko" and c5.source_ext == "json3",
+        str((c5.source_key, c5.source_lower, c5.source_ext)),
+    )
 
     # 不支持格式：直接拒绝而不是静默。
     try:
@@ -305,6 +415,7 @@ def test_downloader_tracks() -> None:
             return None
 
         def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            captured.setdefault("extract_calls", []).append(download)
             workdir = Path(captured["params"]["outtmpl"]).parent
             captured["workdir"] = workdir
             payload = {
@@ -317,6 +428,14 @@ def test_downloader_tracks() -> None:
             }
             captured["payload"] = payload
             return payload
+
+        def process_ie_result(
+            self, info: dict[str, Any], download: bool = False
+        ) -> dict[str, Any]:
+            captured.setdefault("process_calls", []).append(download)
+            workdir = Path(captured["params"]["outtmpl"]).parent
+            (workdir / "source.mp4").write_bytes(b"fake-mp4")
+            return info
 
         def urlopen(self, request: Any) -> FakeResponse:
             target = str(request)
@@ -337,6 +456,12 @@ def test_downloader_tracks() -> None:
         title, metadata, platform = downloader._blocking_download_with_platform(
             "https://example.invalid/video", workdir, None, None, "ko"
         )
+        check(
+            "下载器：先 extract_info(download=False) 再 process_ie_result(download=True)",
+            captured.get("extract_calls") == [False]
+            and captured.get("process_calls") == [True],
+            f"extract={captured.get('extract_calls')} process={captured.get('process_calls')}",
+        )
         check("下载器：可定位到原文轨与中文轨", platform["source_key"] == "ko-orig" and platform["source_ext"] == "json3" and platform["zh_ext"] == "vtt", str(platform))
         check("下载器：两条轨都落到 workdir", platform["source_file"].is_file() and platform["zh_file"].is_file(), str(platform))
         check("下载器：标题与元数据仍正常", title == "demo" and isinstance(metadata, dict), f"{title} / {metadata}")
@@ -351,6 +476,175 @@ def test_downloader_tracks() -> None:
             "https://example.invalid/video", workdir, None, None
         )
         check("下载器：默认模式不抓轨（旧行为）", title2 == "demo" and isinstance(meta2, dict), str(title2))
+
+        # 重试覆盖旧 source.mp4：mtime 变化识别为本轮产物，且绝不误选 .json3。
+        locate_dir = TMP / "dl-locate-test"
+        locate_dir.mkdir(parents=True, exist_ok=True)
+        old_src = locate_dir / "source.mp4"
+        old_src.write_bytes(b"old-video")
+        old_sub = locate_dir / "platform_source.json3"
+        old_sub.write_text('{"events":[]}', encoding="utf-8")
+        (locate_dir / "source.ko.json3").write_text("{}", encoding="utf-8")
+        before_snapshot = {
+            p.name: p.stat().st_mtime_ns for p in locate_dir.iterdir() if p.is_file()
+        }
+        time_sleep = dl.time.sleep
+        dl.time.sleep = lambda _seconds: None
+        try:
+            old_src.write_bytes(b"new-video-overwritten")
+            old_sub.write_text('{"events":[]} ', encoding="utf-8")
+            chosen = VideoDownloader._locate_new_file(locate_dir, before_snapshot)
+            check(
+                "定位：重试覆盖旧 source.mp4 时返回 source.mp4 而非 .json3",
+                chosen == old_src,
+                str(chosen),
+            )
+            # 只有字幕文件变化、视频文件没动：不应把字幕当视频返回。
+            before_sub_only = {
+                p.name: p.stat().st_mtime_ns for p in locate_dir.iterdir() if p.is_file()
+            }
+            old_sub.write_text('{"events":[1]}', encoding="utf-8")
+            check(
+                "定位：仅字幕文件更新时返回 None（不误选字幕）",
+                VideoDownloader._locate_new_file(locate_dir, before_sub_only) is None,
+            )
+
+            # Fail-Fast：缺原文轨/缺中文轨时不进入视频下载（process_ie_result 不被调用）。
+            for label, captions in (
+                ("无任何字幕轨", {}),
+                ("仅有中文轨缺原文轨", {"zh-Hans": [{"ext": "json3", "url": "zh.json3"}]}),
+                (
+                    "仅有原文轨缺中文轨",
+                    {"ko-orig": [{"ext": "json3", "url": "ko.json3"}]},
+                ),
+            ):
+                fail_state: dict[str, list] = {"process": [], "extract": []}
+
+                class NoTrackYDL:
+                    def __init__(self, params: dict[str, Any]) -> None:
+                        self.params = params
+
+                    def __enter__(self) -> "NoTrackYDL":
+                        return self
+
+                    def __exit__(self, *exc: Any) -> None:
+                        return None
+
+                    def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+                        fail_state["extract"].append(download)
+                        return {"title": "no-track", "automatic_captions": captions}
+
+                    def process_ie_result(
+                        self, info: dict[str, Any], download: bool = False
+                    ) -> dict[str, Any]:
+                        fail_state["process"].append(download)
+                        return info
+
+                    def urlopen(self, request: Any) -> FakeResponse:
+                        raise AssertionError("无字幕轨时不应请求字幕轨 URL")
+
+                module.YoutubeDL = NoTrackYDL  # type: ignore[attr-defined]
+                try:
+                    downloader._blocking_download_with_platform(
+                        "https://example.invalid/video",
+                        TMP / f"dl-fail-fast-{abs(hash(label))}",
+                        None,
+                        None,
+                        "ko",
+                    )
+                    check(f"Fail-Fast（{label}）：抛出 PlatformSubtitleError", False, "未抛异常")
+                except ps.PlatformSubtitleError as exc:
+                    check(
+                        f"Fail-Fast（{label}）：不触发视频下载",
+                        fail_state["extract"] == [False] and fail_state["process"] == [],
+                        f"{exc} / extract={fail_state['extract']} process={fail_state['process']}",
+                    )
+            module.YoutubeDL = FakeYoutubeDL  # type: ignore[attr-defined]
+
+            # 429 退避重试最多 2 次：前两次 429，第三次成功。
+            rl_state = {"n": 0}
+
+            class RateLimited(Exception):
+                code = 429
+
+            class FlakyYDL:
+                def urlopen(self, request: Any) -> FakeResponse:
+                    rl_state["n"] += 1
+                    if rl_state["n"] <= 2:
+                        raise RateLimited("HTTP Error 429: Too Many Requests")
+                    return FakeResponse(SAMPLE_JSON3.encode("utf-8"))
+
+            rl_target = TMP / "flaky-track.json3"
+            if rl_target.exists():
+                rl_target.unlink()
+            VideoDownloader._write_track(
+                FlakyYDL(), {"url": "https://example.invalid/ko.json3"}, rl_target, {}
+            )
+            check(
+                "重试：429 退避重试最多 2 次后成功",
+                rl_state["n"] == 3 and rl_target.is_file(),
+                f"calls={rl_state['n']}",
+            )
+
+            # 429 持续失败：总调用次数不超过 1+2 次，抛 PlatformSubtitleError。
+            rl_state2 = {"n": 0}
+
+            class Always429YDL:
+                def urlopen(self, request: Any) -> FakeResponse:
+                    rl_state2["n"] += 1
+                    raise RateLimited("HTTP Error 429: Too Many Requests")
+
+            try:
+                VideoDownloader._write_track(
+                    Always429YDL(),
+                    {"url": "https://example.invalid/ko.json3"},
+                    TMP / "always-429.json3",
+                    {},
+                )
+                check("重试：持续 429 最终抛 PlatformSubtitleError", False, "未抛异常")
+            except ps.PlatformSubtitleError:
+                check(
+                    "重试：持续 429 最多重试 2 次后抛错",
+                    rl_state2["n"] == 3,
+                    f"calls={rl_state2['n']}",
+                )
+
+            # 空响应体：直接抛 PlatformSubtitleError，不重试、不写出空文件。
+            empty_state = {"n": 0}
+
+            class EmptyYDL:
+                def urlopen(self, request: Any) -> FakeResponse:
+                    empty_state["n"] += 1
+                    return FakeResponse(b"   \n")
+
+            empty_target = TMP / "empty-track.json3"
+            if empty_target.exists():
+                empty_target.unlink()
+            try:
+                VideoDownloader._write_track(
+                    EmptyYDL(), {"url": "https://example.invalid/zh.json3"}, empty_target, {}
+                )
+                check("空体：抛 PlatformSubtitleError", False, "未抛异常")
+            except ps.PlatformSubtitleError:
+                check(
+                    "空体：直接抛 PlatformSubtitleError 不重试且不落空文件",
+                    empty_state["n"] == 1 and not empty_target.exists(),
+                    f"calls={empty_state['n']}",
+                )
+
+            # 内联 data 为空串同样直接失败。
+            try:
+                VideoDownloader._write_track(
+                    FakeYoutubeDL({"outtmpl": str(workdir / "source.%(ext)s")}),
+                    {"data": "  "},
+                    TMP / "inline-empty.json3",
+                    {},
+                )
+                check("内联空体：抛 PlatformSubtitleError", False, "未抛异常")
+            except ps.PlatformSubtitleError:
+                check("内联空体：抛 PlatformSubtitleError 且不落盘", not (TMP / "inline-empty.json3").exists())
+        finally:
+            dl.time.sleep = time_sleep
     finally:
         if original is None:
             sys.modules.pop("yt_dlp", None)
@@ -423,12 +717,14 @@ class SpyASR:
 class SpyTranslator:
     def __init__(self) -> None:
         self.called = 0
+        self.publish_calls: list[dict[str, Any]] = []
 
     async def translate(self, *args, **kwargs):
         self.called += 1
         return []
 
     async def generate_publish_meta(self, *args, **kwargs):
+        self.publish_calls.append(dict(kwargs))
         raise RuntimeError("stub: 发布文案关闭")
 
 
@@ -472,6 +768,9 @@ async def test_pipeline() -> None:
     )
     await db.update_task(task_id, status=TaskStatus.QUEUED)
 
+    # 串台场景：翻译阶段开始前，translator 单例里残留着上一个任务的剧情简报。
+    orch._spy_translator.last_visual_context = {"show_brief": "上一个任务的剧情简报"}
+
     # 下载 → 音频处理 → 转写(跳过) → 翻译(跳过) → AWAITING_REVIEW
     await orch.run_pipeline(task_id)
     task = await db.get_task(task_id)
@@ -495,6 +794,13 @@ async def test_pipeline() -> None:
         "流水线：ASR 与 Translator 均未被调用（转写/翻译已跳过）",
         orch._spy_asr.called == 0 and orch._spy_translator.called == 0,
         f"asr={orch._spy_asr.called} translator={orch._spy_translator.called}",
+    )
+    check(
+        "流水线：平台字幕任务不读取 translator 残留的 show_brief（不串台）",
+        orch._spy_translator.publish_calls
+        and orch._spy_translator.publish_calls[-1].get("show_brief") == ""
+        and not (Path(task.workdir) / "show_brief.txt").exists(),
+        f"calls={orch._spy_translator.publish_calls} brief_exists={(Path(task.workdir) / 'show_brief.txt').exists()}",
     )
     check(
         "流水线：未提取 16kHz 音频（平台模式不跑 ASR）",

@@ -689,7 +689,6 @@ class Orchestrator:
 
         # 平台字幕模式不跑 ASR：本阶段只兑现人工剪裁与代理片重建，不提 16kHz 音频。
         if task.use_platform_subtitles:
-            plan_snapshot = self._read_trim_plan(workdir)
             new_source = await self._apply_trim_plan(task_id, task, workdir)
             if new_source is not None:
                 task = await self._require_task(task_id)
@@ -911,6 +910,10 @@ class Orchestrator:
             remapped = remap_subtitles_after_trim(task.subtitles, start, end)
         except PlatformSubtitleError as exc:
             raise TaskConflictError(f"平台字幕剪裁重映射失败：{exc}") from exc
+        if not remapped:
+            raise TaskConflictError(
+                "剪裁保留区间内不包含任何平台字幕，请重新调整剪裁范围或取消剪裁"
+            )
         await self.db.update_task(
             task_id, subtitles=[item.model_dump() for item in remapped]
         )
@@ -1209,6 +1212,7 @@ class Orchestrator:
                 task=task,
                 subtitles=task.subtitles,
                 workdir=workdir,
+                use_translator_context=False,
             )
             await self._publish_progress(
                 task_id, f"平台字幕就绪，共 {len(task.subtitles)} 条（待人工校对）",
@@ -1229,12 +1233,15 @@ class Orchestrator:
                     duration=float((task.media_info or {}).get("duration") or 0.0),
                 )
             # v3.4：老任务（v3.4 之前跑完翻译）没有发布文案，断点续跑时顺手补一次。
+            # 平台字幕任务从未走过云端翻译，单例 translator 里残留的是别的任务的剧情
+            # 简报，这里同样不能读取（否则串台），按空 show_brief 处理。
             if task.publish_meta is None and task.subtitles:
                 await self._maybe_generate_publish_meta(
                     task_id=task_id,
                     task=task,
                     subtitles=task.subtitles,
                     workdir=workdir,
+                    use_translator_context=not task.use_platform_subtitles,
                 )
             return
         if not task.subtitles:
@@ -1359,19 +1366,26 @@ class Orchestrator:
         task: TaskResponse,
         subtitles: list[SubtitleItem],
         workdir: Path,
+        use_translator_context: bool = True,
     ) -> None:
         """翻译阶段的可选补充：自动生成发布文案并落库（v3.4）。
 
         **容错铁律**：这是锦上添花的环节，任何异常（网络、限流、模型输出
         不合规）都只打 ``warning`` 并推一条提示日志，**绝不阻断**翻译与后续
         渲染。用户随时可以在界面上点「生成发布文案」重来一次。
+
+        ``use_translator_context=False`` 时**不读取** ``translator.last_visual_context``
+        （平台字幕模式跳过翻译，translator 单例里残留的是上一个任务的剧情简报，
+        读了就会串台），``show_brief`` 按空串处理、也不落盘。
         """
         if not subtitles:
             return
-        context = dict(getattr(self.translator, "last_visual_context", {}) or {})
-        show_brief = str(context.get("show_brief") or "")
-        # 顺手落盘：手动「重新生成」在进程重启后仍能用上整集剧情背景。
-        self._save_show_brief(workdir, show_brief)
+        show_brief = ""
+        if use_translator_context:
+            context = dict(getattr(self.translator, "last_visual_context", {}) or {})
+            show_brief = str(context.get("show_brief") or "")
+            # 顺手落盘：手动「重新生成」在进程重启后仍能用上整集剧情背景。
+            self._save_show_brief(workdir, show_brief)
         try:
             publish_meta = await self.translator.generate_publish_meta(
                 subtitles,

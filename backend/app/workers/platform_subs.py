@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -29,8 +30,10 @@ from ..schemas import SubtitleItem
 
 logger = logging.getLogger(__name__)
 
-# 中文目标轨：YouTube 自动翻译字幕的简体中文轨键（固定）。
+# 中文目标轨：人工字幕 ``subtitles`` 优先，再回退自动翻译轨 ``automatic_captions``；
+# 语言键按下列优先级查找（YouTube 上人工轨常见 zh-CN / zh，机翻轨固定 zh-Hans）。
 ZH_TRACK_KEY = "zh-Hans"
+_ZH_TRACK_KEYS = ("zh-Hans", "zh-CN", "zh", "zh-SG")
 
 # 解析器优先认的格式顺序；json3 结构化最好，VTT / SRT 仅作保底。
 _FORMAT_PREFERENCE = ("json3", "vtt", "srt")
@@ -140,6 +143,16 @@ def _source_language_candidates(
     auto = str(info.get("language") or "").strip().lower()
     if lang in ("ko", "ja"):
         candidates = [f"{lang}-orig", lang]
+        # 补充匹配地区变体（如 ko-KR / ja-JP）：有些视频没有 <lang>-orig，
+        # 自动字幕轨的键只带地区后缀。
+        for key in keys:
+            lower = key.lower()
+            if (
+                lower.startswith(f"{lang}-")
+                and lower not in (f"{lang}-orig", lang)
+                and lower not in {c.lower() for c in candidates}
+            ):
+                candidates.append(key)
     else:
         # auto：用 info 里的原声语种；再退到信息里的 __track 语言或任意 *-orig。
         base: list[str] = []
@@ -159,11 +172,30 @@ def _source_language_candidates(
     return list(dict.fromkeys(candidates))
 
 
-def select_tracks(info: dict[str, Any], source_language: str = "auto") -> TrackChoice:
-    """从 yt-dlp 的 ``info`` 里选出原文轨与 zh-Hans 轨。
+def _find_zh_entry(
+    info: dict[str, Any],
+) -> tuple[str, tuple[str, dict[str, Any]]] | None:
+    """找中文轨：人工字幕 ``subtitles`` 优先，再回退自动翻译轨；键按优先级。"""
+    for bucket in ("subtitles", "automatic_captions"):
+        subs = info.get(bucket)
+        if not isinstance(subs, dict):
+            continue
+        for key in _ZH_TRACK_KEYS:
+            if key in subs:
+                picked = _pick_entry(subs[key])
+                if picked is not None:
+                    return key, picked
+    return None
 
-    找不到时抛出带可执行提示的 :class:`PlatformSubtitleError`，绝不静默
-    退回转写或自行猜测别的语言轨（比如把中文轨当原文轨）。
+
+def select_tracks(info: dict[str, Any], source_language: str = "auto") -> TrackChoice:
+    """从 yt-dlp 的 ``info`` 里选出原文轨与简体中文轨。
+
+    中文轨优先人工字幕 ``subtitles``（键按 zh-Hans / zh-CN / zh / zh-SG），
+    再回退 ``automatic_captions`` 的自动翻译轨；``TrackChoice.zh_key`` 记录
+    实际命中的语言键。找不到时抛出带可执行提示的
+    :class:`PlatformSubtitleError`，绝不静默退回转写或自行猜测别的语言轨
+    （比如把中文轨当原文轨）。
     """
     if not isinstance(info, dict) or not info:
         raise PlatformSubtitleError("平台字幕轨缺失：yt-dlp 未返回视频信息")
@@ -182,14 +214,16 @@ def select_tracks(info: dict[str, Any], source_language: str = "auto") -> TrackC
             f"{_available_summary(info)}。请确认原片语种设置有误，或该视频没有自动字幕。"
         )
 
-    zh_pick = _find_entry(info, ZH_TRACK_KEY)
-    if zh_pick is None:
+    zh_found = _find_zh_entry(info)
+    if zh_found is None:
         raise PlatformSubtitleError(
-            "平台字幕轨缺失：该视频没有简体中文自动翻译字幕轨（zh-Hans）。"
-            "YouTube 仅对带自动字幕（ASR）的视频提供自动翻译轨；"
+            "平台字幕轨缺失：该视频没有可用的简体中文字幕轨（人工字幕 "
+            "zh-Hans / zh-CN / zh / zh-SG 或自动翻译轨 zh-Hans）。"
+            "YouTube 仅对带自动字幕（ASR）或人工字幕的视频提供中文轨；"
             f"请取消勾选「平台字幕（use_platform_subtitles）」改用转写+翻译。"
             f"{_available_summary(info)}"
         )
+    zh_key, zh_pick = zh_found
 
     source_ext, source_entry = source_pick
     zh_ext, zh_entry = zh_pick
@@ -199,12 +233,14 @@ def select_tracks(info: dict[str, Any], source_language: str = "auto") -> TrackC
             "仅支持 json3 / vtt / srt"
         )
     source_lower = source_key[: -len("-orig")] if source_key.endswith("-orig") else source_key
+    # 地区变体（ko-KR / ja-JP）归一为语言码本身，供字幕合并/文本拼接用。
+    source_lower = source_lower.split("-")[0].lower()
     return TrackChoice(
         source_key=source_key,
         source_entry=source_entry,
         source_ext=source_ext,
         source_lower=source_lower,
-        zh_key=ZH_TRACK_KEY,
+        zh_key=zh_key,
         zh_entry=zh_entry,
         zh_ext=zh_ext,
     )
@@ -235,9 +271,6 @@ def parse_json3(text: str) -> list[Cue]:
     for event in events:
         if not isinstance(event, dict):
             continue
-        if event.get("aAppend"):
-            # 滚动补丁事件（只续接上文，不新开一条）。
-            continue
         segs = event.get("segs")
         if not isinstance(segs, list) or not segs:
             continue
@@ -245,6 +278,14 @@ def parse_json3(text: str) -> list[Cue]:
             str(seg.get("utf8") or "") for seg in segs if isinstance(seg, dict)
         )
         body = clean_text(raw)
+        if event.get("aAppend"):
+            # 滚动补丁事件：只含空白的补丁（如纯 >> 标记）才跳过；带实词时
+            # 拼接到上一条 cue，不能直接丢字。
+            if body and cues:
+                cues[-1].text = f"{cues[-1].text} {body}".strip()
+                continue
+            if not body or not cues:
+                continue
         if not body:
             continue
         try:
@@ -283,6 +324,7 @@ _TIMING_LINE_RE = re.compile(
 def parse_vtt_like(text: str) -> list[Cue]:
     """解析 WebVTT / SRT 文本为 Cue 列表（块式，自动跳过 NOTE/STYLE 等块）。"""
     cues: list[Cue] = []
+    prev_tail = ""
     # 按空行切块；兼容 CRLF。
     blocks = re.split(r"\r?\n\r?\n+", str(text or "").replace("\ufeff", ""))
     for block in blocks:
@@ -301,9 +343,20 @@ def parse_vtt_like(text: str) -> list[Cue]:
             end = _parse_time_token(match.group("end"))
         except PlatformSubtitleError:
             continue
-        # 时间行之后的都是文本（可能跨多行），去掉标签后拼接。
-        raw = " ".join(lines[timing_index + 1 :]) if timing_index + 1 < len(lines) else ""
-        body = clean_text(_TAG_RE.sub("", raw))
+        # 时间行之后的都是文本（可能跨多行）：先 html.unescape 还原 &gt;&gt;、
+        # &amp; 等实体，再剥标签、清洗；滚屏块若首行与上一块尾行相同，只保留
+        # 新增行，避免同一句被重复上屏。
+        tail_lines = lines[timing_index + 1 :] if timing_index + 1 < len(lines) else []
+        rows: list[str] = []
+        for line in tail_lines:
+            unescaped = html.unescape(line)
+            rows.append(clean_text(_TAG_RE.sub("", unescaped)))
+        raw_tail = rows[-1] if rows else ""
+        if rows and rows[0] and rows[0] == prev_tail:
+            rows = rows[1:]
+        body = " ".join(r for r in rows if r)
+        if raw_tail:
+            prev_tail = raw_tail
         if not body:
             continue
         cues.append(Cue(start=round(max(0.0, start), _TIME_ROUND), end=round(max(start, end), _TIME_ROUND), text=body))
@@ -446,6 +499,61 @@ def normalize_cues(
     return merged
 
 
+def _lighten_zh_cues(
+    cues: list[Cue], *, duration: float | None = None
+) -> list[Cue]:
+    """中文轨的轻量整形：只做清洗、排序、同起点去重与 end 封顶，不做 0.7s 合并。
+
+    中文轨用于对齐到原文时间轴，若也做激进的短条合并，两边的合并边界会
+    错开，导致一条原文对应多条中文时后半句被丢掉。所以这里保留中文自己的
+    全部条目，仅消除滚动重叠。
+    """
+    items: list[Cue] = []
+    for cue in cues:
+        body = clean_text(cue.text)
+        if not body:
+            continue
+        start = round(max(0.0, float(cue.start)), _TIME_ROUND)
+        end = round(max(start, float(cue.end)), _TIME_ROUND)
+        if duration is not None and duration > 0:
+            if start >= duration:
+                continue
+            end = min(end, duration)
+        items.append(Cue(start=start, end=end, text=body))
+    items.sort(key=lambda c: (c.start, c.end))
+
+    # 同起点（几乎同时开口的重复/滚动条）：保留文本更长的一条。
+    dedup: list[Cue] = []
+    for cue in items:
+        if dedup and abs(cue.start - dedup[-1].start) < 0.02:
+            if len(cue.text) > len(dedup[-1].text):
+                dedup[-1] = cue
+            continue
+        dedup.append(cue)
+
+    # end 封顶到下一条 start，消除滚动重叠。
+    for idx, cue in enumerate(dedup):
+        if idx + 1 < len(dedup) and dedup[idx + 1].start > cue.start:
+            cue.end = min(cue.end, round(dedup[idx + 1].start, _TIME_ROUND))
+        if cue.end < cue.start + 0.05:
+            cue.end = round(cue.start + 0.05, _TIME_ROUND)
+    return dedup
+
+
+def _overlap_seconds(left: Cue, right: Cue) -> float:
+    """两条 cue 的时间区间重叠时长（无重叠为 0）。"""
+    return max(0.0, min(left.end, right.end) - max(left.start, right.start))
+
+
+def _zh_gap_to_source(zh: Cue, source: Cue) -> float:
+    """中文条到原文条的最近距离（无重叠时用来做容差内的就近归属）。"""
+    if zh.end < source.start:
+        return source.start - zh.end
+    if zh.start > source.end:
+        return zh.start - source.end
+    return 0.0
+
+
 def build_subtitles(
     source_cues: list[Cue],
     zh_cues: list[Cue],
@@ -455,35 +563,43 @@ def build_subtitles(
 ) -> list[SubtitleItem]:
     """原文轨 + 中文轨 → 对白的 SubtitleItem 列表（原文写 ``ko``，中文写 ``zh``）。
 
-    原文轨为时间轴主轴；中文轨按起始时间最近匹配（容差 0.35s），匹配不到
-    的条目保留原文、``zh`` 留空交给人工校对，绝不把错位译文硬凑上去。
+    原文轨为主轴（完整 ``normalize_cues``）；中文轨只做轻量整形（不合并短条，
+    避免两边合并边界错开）。按**时间区间重叠时长**把每条中文 cue 分配到对应
+    原文条目，无重叠时在 0.35s 容差内就近归属；同一条原文命中多条中文时按
+    时间顺序用 ``_join_zh_text`` 拼接，不丢弃后半句译文。匹配不到中文的原文
+    条目 ``zh`` 留空交给人工校对，绝不把错位译文硬凑上去。
     """
     src_lower = (source_language or "auto").strip().lower()
     if src_lower not in ("ko", "ja"):
         # 原文多为韩/日，也允许其它语言；合并时只对 ja 用紧凑规则。
         src_lower = "ko"
     source_norm = normalize_cues(source_cues, language=src_lower, duration=duration)
-    zh_norm = normalize_cues(zh_cues, language="zh", duration=duration)
+    zh_light = _lighten_zh_cues(zh_cues, duration=duration)
     if not source_norm:
         raise PlatformSubtitleError("平台字幕原文轨解析结果为空，无法继续")
 
-    # 中文轨独立整形会改变条目数与时间边界：统一用「原文条作为锚点，按起点
-    # 最近匹配中文条」的口径；时间完全一致时天然一一对应。
-    zh_used: set[int] = set()
+    # 每条原文命中多条中文：按中文时间顺序收集（zh_light 已按 start 排序）。
+    buckets: list[list[Cue]] = [[] for _ in source_norm]
+    for z_cue in zh_light:
+        best_idx = -1
+        best_overlap = 0.0
+        best_gap = _ALIGN_TOLERANCE_SECONDS + 1e-9
+        for s_idx, s_cue in enumerate(source_norm):
+            overlap = _overlap_seconds(z_cue, s_cue)
+            if overlap > best_overlap + 1e-9:
+                best_idx, best_overlap, best_gap = s_idx, overlap, 0.0
+            elif overlap <= 0 and best_overlap <= 0:
+                gap = _zh_gap_to_source(z_cue, s_cue)
+                if gap < best_gap - 1e-9:
+                    best_idx, best_gap = s_idx, gap
+        if best_idx >= 0:
+            buckets[best_idx].append(z_cue)
+
     items: list[SubtitleItem] = []
     for index, cue in enumerate(source_norm):
-        best_idx = -1
-        best_delta = _ALIGN_TOLERANCE_SECONDS + 1e-9
-        for z_idx, z_cue in enumerate(zh_norm):
-            if z_idx in zh_used:
-                continue
-            delta = abs(z_cue.start - cue.start)
-            if delta < best_delta:
-                best_idx, best_delta = z_idx, delta
         zh_text = ""
-        if best_idx >= 0:
-            zh_used.add(best_idx)
-            zh_text = zh_norm[best_idx].text
+        for z_cue in buckets[index]:
+            zh_text = _join_zh_text(zh_text, z_cue.text) if zh_text else z_cue.text
         items.append(
             SubtitleItem(
                 id=index,

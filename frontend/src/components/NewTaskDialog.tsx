@@ -133,6 +133,9 @@ export function NewTaskDialog({
 
   const patch = (next: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...next }));
 
+  const platformSubActive =
+    form.creationMode === "subtitle" && form.usePlatformSubtitles;
+
   const addGlossaryRow = () =>
     setForm((prev) => ({
       ...prev,
@@ -455,18 +458,30 @@ export function NewTaskDialog({
                   className="h-4 w-4 accent-[#ffd400]"
                 />
               </label>
-              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900/70 px-3 py-2">
+              <label
+                className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
+                  platformSubActive
+                    ? "cursor-not-allowed border-zinc-800 bg-zinc-900/30 opacity-60"
+                    : "cursor-pointer border-zinc-700 bg-zinc-900/70"
+                }`}
+              >
                 <span className="text-xs text-zinc-300">
                   demucs_enabled
                   <span className="ml-1.5 text-[10px] text-zinc-500">强噪人声分离</span>
                 </span>
                 <input
                   type="checkbox"
-                  checked={form.demucsEnabled}
+                  checked={form.demucsEnabled && !platformSubActive}
+                  disabled={platformSubActive}
                   onChange={(event) => patch({ demucsEnabled: event.target.checked })}
                   className="h-4 w-4 accent-[#ffd400]"
                 />
               </label>
+              {platformSubActive ? (
+                <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                  平台字幕模式不跑语音转写，人声分离不会生效。
+                </p>
+              ) : null}
               <label
                 className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
                   form.autoPipeline
@@ -496,18 +511,28 @@ export function NewTaskDialog({
             </div>
           </div>
 
-          <div>
+          <div className={platformSubActive ? "opacity-60" : ""}>
             <div className="mb-1 flex items-center justify-between">
               <span className="studio-label mb-0">专有名词表 glossary（原片词汇 → 中文译名）</span>
               <button
                 type="button"
                 onClick={addGlossaryRow}
-                className="inline-flex items-center gap-1 text-xs text-brand-300 transition hover:text-brand-200"
+                disabled={platformSubActive}
+                className={`inline-flex items-center gap-1 text-xs transition ${
+                  platformSubActive
+                    ? "cursor-not-allowed text-zinc-600"
+                    : "text-brand-300 hover:text-brand-200"
+                }`}
               >
                 <Plus className="h-3.5 w-3.5" />
                 添加条目
               </button>
             </div>
+            {platformSubActive ? (
+              <p className="mb-1 rounded-lg border border-dashed border-zinc-800 px-3 py-2 text-[10px] leading-relaxed text-zinc-600">
+                平台字幕模式直接使用 YouTube 字幕轨，不走云端翻译，专有名词表不会生效。
+              </p>
+            ) : null}
             {form.glossary.length === 0 ? (
               <p className="rounded-lg border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-600">
                 可选。用于修正翻译阶段的专有名词，例如{" "}
@@ -520,6 +545,7 @@ export function NewTaskDialog({
                     <input
                       value={row.key}
                       onChange={(event) => updateGlossaryRow(row.id, "key", event.target.value)}
+                      disabled={platformSubActive}
                       placeholder="原片词汇"
                       className="studio-input flex-1 font-mono text-xs"
                     />
@@ -527,12 +553,14 @@ export function NewTaskDialog({
                     <input
                       value={row.value}
                       onChange={(event) => updateGlossaryRow(row.id, "value", event.target.value)}
+                      disabled={platformSubActive}
                       placeholder="中文译名"
                       className="studio-input flex-1 text-xs"
                     />
                     <button
                       type="button"
                       onClick={() => removeGlossaryRow(row.id)}
+                      disabled={platformSubActive}
                       className="rounded p-1.5 text-zinc-600 transition hover:bg-rose-950/60 hover:text-rose-300"
                       aria-label="删除条目"
                     >

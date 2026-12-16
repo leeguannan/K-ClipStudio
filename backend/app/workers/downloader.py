@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -46,6 +47,14 @@ from .platform_subs import PlatformSubtitleError, select_tracks
 # 刻意定义为同步签名——yt-dlp 的 progress_hook 运行在工作线程，回调内部需自行
 # 用 loop.call_soon_threadsafe 把事件投回事件循环（见 orchestrator 的桥接）。
 ProgressHook = Callable[[float, str], None]
+
+# 平台字幕轨抓取：两条轨之间的请求间隔（防限流）；429/临时网络异常退避重试。
+_TRACK_FETCH_INTERVAL_SECONDS = 0.35
+_TRACK_RETRY_MAX = 2
+_TRACK_RETRY_BACKOFF = (0.5, 1.0)
+
+# 字幕轨文件后缀 / 前缀：定位视频产物时必须排除，绝不能当视频返回。
+_SUBTITLE_FILE_SUFFIXES = (".json3", ".vtt", ".srt", ".ass")
 
 # 平台字幕轨抓取的请求头：YouTube 自动字幕接口对非浏览器 UA 会返回空内容。
 _SUBTITLE_TRACK_HEADERS = {
@@ -583,7 +592,11 @@ class VideoDownloader:
                 await asyncio.sleep(delay)
                 _cleanup_partial_files(workdir)
 
-            before = {p.name for p in workdir.iterdir()}
+            before = {
+                p.name: p.stat().st_mtime_ns
+                for p in workdir.iterdir()
+                if p.is_file()
+            }
             try:
                 if use_platform_subtitles:
                     title, metadata, platform = await asyncio.to_thread(
@@ -949,14 +962,24 @@ class VideoDownloader:
         ydl_opts.update(_ejs_ydl_options())
 
         with YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(source_url, download=True)
+            # Fail-Fast：先只取元数据，选到并校验好两条字幕轨后再下载视频。
+            info = ydl.extract_info(source_url, download=False)
             if not isinstance(info, dict):
                 raise DownloaderError("平台字幕获取失败：yt-dlp 未返回视频信息")
             tracks = select_tracks(info, source_language)
             source_file = workdir / f"platform_source.{tracks.source_ext}"
             zh_file = workdir / f"platform_zh.{tracks.zh_ext}"
             self._write_track(ydl, tracks.source_entry, source_file, info)
+            # 两条轨请求之间留出间隔，避免字幕轨限流（YouTube 高频拉轨会 429）。
+            if _TRACK_FETCH_INTERVAL_SECONDS > 0:
+                time.sleep(_TRACK_FETCH_INTERVAL_SECONDS)
             self._write_track(ydl, tracks.zh_entry, zh_file, info)
+            self._validate_track_file(source_file)
+            self._validate_track_file(zh_file)
+            # 两条轨都落盘且非空后，才真正下载视频。
+            result = ydl.process_ie_result(info, download=True)
+            if isinstance(result, dict):
+                info = result
         title = info.get("title")
         title = str(title) if title else None
         platform = {
@@ -970,12 +993,68 @@ class VideoDownloader:
         return title, self._extract_metadata(info), platform
 
     @staticmethod
+    def _is_retryable_track_error(exc: BaseException) -> bool:
+        """字幕轨拉取异常是否属于可重试的临时错误（HTTP 429 / 网络抖动）。"""
+        code = getattr(exc, "code", None)
+        if isinstance(code, int) and (code == 429 or 500 <= code < 600):
+            return True
+        status = getattr(exc, "status", None)
+        if isinstance(status, int) and (status == 429 or 500 <= status < 600):
+            return True
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            # urllib.error.URLError 是 OSError 子类；排除 HTTPError（上面按 code 判定）。
+            code_attr = getattr(exc, "code", None)
+            if isinstance(code_attr, int):
+                return code_attr == 429 or 500 <= code_attr < 600
+            return True
+        text = str(exc).lower()
+        return any(
+            marker in text
+            for marker in (
+                "429",
+                "too many requests",
+                "timed out",
+                "timeout",
+                "temporary failure",
+                "connection reset",
+                "connection aborted",
+                "remote end closed",
+                "bad gateway",
+                "service unavailable",
+            )
+        )
+
+    @staticmethod
+    def _validate_track_file(path: Path) -> None:
+        """校验已落盘的字幕轨非空且可解析出至少一条 cue。"""
+        try:
+            body = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise PlatformSubtitleError(f"平台字幕轨读取失败: {path.name} ({exc})") from exc
+        if not body.strip():
+            raise PlatformSubtitleError(f"平台字幕轨内容为空: {path.name}")
+        try:
+            from .platform_subs import parse_track_file
+
+            cues = parse_track_file(path)
+        except PlatformSubtitleError:
+            raise
+        if not cues:
+            raise PlatformSubtitleError(f"平台字幕轨解析结果为空: {path.name}")
+
+    @staticmethod
     def _write_track(
         ydl: Any, entry: dict[str, Any], target: Path, info: dict[str, Any]
     ) -> None:
-        """把一条字幕轨 entry 落到 target：优先 data（内联），否则按 url 下载。"""
+        """把一条字幕轨 entry 落到 target：优先 data（内联），否则按 url 下载。
+
+        HTTP 429 / 临时网络异常退避重试最多 2 次；响应体为空直接抛
+        :class:`PlatformSubtitleError`（不重试、不写出空文件）。
+        """
         data = entry.get("data")
-        if isinstance(data, str) and data:
+        if isinstance(data, str):
+            if not data.strip():
+                raise PlatformSubtitleError(f"平台字幕轨内容为空: {target.name}")
             target.write_text(data, encoding="utf-8")
             return
         url = entry.get("url")
@@ -990,18 +1069,43 @@ class VideoDownloader:
             request = sanitized_Request(url, headers=_SUBTITLE_TRACK_HEADERS)
         except Exception:  # noqa: BLE001 - 退化为裸 URL（旧版本/桩实现可能接受）
             request = url
-        if callable(getattr(ydl, "urlopen", None)):
-            response = ydl.urlopen(request)
+        urlopen = getattr(ydl, "urlopen", None)
+        if not callable(urlopen):
+            # 兜底（极老的桩/无 urlopen）：交给 yt-dlp 的下载接口不现实，直接失败。
+            raise PlatformSubtitleError("当前 yt-dlp 实例不支持 urlopen，无法下载平台字幕轨")
+        last_exc: BaseException | None = None
+        for attempt in range(_TRACK_RETRY_MAX + 1):
             try:
-                payload = response.read()
-            finally:
-                close = getattr(response, "close", None)
-                if callable(close):
-                    close()
-            target.write_bytes(payload if isinstance(payload, bytes) else str(payload).encode("utf-8"))
-            return
-        # 兜底（极老的桩/无 urlopen）：交给 yt-dlp 的下载接口不现实，直接失败。
-        raise PlatformSubtitleError("当前 yt-dlp 实例不支持 urlopen，无法下载平台字幕轨")
+                response = urlopen(request)
+                try:
+                    payload = response.read()
+                finally:
+                    close = getattr(response, "close", None)
+                    if callable(close):
+                        close()
+                raw = payload if isinstance(payload, bytes) else str(payload).encode("utf-8")
+                if not raw.strip():
+                    raise PlatformSubtitleError(f"平台字幕轨响应体为空: {target.name}")
+                target.write_bytes(raw)
+                return
+            except PlatformSubtitleError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt < _TRACK_RETRY_MAX and VideoDownloader._is_retryable_track_error(exc):
+                    delay = _TRACK_RETRY_BACKOFF[min(attempt, len(_TRACK_RETRY_BACKOFF) - 1)]
+                    logger.warning(
+                        "字幕轨拉取失败（%s），%.1fs 后重试（第 %d/%d 次）: %s",
+                        target.name, delay, attempt + 1, _TRACK_RETRY_MAX + 1, exc,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise PlatformSubtitleError(
+                    f"平台字幕轨拉取失败: {target.name} ({exc})"
+                ) from exc
+        raise PlatformSubtitleError(  # pragma: no cover - 循环内必抛
+            f"平台字幕轨拉取失败: {target.name} ({last_exc})"
+        )
 
     @staticmethod
     def _extract_metadata(info: dict) -> dict[str, Any]:
@@ -1165,24 +1269,65 @@ class VideoDownloader:
         return stdout_b.decode("utf-8", "replace"), stderr_b.decode("utf-8", "replace")
 
     @staticmethod
-    def _locate_new_file(workdir: Path, before: set[str]) -> Path | None:
-        """下载后定位新增的视频文件，优先 mp4，排除代理片与临时分片。"""
-        candidates = [
-            p
-            for p in workdir.iterdir()
-            if p.is_file()
-            and p.name not in before
-            and not p.name.startswith(".")
-            and not p.name.endswith((".part", ".ytdl", ".temp"))
-            and p.name != "proxy_480p.mp4"
-        ]
-        mp4 = [p for p in candidates if p.suffix.lower() == ".mp4"]
-        chosen = sorted(mp4, key=lambda p: p.stat().st_size, reverse=True)
-        if chosen:
-            return chosen[0]
-        if candidates:
-            return max(candidates, key=lambda p: p.stat().st_size)
-        return None
+    def _locate_new_file(
+        workdir: Path, before: set[str] | dict[str, int]
+    ) -> Path | None:
+        """下载后定位本次新增/更新的视频文件，优先 mp4，排除字幕与临时分片。
+
+        ``before`` 可以是名字集合（旧调用）或 ``name -> mtime_ns`` 快照（新调用）：
+        重试覆盖写入旧 ``source.mp4`` 时名字没变，靠 mtime 变化识别它仍是本次产物；
+        下载前已存在且 mtime 未变的老文件不会被当成本次结果。字幕文件
+        （.json3/.vtt/.srt/.ass 及 ``platform_*``）一律排除，绝不误选。
+        """
+        if isinstance(before, dict):
+            before_names = set(before)
+            before_mtimes = before
+        else:
+            before_names = set(before)
+            before_mtimes = {}
+
+        def _is_subtitle(path: Path) -> bool:
+            return (
+                path.name.startswith("platform_")
+                or path.suffix.lower() in _SUBTITLE_FILE_SUFFIXES
+            )
+
+        candidates: list[Path] = []
+        updated_sources: list[Path] = []
+        for p in workdir.iterdir():
+            if not p.is_file():
+                continue
+            if (
+                p.name.startswith(".")
+                or p.name.endswith((".part", ".ytdl", ".temp"))
+                or p.name == "proxy_480p.mp4"
+                or _is_subtitle(p)
+            ):
+                continue
+            try:
+                mtime_ns = p.stat().st_mtime_ns
+            except OSError:
+                continue
+            is_new = p.name not in before_names
+            updated = (
+                p.name in before_mtimes and mtime_ns != before_mtimes[p.name]
+            )
+            if not (is_new or updated):
+                continue
+            candidates.append(p)
+            if p.name.startswith("source."):
+                updated_sources.append(p)
+
+        pool = updated_sources or candidates
+        if not pool:
+            return None
+        mp4 = [p for p in pool if p.suffix.lower() == ".mp4"]
+        if mp4:
+            return sorted(mp4, key=lambda p: p.stat().st_size, reverse=True)[0]
+        if candidates and pool is not candidates:
+            # source.* 不是 mp4（如 webm）时仍优先本次更新过的 source.*。
+            return max(pool, key=lambda p: p.stat().st_size)
+        return max(candidates, key=lambda p: p.stat().st_size)
 
 
 def _parse_fraction(raw: str | None) -> float:
