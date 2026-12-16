@@ -54,6 +54,9 @@ const emptyForm = (demucsDefault = false) => ({
   sourceLanguage: "ko" as SourceLanguage,
   // 制作模式：字幕精翻（默认）/ AI 解说混剪。
   creationMode: "subtitle" as CreationMode,
+  // 平台字幕：直接使用 YouTube 自动字幕轨（原文 + zh-Hans），跳过转写与翻译。
+  // 默认关闭，保持旧行为；仅与字幕精翻模式兼容（切到 narrator 时自动关闭）。
+  usePlatformSubtitles: false,
   // 解说音色：百炼 qwen3-tts-flash 预置音色。
   ttsVoice: "Vivian",
   autoPipeline: false,
@@ -215,6 +218,9 @@ export function NewTaskDialog({
         output_preset: form.outputPreset,
         source_language: form.sourceLanguage,
         creation_mode: form.creationMode,
+        // 平台字幕只与字幕精翻模式兼容：解说混剪下强制关掉，避免 422。
+        use_platform_subtitles:
+          form.creationMode === "subtitle" ? form.usePlatformSubtitles : false,
         tts_voice: form.ttsVoice,
         auto_pipeline: form.autoPipeline,
         // capabilities 未取回时省略该字段，交由服务端默认值决定。
@@ -343,7 +349,14 @@ export function NewTaskDialog({
                     <button
                       key={option.value}
                       type="button"
-                      onClick={() => patch({ creationMode: option.value })}
+                      onClick={() =>
+                        patch({
+                          creationMode: option.value,
+                          // AI 解说混剪必须走转写+精译，切过去时顺手取消平台字幕。
+                          usePlatformSubtitles:
+                            option.value === "subtitle" ? form.usePlatformSubtitles : false,
+                        })
+                      }
                       className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
                         form.creationMode === option.value
                           ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
@@ -360,6 +373,28 @@ export function NewTaskDialog({
                     : "保留全片原声，只烧录中文字幕。"}
                 </p>
               </div>
+
+              {form.creationMode === "subtitle" ? (
+                <label
+                  className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900/70 px-3 py-2"
+                  title="直接下载 YouTube 自动字幕轨（原文轨 + zh-Hans 自动翻译轨），跳过转写与云端精译；仅对带自动字幕的视频有效。"
+                >
+                  <span className="text-xs text-zinc-300">
+                    平台字幕
+                    <span className="ml-1.5 text-[10px] text-zinc-500">
+                      use_platform_subtitles（直接用 YouTube 自动字幕，跳过转写+翻译）
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={form.usePlatformSubtitles}
+                    onChange={(event) =>
+                      patch({ usePlatformSubtitles: event.target.checked })
+                    }
+                    className="h-4 w-4 accent-[#ffd400]"
+                  />
+                </label>
+              ) : null}
 
               {form.creationMode === "narration" ? (
                 <div>

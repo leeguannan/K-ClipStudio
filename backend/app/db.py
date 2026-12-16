@@ -36,7 +36,9 @@ _JSON_DICT_FIELDS = ("media_info", "glossary")
 _JSON_MODEL_FIELDS = ("recipe", "publish_meta")
 _DATETIME_FIELDS = ("created_at", "updated_at")
 _STATUS_FIELDS = ("status", "current_stage")
-_BOOL_FIELDS = ("auto_pipeline", "demucs_enabled", "pause_for_trim")
+_BOOL_FIELDS = (
+    "auto_pipeline", "demucs_enabled", "pause_for_trim", "use_platform_subtitles",
+)
 
 # 制作模式白名单：只接受 subtitle / narration，其余一律回落到 subtitle。
 _CREATION_MODES = ("subtitle", "narration")
@@ -115,6 +117,7 @@ class Database:
                 auto_pipeline    INTEGER NOT NULL DEFAULT 0,
                 demucs_enabled   INTEGER NOT NULL DEFAULT 0,
                 pause_for_trim   INTEGER NOT NULL DEFAULT 1,
+                use_platform_subtitles INTEGER NOT NULL DEFAULT 0,
                 glossary         TEXT NOT NULL DEFAULT '{}',
                 source_language  TEXT NOT NULL DEFAULT 'ko',
                 creation_mode    TEXT NOT NULL DEFAULT 'subtitle',
@@ -168,6 +171,10 @@ class Database:
                 "ALTER TABLE tasks ADD COLUMN demucs_enabled INTEGER NOT NULL DEFAULT 0",
             "pause_for_trim":
                 "ALTER TABLE tasks ADD COLUMN pause_for_trim INTEGER NOT NULL DEFAULT 1",
+            # v3.6 平台字幕模式：直接抓 YouTube 自动字幕轨（原文+zh-Hans），
+            # 跳过转写与翻译。默认 0，旧任务行为零变化。
+            "use_platform_subtitles":
+                "ALTER TABLE tasks ADD COLUMN use_platform_subtitles INTEGER NOT NULL DEFAULT 0",
             "glossary":
                 "ALTER TABLE tasks ADD COLUMN glossary TEXT NOT NULL DEFAULT '{}'",
             # v3.0 新增原片语种（ko / ja / auto）。旧库补列后取默认值 'ko'，
@@ -231,6 +238,7 @@ class Database:
         source_language: str = "ko",
         creation_mode: str = "subtitle",
         tts_voice: str = "Vivian",
+        use_platform_subtitles: bool = False,
     ) -> TaskResponse:
         now = datetime.now(timezone.utc).isoformat()
         # 创建即固化一份带全部安全默认值的强类型配方，后续模块只读/改这份结构。
@@ -255,12 +263,13 @@ class Database:
                     id, source_url, cookies_path, title, status, progress, current_stage,
                     completed_stages, auto_pipeline, demucs_enabled, pause_for_trim, glossary,
                     source_language, creation_mode, tts_voice, workdir, media_info, subtitles,
-                    recipe, narration_segments, error, created_at, updated_at
+                    recipe, narration_segments, error, created_at, updated_at,
+                    use_platform_subtitles
                 ) VALUES (
                     ?, ?, ?, NULL, ?, 0, NULL,
                     '[]', ?, ?, ?, ?,
                     ?, ?, ?, ?, '{}', '[]',
-                    ?, '[]', NULL, ?, ?
+                    ?, '[]', NULL, ?, ?, ?
                 )
                 """,
                 (
@@ -279,6 +288,7 @@ class Database:
                     recipe.model_dump_json(),
                     now,
                     now,
+                    int(bool(use_platform_subtitles)),
                 ),
             )
             self._conn.commit()
@@ -573,6 +583,12 @@ class Database:
                 bool(row["pause_for_trim"])
                 if "pause_for_trim" in row.keys()
                 else True
+            ),
+            # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。
+            use_platform_subtitles=(
+                bool(row["use_platform_subtitles"])
+                if "use_platform_subtitles" in row.keys()
+                else False
             ),
             glossary=json.loads(row["glossary"] or "{}"),
             # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。

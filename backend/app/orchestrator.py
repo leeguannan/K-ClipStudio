@@ -65,7 +65,12 @@ from .workers.asr import BailianFileTransASR
 from .workers.asr import KoreanASR
 from .workers.asr import resolve_asr_engine
 from .workers.ass_builder import build_ass_file
-from .workers.downloader import MediaInfo, VideoDownloader
+from .workers.downloader import DownloadOutcome, MediaInfo, VideoDownloader
+from .workers.platform_subs import (
+    PlatformSubtitleError,
+    build_subtitles_from_files,
+    remap_subtitles_after_trim,
+)
 from .workers.narrator import NarrationAssembler, NarrationPlanner
 from .workers.renderer import VideoRenderer
 from .workers.tts import TTS_VOICES, BailianTTS
@@ -359,6 +364,7 @@ class Orchestrator:
         source_language: str = "ko",
         creation_mode: str = "subtitle",
         tts_voice: str = "Vivian",
+        use_platform_subtitles: bool = False,
     ) -> TaskResponse:
         # demucs 人声分离的默认值由服务端决定：请求体留空（None）时沿用
         # ``KCLIP_DEFAULT_DEMUCS``（默认 0 = 关闭），显式 true/false 则覆盖。
@@ -382,6 +388,7 @@ class Orchestrator:
             source_language=source_language,
             creation_mode=creation_mode,
             tts_voice=tts_voice,
+            use_platform_subtitles=use_platform_subtitles,
         )
         await self._publish(task_id, EventType.LOG, "任务已创建，进入队列")
         return task
@@ -540,9 +547,18 @@ class Orchestrator:
             workdir=workdir,
             cookies_path=cookies_path,
             on_progress=on_progress,
+            source_language=task.source_language,
+            use_platform_subtitles=task.use_platform_subtitles,
         )
         source = outcome.source_path
         media_info: MediaInfo = await self.downloader.probe(source)
+        # 平台字幕模式：下载阶段直接把原文轨 + zh-Hans 轨配对写进 subtitles，
+        # 后续 TRANSCRIBING / TRANSLATING 两阶段识别到字幕已就绪后原样跳过。
+        platform_subtitles: list[SubtitleItem] | None = None
+        if task.use_platform_subtitles:
+            platform_subtitles = await self._collect_platform_subtitles(
+                task_id, task, outcome, duration=media_info.duration
+            )
         proxy_path = workdir / "proxy_480p.mp4"
         await self.downloader.make_proxy(
             source_path=source,
@@ -554,14 +570,18 @@ class Orchestrator:
         # 迟到回调全部作废，保证下面写入的 progress=100 是不可被回退的权威终值。
         self._progress_epoch[task_id] = epoch + 1
 
-        await self.db.update_task(
-            task_id,
+        update_fields: dict[str, Any] = dict(
             title=outcome.title,
             source_path=str(source),
             proxy_path=str(proxy_path),
             media_info=media_info.to_dict(),
             progress=100.0,
         )
+        if platform_subtitles is not None:
+            update_fields["subtitles"] = [
+                item.model_dump() for item in platform_subtitles
+            ]
+        await self.db.update_task(task_id, **update_fields)
         # 富元数据（标题/频道/简介/标签/时长）落盘到工作目录，供翻译阶段的
         # 「结合视频画面 + 元数据」看图精翻使用。不进 SQLite、不改 TaskResponse
         # 契约——契约已冻结，元数据只作为任务目录内的中间产物。
@@ -580,6 +600,59 @@ class Orchestrator:
             task_id, "采集完成",
             {"progress": 100.0, "media_info": media_info.to_dict()},
         )
+
+    async def _collect_platform_subtitles(
+        self,
+        task_id: str,
+        task: TaskResponse,
+        outcome: DownloadOutcome,
+        duration: float | None = None,
+    ) -> list[SubtitleItem]:
+        """把下载阶段落盘的两条平台字幕轨解析、配对为可上屏的 SubtitleItem 列表。
+
+        原文轨作时间轴主轴，zh-Hans 轨按起点最近匹配（容差 0.35s）；
+        某条中文缺失时保留原文并留空 ``zh``，交给人工校对补齐。
+        """
+        source_file = outcome.platform_source_file
+        zh_file = outcome.platform_zh_file
+        if source_file is None or zh_file is None:
+            raise TaskConflictError(
+                "平台字幕模式已开启，但下载器没有返回字幕轨文件（疑似下载器实现不匹配）"
+            )
+        if not duration:
+            try:
+                raw_meta = task.media_info or {}
+                duration = float(raw_meta.get("duration") or 0.0) or None
+            except (TypeError, ValueError):
+                duration = None
+        try:
+            items = await asyncio.to_thread(
+                build_subtitles_from_files,
+                source_file,
+                zh_file,
+                source_language=outcome.platform_source_lang
+                or task.source_language
+                or "auto",
+                duration=duration,
+            )
+        except PlatformSubtitleError as exc:
+            raise TaskConflictError(f"平台字幕解析失败：{exc}") from exc
+        if not items:
+            raise TaskConflictError("平台字幕原文轨解析结果为空，无法继续")
+        missing = sum(1 for item in items if not item.zh.strip())
+        await self._publish(
+            task_id, EventType.LOG,
+            f"已获取平台字幕：原文轨 {outcome.platform_source_key or outcome.platform_source_lang} "
+            f"+ 中文轨 zh-Hans，共 {len(items)} 条"
+            + (f"（其中 {missing} 条暂缺中文译文，请在人工校对时补齐）" if missing else ""),
+            {
+                "stage": TaskStatus.DOWNLOADING.value,
+                "platform_subtitles": len(items),
+                "platform_subtitles_missing_zh": missing,
+                "platform_source_track": outcome.platform_source_key,
+            },
+        )
+        return items
 
     # ---- 重计算阶段实现 -------------------------------------------------
 
@@ -613,6 +686,19 @@ class Orchestrator:
         await self.db.update_task(
             task_id, status=TaskStatus.AUDIO_PROCESSING, progress=0.0
         )
+
+        # 平台字幕模式不跑 ASR：本阶段只兑现人工剪裁与代理片重建，不提 16kHz 音频。
+        if task.use_platform_subtitles:
+            plan_snapshot = self._read_trim_plan(workdir)
+            new_source = await self._apply_trim_plan(task_id, task, workdir)
+            if new_source is not None:
+                task = await self._require_task(task_id)
+            await self.db.update_task(task_id, progress=100.0)
+            await self._publish_progress(
+                task_id, "平台字幕模式：跳过音频提取",
+                {"progress": 100.0, "stage": TaskStatus.AUDIO_PROCESSING.value},
+            )
+            return
 
         # 剪裁计划快照（断点判定必须用**剪裁前**的状态）：计划存在且尚未
         # applied 时，本阶段绝不能走断点复用——否则会把裁前原片的音频当成
@@ -740,6 +826,20 @@ class Orchestrator:
                 {"trimmed_source": str(source)},
             )
 
+        # ---- 平台字幕重映射（仅一次，独立于 applied 的幂等标记） ----
+        # 字幕是在下载阶段按**剪裁前**时间轴落库的；剪裁落地后时间轴已失效，
+        # 必须同步平移到剪后的源片时间轴。即使物理裁剪此前已完成、这里失败
+        # 后重试，也只会在 subtitles_remapped 为假时补做一次。
+        if task.use_platform_subtitles and not plan.get("subtitles_remapped"):
+            start_plan = float(plan.get("start") or 0.0)
+            end_plan = float(plan.get("end") or 0.0)
+            current_task = await self._require_task(task_id)
+            await self._remap_platform_subtitles(
+                task_id, current_task, start_plan, end_plan
+            )
+            plan["subtitles_remapped"] = True
+            self._write_trim_plan(workdir, plan)
+
         # ---- 第二步：代理片重建（与裁剪解耦，可重复执行） ----
         if not plan.get("proxy_ready"):
             if source is None or not source.is_file():
@@ -800,6 +900,25 @@ class Orchestrator:
                 hook(lo + (hi - lo) * min(float(percent), 100.0) / 100.0, message)
 
         return _inner
+
+    async def _remap_platform_subtitles(
+        self, task_id: str, task: TaskResponse, start: float, end: float
+    ) -> None:
+        """把平台字幕从剪裁前时间轴平移到剪裁后的源片时间轴（仅一次）。"""
+        if not task.subtitles:
+            return
+        try:
+            remapped = remap_subtitles_after_trim(task.subtitles, start, end)
+        except PlatformSubtitleError as exc:
+            raise TaskConflictError(f"平台字幕剪裁重映射失败：{exc}") from exc
+        await self.db.update_task(
+            task_id, subtitles=[item.model_dump() for item in remapped]
+        )
+        await self._publish(
+            task_id, EventType.LOG,
+            f"平台字幕已随剪裁同步平移：保留 {len(remapped)} 条",
+            {"stage": TaskStatus.AUDIO_PROCESSING.value, "platform_subtitles": len(remapped)},
+        )
 
     async def _prepare_audio_input(
         self, task_id: str, task: TaskResponse, workdir: Path,
@@ -901,6 +1020,21 @@ class Orchestrator:
         task = await self._require_task(task_id)
         workdir = self._workdir_of(task_id, task)
         asr_input = workdir / _ASR_INPUT_WAV
+
+        # 平台字幕模式：字幕在下载阶段已由字幕轨落库，本阶段整体跳过（不跑 ASR、
+        # 也不重新提取 16kHz 音频）。
+        if task.use_platform_subtitles:
+            if not task.subtitles:
+                raise TaskConflictError(
+                    "平台字幕模式缺少字幕数据：请重新下载或在新建任务时取消勾选平台字幕"
+                )
+            await self._publish(
+                task_id, EventType.LOG,
+                f"平台字幕模式：跳过语音转写（已有 {len(task.subtitles)} 条字幕）",
+                {"stage": TaskStatus.TRANSCRIBING.value},
+            )
+            await self.db.update_task(task_id, progress=100.0)
+            return
 
         # 断点：阶段已完成且字幕已落库则跳过。
         if TaskStatus.TRANSCRIBING in task.completed_stages and task.subtitles:
@@ -1054,6 +1188,33 @@ class Orchestrator:
         """字幕翻译（阿里云百炼看图精翻），落库带中文字幕。"""
         task = await self._require_task(task_id)
         workdir = self._workdir_of(task_id, task)
+
+        # 平台字幕模式：中文来自 YouTube zh-Hans 自动翻译轨，跳过云端看图精译
+        # （不再调用翻译模型；发布文案仍然自动生成，失败不阻断）。
+        if task.use_platform_subtitles:
+            if not task.subtitles:
+                raise TaskConflictError(
+                    "平台字幕模式缺少字幕数据：请重新下载或在新建任务时取消勾选平台字幕"
+                )
+            unchanged = sum(1 for item in task.subtitles if not item.zh.strip())
+            await self._publish(
+                task_id, EventType.LOG,
+                f"平台字幕模式：跳过云端翻译（中文轨已就绪，共 {len(task.subtitles)} 条）"
+                + (f"；其中 {unchanged} 条暂无中文译文，将在人工校对中补齐" if unchanged else ""),
+                {"stage": TaskStatus.TRANSLATING.value},
+            )
+            await self.db.update_task(task_id, progress=100.0)
+            await self._maybe_generate_publish_meta(
+                task_id=task_id,
+                task=task,
+                subtitles=task.subtitles,
+                workdir=workdir,
+            )
+            await self._publish_progress(
+                task_id, f"平台字幕就绪，共 {len(task.subtitles)} 条（待人工校对）",
+                {"progress": 100.0, "stage": TaskStatus.TRANSLATING.value},
+            )
+            return
 
         # 断点：翻译阶段已完成则跳过（重复翻译会白烧一次云端算力）。
         if TaskStatus.TRANSLATING in task.completed_stages:

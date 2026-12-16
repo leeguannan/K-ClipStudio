@@ -138,6 +138,7 @@ async def create_task(body: TaskCreate) -> TaskResponse:
         pause_for_trim=body.pause_for_trim,
         source_language=body.source_language,
         creation_mode=body.creation_mode,
+        use_platform_subtitles=body.use_platform_subtitles,
         tts_voice=body.tts_voice,
     )
     # 后台跑流水线，请求立即返回，进度经 SSE 推送。

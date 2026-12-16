@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _utcnow() -> datetime:
@@ -348,9 +348,30 @@ class TaskCreate(BaseModel):
     creation_mode: CreationMode = Field(
         default="subtitle", description="制作模式：subtitle 字幕精翻 / narration AI 解说混剪"
     )
+    use_platform_subtitles: bool = Field(
+        default=False,
+        description=(
+            "平台字幕模式：直接下载 YouTube 自动字幕轨（原文 + zh-Hans 自动翻译），"
+            "跳过语音转写与云端精译，仅保留人工校对。仅 subtitle 模式可用"
+        ),
+    )
     tts_voice: str = Field(
         default="Vivian", description="百炼 qwen3-tts-flash 解说音色"
     )
+
+    @model_validator(mode="after")
+    def _platform_subtitles_mode(self) -> "TaskCreate":
+        """平台字幕（自动字幕轨）只与「字幕精翻」模式兼容。
+
+        narration（AI 解说混剪）必须走语音转写 + 看图精译，勾选平台字幕会被
+        静默忽略或产生难以解释的半成品，因此在入口直接拒绝（422）。
+        """
+        if self.use_platform_subtitles and self.creation_mode == "narration":
+            raise ValueError(
+                "平台字幕模式不能与 AI 解说混剪（creation_mode=narration）同时使用，"
+                "请取消勾选「使用平台字幕」或改用字幕精翻模式"
+            )
+        return self
 
 
 class TaskResponse(BaseModel):
@@ -371,6 +392,7 @@ class TaskResponse(BaseModel):
     auto_pipeline: bool = False
     demucs_enabled: bool = False
     pause_for_trim: bool = True
+    use_platform_subtitles: bool = False
     glossary: dict[str, str] = Field(default_factory=dict)
     source_language: SourceLanguage = Field(
         default="ko", description="原片语种：ko 韩语 / ja 日语 / auto 自动检测"

@@ -40,10 +40,21 @@ from typing import Any, Callable, Literal
 
 logger = logging.getLogger(__name__)
 
+from .platform_subs import PlatformSubtitleError, select_tracks
+
 # 进度回调：percent 为 0-100，message 为人类可读的阶段说明。
 # 刻意定义为同步签名——yt-dlp 的 progress_hook 运行在工作线程，回调内部需自行
 # 用 loop.call_soon_threadsafe 把事件投回事件循环（见 orchestrator 的桥接）。
 ProgressHook = Callable[[float, str], None]
+
+# 平台字幕轨抓取的请求头：YouTube 自动字幕接口对非浏览器 UA 会返回空内容。
+_SUBTITLE_TRACK_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ko,ja,en;q=0.8",
+}
 
 # 仅取不超过 1080p 的流，优先独立视频+音频合并为 mp4，逐级回退到单文件最佳。
 _FORMAT_SELECTOR = (
@@ -509,6 +520,14 @@ class DownloadOutcome:
     source_path: Path
     title: str | None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # 平台字幕模式（use_platform_subtitles=True）的产物；默认模式下均为 None/空。
+    # platform_source_file / platform_zh_file 是下载到 workdir 的原文轨与中文轨文件。
+    platform_source_file: Path | None = None
+    platform_source_ext: str | None = None
+    platform_source_lang: str | None = None
+    platform_source_key: str | None = None
+    platform_zh_file: Path | None = None
+    platform_zh_ext: str | None = None
 
 
 class VideoDownloader:
@@ -533,6 +552,8 @@ class VideoDownloader:
         workdir: Path,
         cookies_path: str | None = None,
         on_progress: ProgressHook | None = None,
+        source_language: str = "auto",
+        use_platform_subtitles: bool = False,
     ) -> DownloadOutcome:
         """下载源视频到 workdir，返回落盘文件路径与原视频标题。
 
@@ -564,9 +585,24 @@ class VideoDownloader:
 
             before = {p.name for p in workdir.iterdir()}
             try:
-                title, metadata = await asyncio.to_thread(
-                    self._blocking_download, source_url, workdir, login, on_progress
-                )
+                if use_platform_subtitles:
+                    title, metadata, platform = await asyncio.to_thread(
+                        self._blocking_download_with_platform,
+                        source_url,
+                        workdir,
+                        login,
+                        on_progress,
+                        source_language,
+                    )
+                else:
+                    title, metadata = await asyncio.to_thread(
+                        self._blocking_download, source_url, workdir, login, on_progress
+                    )
+                    platform = None
+            except PlatformSubtitleError as exc:
+                # 平台字幕轨缺失/不可解析：直接失败并给出可执行提示，**不**回退
+                # 转写或翻译（用户勾选该模式的契约就是「只用平台字幕」）。
+                raise DownloaderError(f"平台字幕获取失败：{exc}") from exc
             except DownloaderError:
                 raise
             except Exception as exc:  # yt-dlp 内部异常归一化
@@ -579,7 +615,19 @@ class VideoDownloader:
             if source is None:
                 raise DownloaderError("下载结束但未在工作目录发现新增的视频文件")
             logger.info("下载完成: %s (title=%s)", source, title)
-            return DownloadOutcome(source_path=source, title=title, metadata=metadata)
+            if platform is None:
+                return DownloadOutcome(source_path=source, title=title, metadata=metadata)
+            return DownloadOutcome(
+                source_path=source,
+                title=title,
+                metadata=metadata,
+                platform_source_file=platform["source_file"],
+                platform_source_ext=platform["source_ext"],
+                platform_source_lang=platform["source_lang"],
+                platform_source_key=platform["source_key"],
+                platform_zh_file=platform["zh_file"],
+                platform_zh_ext=platform["zh_ext"],
+            )
 
         raise DownloaderError(_format_download_error(last_error)) from last_error
 
@@ -829,6 +877,131 @@ class VideoDownloader:
         title = info.get("title")
         title = str(title) if title else None
         return title, self._extract_metadata(info)
+
+    def _blocking_download_with_platform(
+        self,
+        source_url: str,
+        workdir: Path,
+        login: LoginSource | None,
+        on_progress: ProgressHook | None,
+        source_language: str = "auto",
+    ) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
+        """平台字幕模式：下载视频 **并且** 抓取原文轨 + zh-Hans 自动翻译轨。
+
+        与 :meth:`_blocking_download` 复用同一套 yt-dlp 参数装配；视频下载与
+        元数据提取结束后，用同一个 ``YoutubeDL`` 实例把两条轨的 json3/vtt 文件
+        写到 workdir（``platform_source.<ext>`` / ``platform_zh.<ext>``），并把
+        选轨结果返回给调用方。原文轨/中文轨至少缺一条时抛
+        :class:`PlatformSubtitleError`（经 :meth:`download` 归一为
+        ``DownloaderError``，前端任务直接失败，可取消勾选后重试）。
+        """
+        try:
+            from yt_dlp import YoutubeDL
+        except ImportError as exc:
+            raise DownloaderError(
+                "未安装 yt_dlp，请先执行 pip install -r backend/requirements.txt"
+            ) from exc
+
+        finished_emitted = False
+
+        def hook(data: dict) -> None:
+            nonlocal finished_emitted
+            if on_progress is None:
+                return
+            status = data.get("status")
+            if status == "finished":
+                if finished_emitted:
+                    return
+                finished_emitted = True
+                on_progress(100.0, "流下载完成，等待合并/收尾")
+                return
+            if status != "downloading":
+                return
+            total = data.get("total_bytes") or data.get("total_bytes_estimate")
+            downloaded = data.get("downloaded_bytes") or 0
+            if total:
+                on_progress(min(99.0, downloaded / total * 100.0), "正在下载")
+            else:
+                on_progress(-1.0, "正在下载（总量未知）")
+
+        ydl_opts: dict[str, Any] = {
+            "format": _FORMAT_SELECTOR,
+            "outtmpl": str(workdir / "source.%(ext)s"),
+            "merge_output_format": "mp4",
+            "progress_hooks": [hook],
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "restrictfilenames": True,
+            "overwrites": True,
+        }
+        if login is not None:
+            if login.kind == "file":
+                assert login.file_path is not None
+                ydl_opts["cookiefile"] = str(login.file_path)
+            else:
+                ydl_opts["cookiesfrombrowser"] = (
+                    login.browser,
+                    login.profile,
+                    login.keyring,
+                    login.container,
+                )
+        ydl_opts.update(_ejs_ydl_options())
+
+        with YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(source_url, download=True)
+            if not isinstance(info, dict):
+                raise DownloaderError("平台字幕获取失败：yt-dlp 未返回视频信息")
+            tracks = select_tracks(info, source_language)
+            source_file = workdir / f"platform_source.{tracks.source_ext}"
+            zh_file = workdir / f"platform_zh.{tracks.zh_ext}"
+            self._write_track(ydl, tracks.source_entry, source_file, info)
+            self._write_track(ydl, tracks.zh_entry, zh_file, info)
+        title = info.get("title")
+        title = str(title) if title else None
+        platform = {
+            "source_file": source_file,
+            "source_ext": tracks.source_ext,
+            "source_lang": tracks.source_lower,
+            "source_key": tracks.source_key,
+            "zh_file": zh_file,
+            "zh_ext": tracks.zh_ext,
+        }
+        return title, self._extract_metadata(info), platform
+
+    @staticmethod
+    def _write_track(
+        ydl: Any, entry: dict[str, Any], target: Path, info: dict[str, Any]
+    ) -> None:
+        """把一条字幕轨 entry 落到 target：优先 data（内联），否则按 url 下载。"""
+        data = entry.get("data")
+        if isinstance(data, str) and data:
+            target.write_text(data, encoding="utf-8")
+            return
+        url = entry.get("url")
+        if not url:
+            raise PlatformSubtitleError("平台字幕轨条目既无内联数据也无下载地址")
+        # YoutubeDL.urlopen 走同一套 cookie/UA/代理配置，YouTube 自动字幕轨需要。
+        # urlopen 期望 yt-dlp 的 Request 对象（字符串在部分版本会直接 TypeError）。
+        request: Any = url
+        try:
+            from yt_dlp.utils import sanitized_Request
+
+            request = sanitized_Request(url, headers=_SUBTITLE_TRACK_HEADERS)
+        except Exception:  # noqa: BLE001 - 退化为裸 URL（旧版本/桩实现可能接受）
+            request = url
+        if callable(getattr(ydl, "urlopen", None)):
+            response = ydl.urlopen(request)
+            try:
+                payload = response.read()
+            finally:
+                close = getattr(response, "close", None)
+                if callable(close):
+                    close()
+            target.write_bytes(payload if isinstance(payload, bytes) else str(payload).encode("utf-8"))
+            return
+        # 兜底（极老的桩/无 urlopen）：交给 yt-dlp 的下载接口不现实，直接失败。
+        raise PlatformSubtitleError("当前 yt-dlp 实例不支持 urlopen，无法下载平台字幕轨")
 
     @staticmethod
     def _extract_metadata(info: dict) -> dict[str, Any]:
