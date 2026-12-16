@@ -171,8 +171,8 @@ class Database:
                 "ALTER TABLE tasks ADD COLUMN demucs_enabled INTEGER NOT NULL DEFAULT 0",
             "pause_for_trim":
                 "ALTER TABLE tasks ADD COLUMN pause_for_trim INTEGER NOT NULL DEFAULT 1",
-            # v3.6 平台字幕模式：直接抓 YouTube 自动字幕轨（原文+zh-Hans），
-            # 跳过转写与翻译。默认 0，旧任务行为零变化。
+            # v3.6 平台字幕模式（v3.8 起为平台原文轨模式）：只抓 YouTube 原文轨，
+            # 跳过转写后进入大模型精翻。默认 0，旧任务行为零变化。
             "use_platform_subtitles":
                 "ALTER TABLE tasks ADD COLUMN use_platform_subtitles INTEGER NOT NULL DEFAULT 0",
             "glossary":

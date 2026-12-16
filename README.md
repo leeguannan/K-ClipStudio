@@ -137,18 +137,22 @@ pnpm dev
   `trim_plan.json` 的 `applied` 标记保证重试时**不会重复裁剪**。
 - **失败即真失败**：任一阶段异常都会把任务置 `FAILED` 并保留 `current_stage`，
   绝不伪造产物、绝不自动跳过。可用「重试」从失败阶段断点续跑。
-- **平台字幕模式（v3.6，`use_platform_subtitles=true`）**：新建任务时勾选「平台字幕」，
-  `DOWNLOADING` 阶段在下载视频的同时抓取 YouTube **自动字幕后台轨**——原文轨
-  （`<语种>-orig`，如 `ko-orig` / `ja-orig`）与简体中文自动翻译轨（`zh-Hans`），
-  解析后直接落库 `subtitles`（原文写 `ko`，中文写 `zh`），随后 `TRANSCRIBING`、
-  `TRANSLATING` 两阶段**整体跳过**（不跑 ASR、不调翻译模型，不提取 16kHz 音频），
-  直接进入 `AWAITING_REVIEW` 交人工校对；`RENDERING` 及之后与普通模式完全一致。
+- **平台原文轨模式（v3.6 起为平台字幕，v3.8 升级为平台原文轨；`use_platform_subtitles=true`）**：
+  新建任务时勾选「平台原文轨」，`DOWNLOADING` 阶段在下载视频的同时抓取 YouTube
+  **原文轨**（人工原文字幕 `subtitles` 优先于自动字幕 `automatic_captions`，按原片语种
+  查找 `<语种>` / `<语种>-orig`，如 `ko` / `ko-orig` / `ja` / `ja-orig`；不再要求存在
+  `zh-Hans` 中文轨）。解析后只把原文落库 `subtitles`（`ko` = 原文，`zh` 留空），
+  随后 `AUDIO_PROCESSING` 只做剪裁与代理片重建（不提取 16kHz 音频）、`TRANSCRIBING`
+  跳过（不跑 ASR），`TRANSLATING` **正常进入百炼大模型精翻**（看图识别默认开启，
+  可用 `KCLIP_PLATFORM_SUBS_VISION=0` 关闭抽帧）补齐 `zh` 并生成发布文案，再进入
+  `AWAITING_REVIEW` 交人工校对；`RENDERING` 及之后与普通模式完全一致。
   选轨规则：json3 优先，vtt/srt 兜底；json3 的滚动重叠按「下一条 start」封顶，
-  <0.7s 的碎条并入邻条，`>>` 说话人标记清洗；中文按起点最近匹配（容差 0.35s），
-  匹配不到时保留原文、`zh` 留空由人工补齐。原文轨或 `zh-Hans` 轨缺失时**直接失败**
-  并给出可执行提示（不回退转写/翻译）；仅与 `creation_mode=subtitle` 兼容，与
-  `narration` 同时勾选会被后端 422 拒绝。剪裁（`trim_plan`）后字幕会按保留区间
-  自动平移重映射（`subtitles_remapped` 幂等标记，只做一次）。
+  <0.7s 的碎条并入邻条，`>>` 说话人标记清洗；VTT 内嵌标签（`<c>`、`<00:00:01.000>`）
+  先剥离再反转义，字面量内容如 `&lt;音乐&gt;` 保留。找不到任何原文轨时**直接失败**
+  并给出可执行提示（不回退转写/翻译）；`subtitle` 与 `narration` 两种制作模式均可勾选。
+  `KCLIP_PLATFORM_SUBS_VISION=0` 时精翻阶段不传视频路径（纯文本翻译）、不抽帧。
+  剪裁（`trim_plan`）后字幕会按保留区间自动平移重映射（`subtitles_remapped` 幂等标记，只做一次）。
+  断点续跑时发布文案从本任务 workdir 的 `show_brief.txt` 读取，不依赖单例 translator 内存。
 
 ### 清理：清缓存 vs 删任务
 
@@ -352,7 +356,7 @@ cd frontend && pnpm run build
 # 后端冒烟（全部走临时目录，不污染 data/）
 cd backend
 .venv/bin/python smoke_m5.py        # 五端点 + capabilities + 发布文案路由 + v3.3 旧库自动补列
-.venv/bin/python smoke_platform_subs.py # 平台字幕：选轨/解析/对齐/剪裁重映射/下载器抓轨/流水线跳过转写翻译/API 契约（离线）
+.venv/bin/python smoke_platform_subs.py # 平台原文轨：选原文轨/解析/仅存原文/剪裁重映射/下载器只抓原文轨/流水线跳过转写并进大模型精翻/API 契约（离线）
 .venv/bin/python smoke_pipeline.py  # 八阶段状态机 + 成片渲染 + 剪裁闭环 + 日语场景
 .venv/bin/python smoke_translator.py # 百炼看图精翻 + 发布文案离线自检（Mock 端点，不发网络请求）
 .venv/bin/python smoke_asr.py       # whisper 后处理纯函数（幻觉过滤 / 弹性断句 / 日语拼接）
@@ -388,9 +392,10 @@ cd backend
   TTS 音频时长一律走 `backend/app/workers/wav_probe.py`（按文件实际字节数计算，
   并可就地修正占位头），禁止在别处再用 `wave.getnframes()` 读时长。
 - 关键帧临时目录 `workdir/_keyframes` 在翻译结束（或异常）后必定清理，不残留磁盘。
-- **平台字幕模式只对带自动字幕（ASR）的视频有效**：YouTube 仅对这类视频提供
-  `zh-Hans` 自动翻译轨；没有自动字幕、或未开启自动翻译的视频会命中「平台字幕轨缺失」
-  并失败，此时请取消勾选改用转写+精译。平台轨的原文轨与 `zh-Hans` 轨在个别视频上
-  条目数可能不一致，以原文轨为时间轴主轴、中文按起点最近匹配，缺失处留空待人工校对。
+- **平台原文轨模式只对带原文轨的视频有效**：YouTube 需提供对应语种的原文轨
+  （人工字幕或自动字幕 `automatic_captions` 中的 `<语种>-orig`，如 `ko-orig` / `ja-orig`），
+  不再要求 `zh-Hans` 自动翻译轨；找不到原文轨时命中「平台字幕轨缺失」并失败，
+  此时请取消勾选改用转写+精译，或确认原片语种设置是否正确。平台原文轨的条目切分
+  以平台轨自身时间轴为准，中文一律由百炼大模型精翻补齐，不再做原文-中文轨对齐。
 - `yarn/pnpm install` 之外的产物（`node_modules/`、`dist/`、`data/`）不入库。
 - `.env` 含真实密钥，**已在 `.gitignore` 中**，切勿手动 `git add`。

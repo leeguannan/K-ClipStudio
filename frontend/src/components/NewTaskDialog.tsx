@@ -54,8 +54,8 @@ const emptyForm = (demucsDefault = false) => ({
   sourceLanguage: "ko" as SourceLanguage,
   // 制作模式：字幕精翻（默认）/ AI 解说混剪。
   creationMode: "subtitle" as CreationMode,
-  // 平台字幕：直接使用 YouTube 自动字幕轨（原文 + zh-Hans），跳过转写与翻译。
-  // 默认关闭，保持旧行为；仅与字幕精翻模式兼容（切到 narrator 时自动关闭）。
+  // 平台原文轨：直接拉 YouTube 原文字幕，跳过转写，交由百炼大模型精翻。
+  // 默认关闭，保持旧行为；subtitle 与 narration 两种制作模式均可用。
   usePlatformSubtitles: false,
   // 解说音色：百炼 qwen3-tts-flash 预置音色。
   ttsVoice: "Vivian",
@@ -133,8 +133,7 @@ export function NewTaskDialog({
 
   const patch = (next: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...next }));
 
-  const platformSubActive =
-    form.creationMode === "subtitle" && form.usePlatformSubtitles;
+  const platformSubActive = form.usePlatformSubtitles;
 
   const addGlossaryRow = () =>
     setForm((prev) => ({
@@ -221,13 +220,17 @@ export function NewTaskDialog({
         output_preset: form.outputPreset,
         source_language: form.sourceLanguage,
         creation_mode: form.creationMode,
-        // 平台字幕只与字幕精翻模式兼容：解说混剪下强制关掉，避免 422。
-        use_platform_subtitles:
-          form.creationMode === "subtitle" ? form.usePlatformSubtitles : false,
+        // subtitle 与 narration 两种制作模式均支持平台原文轨。
+        use_platform_subtitles: form.usePlatformSubtitles,
         tts_voice: form.ttsVoice,
         auto_pipeline: form.autoPipeline,
         // capabilities 未取回时省略该字段，交由服务端默认值决定。
-        demucs_enabled: demucsDefault === null ? undefined : form.demucsEnabled,
+        // 平台原文模式不跑语音转写，勾选时显式传 false，人声分离不会生效。
+        demucs_enabled: form.usePlatformSubtitles
+          ? false
+          : demucsDefault === null
+            ? undefined
+            : form.demucsEnabled,
         glossary,
         // 全自动流水线开启时剪裁节点无意义，显式置 false 交给后端跳过。
         pause_for_trim: form.autoPipeline ? false : form.pauseForTrim,
@@ -352,14 +355,7 @@ export function NewTaskDialog({
                     <button
                       key={option.value}
                       type="button"
-                      onClick={() =>
-                        patch({
-                          creationMode: option.value,
-                          // AI 解说混剪必须走转写+精译，切过去时顺手取消平台字幕。
-                          usePlatformSubtitles:
-                            option.value === "subtitle" ? form.usePlatformSubtitles : false,
-                        })
-                      }
+                      onClick={() => patch({ creationMode: option.value })}
                       className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
                         form.creationMode === option.value
                           ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
@@ -377,27 +373,25 @@ export function NewTaskDialog({
                 </p>
               </div>
 
-              {form.creationMode === "subtitle" ? (
-                <label
-                  className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900/70 px-3 py-2"
-                  title="直接下载 YouTube 自动字幕轨（原文轨 + zh-Hans 自动翻译轨），跳过转写与云端精译；仅对带自动字幕的视频有效。"
-                >
-                  <span className="text-xs text-zinc-300">
-                    平台字幕
-                    <span className="ml-1.5 text-[10px] text-zinc-500">
-                      use_platform_subtitles（直接用 YouTube 自动字幕，跳过转写+翻译）
-                    </span>
+              <label
+                className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900/70 px-3 py-2"
+                title="直接拉取 YouTube 原文轨（人工原文字幕优先，不要求中文轨），跳过音频提取与语音转写，随后交由百炼大模型精翻。"
+              >
+                <span className="text-xs text-zinc-300">
+                  平台原文轨
+                  <span className="ml-1.5 text-[10px] text-zinc-500">
+                    use_platform_subtitles（直接拉 YouTube 原文字幕，跳过转写，交由百炼大模型精翻）
                   </span>
-                  <input
-                    type="checkbox"
-                    checked={form.usePlatformSubtitles}
-                    onChange={(event) =>
-                      patch({ usePlatformSubtitles: event.target.checked })
-                    }
-                    className="h-4 w-4 accent-[#ffd400]"
-                  />
-                </label>
-              ) : null}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={form.usePlatformSubtitles}
+                  onChange={(event) =>
+                    patch({ usePlatformSubtitles: event.target.checked })
+                  }
+                  className="h-4 w-4 accent-[#ffd400]"
+                />
+              </label>
 
               {form.creationMode === "narration" ? (
                 <div>
@@ -479,7 +473,7 @@ export function NewTaskDialog({
               </label>
               {platformSubActive ? (
                 <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
-                  平台字幕模式不跑语音转写，人声分离不会生效。
+                  平台原文模式不跑语音转写，人声分离不会生效。
                 </p>
               ) : null}
               <label
@@ -511,28 +505,18 @@ export function NewTaskDialog({
             </div>
           </div>
 
-          <div className={platformSubActive ? "opacity-60" : ""}>
+          <div>
             <div className="mb-1 flex items-center justify-between">
               <span className="studio-label mb-0">专有名词表 glossary（原片词汇 → 中文译名）</span>
               <button
                 type="button"
                 onClick={addGlossaryRow}
-                disabled={platformSubActive}
-                className={`inline-flex items-center gap-1 text-xs transition ${
-                  platformSubActive
-                    ? "cursor-not-allowed text-zinc-600"
-                    : "text-brand-300 hover:text-brand-200"
-                }`}
+                className="inline-flex items-center gap-1 text-xs text-brand-300 transition hover:text-brand-200"
               >
                 <Plus className="h-3.5 w-3.5" />
                 添加条目
               </button>
             </div>
-            {platformSubActive ? (
-              <p className="mb-1 rounded-lg border border-dashed border-zinc-800 px-3 py-2 text-[10px] leading-relaxed text-zinc-600">
-                平台字幕模式直接使用 YouTube 字幕轨，不走云端翻译，专有名词表不会生效。
-              </p>
-            ) : null}
             {form.glossary.length === 0 ? (
               <p className="rounded-lg border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-600">
                 可选。用于修正翻译阶段的专有名词，例如{" "}
@@ -545,7 +529,6 @@ export function NewTaskDialog({
                     <input
                       value={row.key}
                       onChange={(event) => updateGlossaryRow(row.id, "key", event.target.value)}
-                      disabled={platformSubActive}
                       placeholder="原片词汇"
                       className="studio-input flex-1 font-mono text-xs"
                     />
@@ -553,14 +536,12 @@ export function NewTaskDialog({
                     <input
                       value={row.value}
                       onChange={(event) => updateGlossaryRow(row.id, "value", event.target.value)}
-                      disabled={platformSubActive}
                       placeholder="中文译名"
                       className="studio-input flex-1 text-xs"
                     />
                     <button
                       type="button"
                       onClick={() => removeGlossaryRow(row.id)}
-                      disabled={platformSubActive}
                       className="rounded p-1.5 text-zinc-600 transition hover:bg-rose-950/60 hover:text-rose-300"
                       aria-label="删除条目"
                     >

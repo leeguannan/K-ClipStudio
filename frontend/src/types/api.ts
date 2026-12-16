@@ -169,8 +169,9 @@ export interface TaskCreate {
   /** 制作模式：subtitle 字幕精翻 / narration AI 解说混剪 */
   creation_mode?: CreationMode;
   /**
-   * 平台字幕模式：直接使用 YouTube 自动字幕轨（原文轨 + zh-Hans 自动翻译轨），
-   * 跳过语音转写与云端精译；仅 subtitle 模式可用（与 narration 互斥）。
+   * 平台原文轨模式：仅抓取 YouTube 原文轨（人工原文字幕优先，不要求 zh-Hans 中文轨），
+   * 跳过音频提取与语音转写，随后正常进入百炼大模型精翻（TRANSLATING）；
+   * subtitle 与 narration 两种制作模式均可用。
    */
   use_platform_subtitles?: boolean;
   /** 百炼 qwen3-tts-flash 解说音色 */
@@ -235,7 +236,7 @@ export interface TaskResponse {
   source_language?: SourceLanguage;
   /** 制作模式：subtitle 字幕精翻 / narration AI 解说混剪 */
   creation_mode?: CreationMode;
-  /** 平台字幕模式：字幕来自 YouTube 自动字幕轨（原文 + zh-Hans），跳过转写与翻译 */
+  /** 平台原文轨模式：原文来自 YouTube 原文轨，跳过转写，中文由百炼大模型精翻 */
   use_platform_subtitles?: boolean;
   /** 百炼 qwen3-tts-flash 解说音色 */
   tts_voice?: string;

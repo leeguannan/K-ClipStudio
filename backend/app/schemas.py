@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 def _utcnow() -> datetime:
@@ -351,28 +351,15 @@ class TaskCreate(BaseModel):
     use_platform_subtitles: bool = Field(
         default=False,
         description=(
-            "平台字幕模式：直接下载 YouTube 自动字幕轨（原文 + zh-Hans 自动翻译），"
-            "跳过语音转写与云端精译，仅保留人工校对。仅 subtitle 模式可用"
+            "平台原文轨模式：仅抓取 YouTube 原文轨（人工原文字幕优先于自动字幕，"
+            "不要求 zh-Hans 中文轨），跳过音频提取与语音转写，随后正常进入百炼大模型"
+            "精翻（TRANSLATING），并支持看图识别（KCLIP_PLATFORM_SUBS_VISION）。"
+            "subtitle 与 narration 两种制作模式均可用"
         ),
     )
     tts_voice: str = Field(
         default="Vivian", description="百炼 qwen3-tts-flash 解说音色"
     )
-
-    @model_validator(mode="after")
-    def _platform_subtitles_mode(self) -> "TaskCreate":
-        """平台字幕（自动字幕轨）只与「字幕精翻」模式兼容。
-
-        narration（AI 解说混剪）必须走语音转写 + 看图精译，勾选平台字幕会被
-        静默忽略或产生难以解释的半成品，因此在入口直接拒绝（422）。
-        """
-        if self.use_platform_subtitles and self.creation_mode == "narration":
-            raise ValueError(
-                "平台字幕模式不能与 AI 解说混剪（creation_mode=narration）同时使用，"
-                "请取消勾选「使用平台字幕」或改用字幕精翻模式"
-            )
-        return self
-
 
 class TaskResponse(BaseModel):
     """任务的完整对外状态。

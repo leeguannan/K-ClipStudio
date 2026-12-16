@@ -41,15 +41,14 @@ from typing import Any, Callable, Literal
 
 logger = logging.getLogger(__name__)
 
-from .platform_subs import PlatformSubtitleError, select_tracks
+from .platform_subs import PlatformSubtitleError, select_source_track
 
 # 进度回调：percent 为 0-100，message 为人类可读的阶段说明。
 # 刻意定义为同步签名——yt-dlp 的 progress_hook 运行在工作线程，回调内部需自行
 # 用 loop.call_soon_threadsafe 把事件投回事件循环（见 orchestrator 的桥接）。
 ProgressHook = Callable[[float, str], None]
 
-# 平台字幕轨抓取：两条轨之间的请求间隔（防限流）；429/临时网络异常退避重试。
-_TRACK_FETCH_INTERVAL_SECONDS = 0.35
+# 平台字幕轨抓取：v3.8 只拉 1 条原文轨，不再需要轨间等待；429/临时网络异常退避重试。
 _TRACK_RETRY_MAX = 2
 _TRACK_RETRY_BACKOFF = (0.5, 1.0)
 
@@ -530,7 +529,8 @@ class DownloadOutcome:
     title: str | None
     metadata: dict[str, Any] = field(default_factory=dict)
     # 平台字幕模式（use_platform_subtitles=True）的产物；默认模式下均为 None/空。
-    # platform_source_file / platform_zh_file 是下载到 workdir 的原文轨与中文轨文件。
+    # platform_source_file 是下载到 workdir 的原文轨文件；v3.8 起不再拉取中文轨，
+    # platform_zh_file / platform_zh_ext 仅保留作向前兼容（恒为 None）。
     platform_source_file: Path | None = None
     platform_source_ext: str | None = None
     platform_source_lang: str | None = None
@@ -638,8 +638,8 @@ class VideoDownloader:
                 platform_source_ext=platform["source_ext"],
                 platform_source_lang=platform["source_lang"],
                 platform_source_key=platform["source_key"],
-                platform_zh_file=platform["zh_file"],
-                platform_zh_ext=platform["zh_ext"],
+                platform_zh_file=None,
+                platform_zh_ext=None,
             )
 
         raise DownloaderError(_format_download_error(last_error)) from last_error
@@ -899,14 +899,14 @@ class VideoDownloader:
         on_progress: ProgressHook | None,
         source_language: str = "auto",
     ) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
-        """平台字幕模式：下载视频 **并且** 抓取原文轨 + zh-Hans 自动翻译轨。
+        """平台字幕模式（v3.8）：下载视频 **并且** 只抓取 1 条原文轨。
 
-        与 :meth:`_blocking_download` 复用同一套 yt-dlp 参数装配；视频下载与
-        元数据提取结束后，用同一个 ``YoutubeDL`` 实例把两条轨的 json3/vtt 文件
-        写到 workdir（``platform_source.<ext>`` / ``platform_zh.<ext>``），并把
-        选轨结果返回给调用方。原文轨/中文轨至少缺一条时抛
-        :class:`PlatformSubtitleError`（经 :meth:`download` 归一为
-        ``DownloaderError``，前端任务直接失败，可取消勾选后重试）。
+        与 :meth:`_blocking_download` 复用同一套 yt-dlp 参数装配：先
+        ``extract_info(download=False)`` → :func:`select_source_track` 选原文轨
+        （人工字幕优先）→ 仅把这一条轨写到 ``platform_source.<ext>`` → 校验非空
+        → ``process_ie_result(download=True)`` 下载视频。不拉取 zh-Hans 轨（原文
+        将由百炼大模型精翻）。找不到原文轨时抛 :class:`PlatformSubtitleError`
+        （经 :meth:`download` 归一为 ``DownloaderError``，前端任务直接失败）。
         """
         try:
             from yt_dlp import YoutubeDL
@@ -962,21 +962,16 @@ class VideoDownloader:
         ydl_opts.update(_ejs_ydl_options())
 
         with YoutubeDL(ydl_opts) as ydl:
-            # Fail-Fast：先只取元数据，选到并校验好两条字幕轨后再下载视频。
+            # Fail-Fast（v3.8）：先只取元数据，只选并校验好 1 条原文轨后即下载视频。
+            # 不再拉取 zh-Hans 轨，省去第二次请求与轨间等待，降低 429 概率。
             info = ydl.extract_info(source_url, download=False)
             if not isinstance(info, dict):
                 raise DownloaderError("平台字幕获取失败：yt-dlp 未返回视频信息")
-            tracks = select_tracks(info, source_language)
+            tracks = select_source_track(info, source_language)
             source_file = workdir / f"platform_source.{tracks.source_ext}"
-            zh_file = workdir / f"platform_zh.{tracks.zh_ext}"
             self._write_track(ydl, tracks.source_entry, source_file, info)
-            # 两条轨请求之间留出间隔，避免字幕轨限流（YouTube 高频拉轨会 429）。
-            if _TRACK_FETCH_INTERVAL_SECONDS > 0:
-                time.sleep(_TRACK_FETCH_INTERVAL_SECONDS)
-            self._write_track(ydl, tracks.zh_entry, zh_file, info)
             self._validate_track_file(source_file)
-            self._validate_track_file(zh_file)
-            # 两条轨都落盘且非空后，才真正下载视频。
+            # 原文轨落盘且非空后，才真正下载视频。
             result = ydl.process_ie_result(info, download=True)
             if isinstance(result, dict):
                 info = result
@@ -987,8 +982,6 @@ class VideoDownloader:
             "source_ext": tracks.source_ext,
             "source_lang": tracks.source_lower,
             "source_key": tracks.source_key,
-            "zh_file": zh_file,
-            "zh_ext": tracks.zh_ext,
         }
         return title, self._extract_metadata(info), platform
 

@@ -1,9 +1,13 @@
 """YouTube 平台字幕轨：轨道选择、json3 / VTT / SRT 解析与原文-中文对齐。
 
-「平台字幕」模式在下载阶段直接抓取视频的**自动字幕后台轨**：原文轨（如
-``ko-orig`` / ``ja-orig``）与简体中文轨（``zh-Hans``，YouTube 自动翻译），
-解析后直接写进 ``TaskResponse.subtitles``，从而跳过语音转写（ASR）与云端
-看图精翻（TRANSLATING）。人工只需在 AWAITING_REVIEW 校对，再把字幕烧进成片。
+v3.8 起「平台字幕」模式只抓取视频的**原文轨**（人工字幕 ``subtitles`` 优先于
+自动字幕 ``automatic_captions``），不要求视频存在 ``zh-Hans`` 轨：解析后只把
+原文写进 ``TaskResponse.subtitles`` 的 ``ko`` 字段（``zh`` 留空），跳过音频提取
+与语音转写（ASR），随后照常进入百炼大模型精翻（TRANSLATING）。
+
+历史导入仍保留 ``select_tracks`` / ``build_subtitles``（原文轨 + zh-Hans 轨
+对齐）的签名与实现，但主链路已改调 ``select_source_track`` 与
+``build_source_subtitles_from_file``。
 
 频道实测结论（yt_dlp 2026.12.06，MBC 新闻 6gJWWz-0Lb4，language=ko）：
 - 原文轨与 zh-Hans 轨逐条起止时间完全一致（可逐条配对）；
@@ -70,6 +74,17 @@ class TrackChoice:
     zh_ext: str
 
 
+@dataclass(frozen=True)
+class SourceTrackChoice:
+    """v3.8 单轨选轨结果：只含原文轨（不再带中文轨）。"""
+
+    source_key: str
+    source_entry: dict[str, Any]
+    source_ext: str
+    source_lower: str
+    is_manual: bool
+
+
 @dataclass
 class Cue:
     """一条解析后的平台字幕（原文或译文单语）。"""
@@ -131,6 +146,16 @@ def _find_entry(
             picked = _pick_entry(subs[key])
             if picked is not None:
                 return picked
+    return None
+
+
+def _find_source_entry(
+    info: dict[str, Any], key: str, bucket: str
+) -> tuple[str, dict[str, Any]] | None:
+    """只在指定 bucket（人工 ``subtitles`` 或自动 ``automatic_captions``）里找 key。"""
+    subs = info.get(bucket)
+    if isinstance(subs, dict) and key in subs:
+        return _pick_entry(subs[key])
     return None
 
 
@@ -246,6 +271,50 @@ def select_tracks(info: dict[str, Any], source_language: str = "auto") -> TrackC
     )
 
 
+def select_source_track(
+    info: dict[str, Any], source_language: str = "auto"
+) -> SourceTrackChoice:
+    """v3.8：只选原文轨，不再要求视频存在 ``zh-Hans`` 轨。
+
+    优先级：人工字幕 ``subtitles`` 优先于自动字幕 ``automatic_captions``
+    （人工原文字幕无语音误听）；同一 bucket 内语言键匹配逻辑沿用
+    :func:`_source_language_candidates`（支持 ``<lang>-orig``、``<lang>``、
+    ``<lang>-*`` 地区变体如 ``ko-KR`` / ``ja-JP``，``source_lower`` 归一化为
+    短语言码如 ``ko`` / ``ja``）。找不到时抛带可选轨与可执行建议的
+    :class:`PlatformSubtitleError`。
+    """
+    if not isinstance(info, dict) or not info:
+        raise PlatformSubtitleError("平台字幕轨缺失：yt-dlp 未返回视频信息")
+
+    candidates = _source_language_candidates(info, source_language)
+    # 人工原文字幕优先（整桶优先于一个自动轨键），避免语音误听混入原文。
+    for bucket in ("subtitles", "automatic_captions"):
+        for key in candidates:
+            picked = _find_source_entry(info, key, bucket)
+            if picked is not None:
+                ext, entry = picked
+                if ext not in _FORMAT_PREFERENCE:
+                    raise PlatformSubtitleError(
+                        f"平台字幕轨格式不受支持（原文轨 {key} 为 {ext}）；"
+                        "仅支持 json3 / vtt / srt"
+                    )
+                lower = key[: -len("-orig")] if key.endswith("-orig") else key
+                lower = lower.split("-")[0].lower()
+                return SourceTrackChoice(
+                    source_key=key,
+                    source_entry=entry,
+                    source_ext=ext,
+                    source_lower=lower,
+                    is_manual=(bucket == "subtitles"),
+                )
+    raise PlatformSubtitleError(
+        "平台字幕轨缺失：未找到原文轨"
+        f"（按 source_language={source_language!r} 查找）。"
+        f"{_available_summary(info)}。"
+        "请确认原片语种设置是否正确，或取消勾选「平台字幕」改用语音转写。"
+    )
+
+
 def clean_text(text: str) -> str:
     """清洗一条平台字幕文本：换行/连续空白折叠为单空格，去掉 ``>>`` 前缀。"""
     value = str(text or "").replace("\u00a0", " ")
@@ -343,14 +412,15 @@ def parse_vtt_like(text: str) -> list[Cue]:
             end = _parse_time_token(match.group("end"))
         except PlatformSubtitleError:
             continue
-        # 时间行之后的都是文本（可能跨多行）：先 html.unescape 还原 &gt;&gt;、
-        # &amp; 等实体，再剥标签、清洗；滚屏块若首行与上一块尾行相同，只保留
-        # 新增行，避免同一句被重复上屏。
+        # 时间行之后的都是文本（可能跨多行）：先剥 VTT 样式/时间标签，再
+        # html.unescape 还原 &gt;&gt;、&amp; 等实体，最后清洗。顺序不能反，
+        # 否则正文里字面量 &lt;音乐&gt; 会被当成标签删掉（v3.6.1 P2 遗留）。
+        # 滚屏块若首行与上一块尾行相同，只保留新增行，避免同一句被重复上屏。
         tail_lines = lines[timing_index + 1 :] if timing_index + 1 < len(lines) else []
         rows: list[str] = []
         for line in tail_lines:
-            unescaped = html.unescape(line)
-            rows.append(clean_text(_TAG_RE.sub("", unescaped)))
+            stripped = _TAG_RE.sub("", line)
+            rows.append(clean_text(html.unescape(stripped)))
         raw_tail = rows[-1] if rows else ""
         if rows and rows[0] and rows[0] == prev_tail:
             rows = rows[1:]
@@ -624,6 +694,44 @@ def build_subtitles_from_files(
     zh_cues = parse_track_file(Path(zh_path))
     return build_subtitles(
         source_cues, zh_cues, source_language=source_language, duration=duration
+    )
+
+
+def build_source_subtitles(
+    source_cues: list[Cue],
+    *,
+    source_language: str = "auto",
+    duration: float | None = None,
+) -> list[SubtitleItem]:
+    """v3.8：只把原文轨整形成 SubtitleItem（``ko`` 填原文、``zh`` 留空）。
+
+    后续由百炼大模型精翻补齐 ``zh``。结果为空抛 :class:`PlatformSubtitleError`。
+    """
+    items_src = normalize_cues(source_cues, language=source_language, duration=duration)
+    if not items_src:
+        raise PlatformSubtitleError("平台字幕原文轨解析结果为空，无法继续")
+    return [
+        SubtitleItem(
+            id=index,
+            start=round(cue.start, _TIME_ROUND),
+            end=round(cue.end, _TIME_ROUND),
+            ko=cue.text,
+            zh="",
+        )
+        for index, cue in enumerate(items_src)
+    ]
+
+
+def build_source_subtitles_from_file(
+    source_path: Path,
+    *,
+    source_language: str = "auto",
+    duration: float | None = None,
+) -> list[SubtitleItem]:
+    """v3.8：读一条已下载的原文轨文件并整形成 SubtitleItem 列表。"""
+    source_cues = parse_track_file(Path(source_path))
+    return build_source_subtitles(
+        source_cues, source_language=source_language, duration=duration
     )
 
 

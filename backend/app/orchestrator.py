@@ -68,7 +68,7 @@ from .workers.ass_builder import build_ass_file
 from .workers.downloader import DownloadOutcome, MediaInfo, VideoDownloader
 from .workers.platform_subs import (
     PlatformSubtitleError,
-    build_subtitles_from_files,
+    build_source_subtitles_from_file,
     remap_subtitles_after_trim,
 )
 from .workers.narrator import NarrationAssembler, NarrationPlanner
@@ -552,8 +552,9 @@ class Orchestrator:
         )
         source = outcome.source_path
         media_info: MediaInfo = await self.downloader.probe(source)
-        # 平台字幕模式：下载阶段直接把原文轨 + zh-Hans 轨配对写进 subtitles，
-        # 后续 TRANSCRIBING / TRANSLATING 两阶段识别到字幕已就绪后原样跳过。
+        # 平台字幕模式（v3.8）：下载阶段把原文轨写成 subtitles（ko=原文, zh=""），
+        # 后续 AUDIO_PROCESSING / TRANSCRIBING 跳过音频提取与 ASR，但 TRANSLATING
+        # 照常进入百炼大模型精翻补齐 zh。
         platform_subtitles: list[SubtitleItem] | None = None
         if task.use_platform_subtitles:
             platform_subtitles = await self._collect_platform_subtitles(
@@ -608,16 +609,15 @@ class Orchestrator:
         outcome: DownloadOutcome,
         duration: float | None = None,
     ) -> list[SubtitleItem]:
-        """把下载阶段落盘的两条平台字幕轨解析、配对为可上屏的 SubtitleItem 列表。
+        """v3.8：把下载阶段落盘的单条平台原文轨解析为 SubtitleItem 列表。
 
-        原文轨作时间轴主轴，zh-Hans 轨按起点最近匹配（容差 0.35s）；
-        某条中文缺失时保留原文并留空 ``zh``，交给人工校对补齐。
+        只检查 ``platform_source_file``（不再要求中文轨）；原文写 ``ko``、
+        ``zh`` 留空，随后由 TRANSLATING 阶段的大模型精翻补齐。
         """
         source_file = outcome.platform_source_file
-        zh_file = outcome.platform_zh_file
-        if source_file is None or zh_file is None:
+        if source_file is None:
             raise TaskConflictError(
-                "平台字幕模式已开启，但下载器没有返回字幕轨文件（疑似下载器实现不匹配）"
+                "平台字幕模式已开启，但下载器没有返回原文轨文件（疑似下载器实现不匹配）"
             )
         if not duration:
             try:
@@ -627,9 +627,8 @@ class Orchestrator:
                 duration = None
         try:
             items = await asyncio.to_thread(
-                build_subtitles_from_files,
+                build_source_subtitles_from_file,
                 source_file,
-                zh_file,
                 source_language=outcome.platform_source_lang
                 or task.source_language
                 or "auto",
@@ -639,16 +638,13 @@ class Orchestrator:
             raise TaskConflictError(f"平台字幕解析失败：{exc}") from exc
         if not items:
             raise TaskConflictError("平台字幕原文轨解析结果为空，无法继续")
-        missing = sum(1 for item in items if not item.zh.strip())
         await self._publish(
             task_id, EventType.LOG,
-            f"已获取平台字幕：原文轨 {outcome.platform_source_key or outcome.platform_source_lang} "
-            f"+ 中文轨 zh-Hans，共 {len(items)} 条"
-            + (f"（其中 {missing} 条暂缺中文译文，请在人工校对时补齐）" if missing else ""),
+            f"已获取平台原文轨 {outcome.platform_source_key or outcome.platform_source_lang}，"
+            f"共 {len(items)} 条（将跳过转写，进入大模型精翻）",
             {
                 "stage": TaskStatus.DOWNLOADING.value,
                 "platform_subtitles": len(items),
-                "platform_subtitles_missing_zh": missing,
                 "platform_source_track": outcome.platform_source_key,
             },
         )
@@ -1192,34 +1188,6 @@ class Orchestrator:
         task = await self._require_task(task_id)
         workdir = self._workdir_of(task_id, task)
 
-        # 平台字幕模式：中文来自 YouTube zh-Hans 自动翻译轨，跳过云端看图精译
-        # （不再调用翻译模型；发布文案仍然自动生成，失败不阻断）。
-        if task.use_platform_subtitles:
-            if not task.subtitles:
-                raise TaskConflictError(
-                    "平台字幕模式缺少字幕数据：请重新下载或在新建任务时取消勾选平台字幕"
-                )
-            unchanged = sum(1 for item in task.subtitles if not item.zh.strip())
-            await self._publish(
-                task_id, EventType.LOG,
-                f"平台字幕模式：跳过云端翻译（中文轨已就绪，共 {len(task.subtitles)} 条）"
-                + (f"；其中 {unchanged} 条暂无中文译文，将在人工校对中补齐" if unchanged else ""),
-                {"stage": TaskStatus.TRANSLATING.value},
-            )
-            await self.db.update_task(task_id, progress=100.0)
-            await self._maybe_generate_publish_meta(
-                task_id=task_id,
-                task=task,
-                subtitles=task.subtitles,
-                workdir=workdir,
-                use_translator_context=False,
-            )
-            await self._publish_progress(
-                task_id, f"平台字幕就绪，共 {len(task.subtitles)} 条（待人工校对）",
-                {"progress": 100.0, "stage": TaskStatus.TRANSLATING.value},
-            )
-            return
-
         # 断点：翻译阶段已完成则跳过（重复翻译会白烧一次云端算力）。
         if TaskStatus.TRANSLATING in task.completed_stages:
             await self._publish(task_id, EventType.LOG, "翻译已完成，断点跳过翻译阶段")
@@ -1233,15 +1201,16 @@ class Orchestrator:
                     duration=float((task.media_info or {}).get("duration") or 0.0),
                 )
             # v3.4：老任务（v3.4 之前跑完翻译）没有发布文案，断点续跑时顺手补一次。
-            # 平台字幕任务从未走过云端翻译，单例 translator 里残留的是别的任务的剧情
-            # 简报，这里同样不能读取（否则串台），按空 show_brief 处理。
+            # 断点场景下进程级单例 translator.last_visual_context 可能是别的任务的
+            # 剧情简报（或进程重启后为空），这里不复用单例，改从本任务工作目录的
+            # show_brief.txt 读取（_maybe_generate_publish_meta 内处理），杜绝串台。
             if task.publish_meta is None and task.subtitles:
                 await self._maybe_generate_publish_meta(
                     task_id=task_id,
                     task=task,
                     subtitles=task.subtitles,
                     workdir=workdir,
-                    use_translator_context=not task.use_platform_subtitles,
+                    use_translator_context=False,
                 )
             return
         if not task.subtitles:
@@ -1253,6 +1222,11 @@ class Orchestrator:
         on_progress = self._stage_progress(task_id, TaskStatus.TRANSLATING)
         # 看图精翻的三件套输入：视频画面（代理片优先，体积小）、时长、元数据。
         video_path = self._pick_translation_video(task)
+        # v3.8：平台原文轨任务默认仍传 video_path（保留看图识别人名/花字能力）；
+        # 设 KCLIP_PLATFORM_SUBS_VISION=0 时传 None，让 Pass 1 走纯文本摘要，
+        # 实现极速纯文本精翻。
+        if task.use_platform_subtitles and not env_flag("KCLIP_PLATFORM_SUBS_VISION", True):
+            video_path = None
         duration = None
         if task.media_info:
             try:
@@ -1375,8 +1349,9 @@ class Orchestrator:
         渲染。用户随时可以在界面上点「生成发布文案」重来一次。
 
         ``use_translator_context=False`` 时**不读取** ``translator.last_visual_context``
-        （平台字幕模式跳过翻译，translator 单例里残留的是上一个任务的剧情简报，
-        读了就会串台），``show_brief`` 按空串处理、也不落盘。
+        （断点续跑时单例里残留的可能是别的任务的剧情简报，读了就会串台），
+        改从本任务 ``workdir/show_brief.txt`` 读取（``_load_show_brief``），
+        没有该文件时按空串处理、也不落盘。
         """
         if not subtitles:
             return
@@ -1386,6 +1361,9 @@ class Orchestrator:
             show_brief = str(context.get("show_brief") or "")
             # 顺手落盘：手动「重新生成」在进程重启后仍能用上整集剧情背景。
             self._save_show_brief(workdir, show_brief)
+        else:
+            # 断点/跨任务防护：只信本任务落盘过的简报，绝不读进程级单例。
+            show_brief = self._load_show_brief(workdir)
         try:
             publish_meta = await self.translator.generate_publish_meta(
                 subtitles,
