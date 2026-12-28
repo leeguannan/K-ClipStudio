@@ -108,6 +108,10 @@ _KEEP_ON_CACHE_CLEAR = "out_1080p.mp4"
 _ASR_INPUT_WAV = "asr_input.wav"
 _ASS_FILE = "subs.ass"
 _OUTPUT_FILE = _KEEP_ON_CACHE_CLEAR
+# 封面图（本地 FFmpeg 选帧 + drawtext 合成），与成片一起保留到缓存清理之后。
+_COVER_FILE = "cover.jpg"
+# 缓存清理时保留的文件名（成片 + 封面）。
+_KEEP_FILES = frozenset({_KEEP_ON_CACHE_CLEAR, _COVER_FILE})
 
 # AI 解说混剪模式的中间产物（全部落在任务 workdir 内，渲染结束必须清理）。
 _NARRATED_SOURCE = "narrated_source.mp4"
@@ -1451,27 +1455,53 @@ class Orchestrator:
                 output_path=output_path,
                 on_progress=on_progress,
             )
-            return
+        else:
+            ass_path = workdir / _ASS_FILE
+            build_ass_file(
+                task.subtitles, recipe.subtitle_style, recipe.output_preset, ass_path
+            )
+            await self.renderer.render(
+                source_path=source,
+                ass_path=ass_path,
+                output_path=output_path,
+                recipe=recipe,
+                duration=duration,
+                bgm_path=self._resolve_bgm_path(recipe, workdir),
+                on_progress=on_progress,
+            )
+            await self.db.update_task(
+                task_id, progress=100.0, output_path=str(output_path)
+            )
+            await self._publish_progress(
+                task_id, "渲染完成", {"progress": 100.0, "stage": TaskStatus.RENDERING.value},
+            )
 
-        ass_path = workdir / _ASS_FILE
-        build_ass_file(
-            task.subtitles, recipe.subtitle_style, recipe.output_preset, ass_path
-        )
-        await self.renderer.render(
-            source_path=source,
-            ass_path=ass_path,
-            output_path=output_path,
-            recipe=recipe,
-            duration=duration,
-            bgm_path=self._resolve_bgm_path(recipe, workdir),
-            on_progress=on_progress,
-        )
-        await self.db.update_task(
-            task_id, progress=100.0, output_path=str(output_path)
-        )
-        await self._publish_progress(
-            task_id, "渲染完成", {"progress": 100.0, "stage": TaskStatus.RENDERING.value},
-        )
+        # 封面：成片出来后再做，纯本地 FFmpeg 选帧合成，失败不影响成片交付。
+        await self._generate_cover(task_id, workdir, recipe)
+
+    async def _generate_cover(
+        self, task_id: str, workdir: Path, recipe: RemixRecipe
+    ) -> None:
+        """为成片生成封面图并登记路径。
+
+        全程本地工具（FFmpeg 选帧 + drawtext 叠字），不调用任何模型；
+        失败只告警，绝不把已渲染好的成片拖成失败任务。
+        """
+        video_path = workdir / _OUTPUT_FILE
+        if not video_path.is_file():
+            return
+        cover_path = workdir / _COVER_FILE
+        try:
+            await self.renderer.render_cover(
+                video_path=video_path,
+                output_path=cover_path,
+                recipe=recipe,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 封面失败不该影响成片
+            logger.warning("封面生成失败（不影响成片）: %s", exc)
+            return
+        await self.db.update_task(task_id, cover_path=str(cover_path))
+        logger.info("封面已生成: %s", cover_path)
 
     async def _render_narration(
         self,
@@ -1874,7 +1904,8 @@ class Orchestrator:
         removed: list[str] = []
         freed_bytes = 0
         for path in workdir.rglob("*"):
-            if not path.is_file() or path.name == _KEEP_ON_CACHE_CLEAR:
+            # 成片与封面图都要留下：成片是交付物，封面是成片的附属产物。
+            if not path.is_file() or path.name in _KEEP_FILES:
                 continue
             size = path.stat().st_size
             path.unlink()
@@ -1897,6 +1928,7 @@ class Orchestrator:
             "removed": removed,
             "freed_bytes": freed_bytes,
             "kept": _KEEP_ON_CACHE_CLEAR,
+            "kept_cover": _COVER_FILE,
         }
 
     # ---- 任务销毁 -------------------------------------------------------

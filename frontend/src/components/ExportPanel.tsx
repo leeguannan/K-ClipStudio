@@ -54,10 +54,13 @@ export function ExportPanel({
 }: ExportPanelProps) {
   /** 成片下载接口不可用时的降级标记。 */
   const [previewFailed, setPreviewFailed] = useState(false);
+  /** 封面图加载失败（文件已被清理）的降级标记。 */
+  const [coverFailed, setCoverFailed] = useState(false);
 
   // 切换任务时重置预览降级态。
   useEffect(() => {
     setPreviewFailed(false);
+    setCoverFailed(false);
   }, [task.id]);
 
   const completed = task.status === "COMPLETED";
@@ -201,6 +204,43 @@ export function ExportPanel({
             <p className="mt-2 text-xs text-zinc-500">
               外挂字幕与成片同源（已保存的字幕表），播放器里可直接切换显示。
             </p>
+          </div>
+
+          {/* ---- 3. 封面图（本地生成，不经任何模型） ---- */}
+          <div className="studio-panel mb-3 p-3">
+            <h3 className="mb-2 text-sm font-medium text-zinc-200">
+              封面图（成片自动选帧生成）
+            </h3>
+            {task.cover_path && !coverFailed ? (
+              <div className="flex flex-wrap items-start gap-4">
+                <img
+                  src={api.coverUrl(task.id)}
+                  alt="成片封面图"
+                  className="max-h-56 rounded-lg border border-zinc-800 bg-black object-contain"
+                  onError={() => setCoverFailed(true)}
+                />
+                <div className="flex min-w-0 flex-col gap-2">
+                  <a
+                    href={api.coverUrl(task.id)}
+                    download={`${safeFileName(task.title ?? task.id)}.jpg`}
+                    className="studio-btn w-fit"
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    下载封面 JPG
+                  </a>
+                  <p className="max-w-xs text-xs text-zinc-500">
+                    本机 FFmpeg 从成片里挑出最清晰的一帧，叠上配方标题合成；
+                    全程不调用任何模型。
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-zinc-500">
+                {task.cover_path
+                  ? "封面文件已被清理，重新渲染即可再生成。"
+                  : "该任务还没有封面图：渲染成片后会自动生成一张。"}
+              </p>
+            )}
           </div>
         </>
       ) : (

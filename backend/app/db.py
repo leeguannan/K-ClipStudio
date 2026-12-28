@@ -127,6 +127,7 @@ class Database:
                 source_path      TEXT,
                 proxy_path       TEXT,
                 output_path      TEXT,
+                cover_path       TEXT,
                 media_info       TEXT NOT NULL DEFAULT '{}',
                 subtitles        TEXT NOT NULL DEFAULT '[]',
                 recipe           TEXT,
@@ -196,6 +197,9 @@ class Database:
             # v3.4 新增发布文案（标题/简介/标签）。列可空：老任务补列后为 NULL，
             # 反序列化为 publish_meta=None，界面上点「生成发布文案」即可补齐。
             "publish_meta": "ALTER TABLE tasks ADD COLUMN publish_meta TEXT",
+            # v3.10 新增封面图路径：渲染成片后由本地 FFmpeg 选帧合成。
+            # 列可空：老任务补列后为 NULL，前端据此不显示封面。
+            "cover_path": "ALTER TABLE tasks ADD COLUMN cover_path TEXT",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -612,6 +616,9 @@ class Database:
             source_path=row["source_path"],
             proxy_path=row["proxy_path"],
             output_path=row["output_path"],
+            cover_path=(
+                row["cover_path"] if "cover_path" in row.keys() else None
+            ),
             media_info=json.loads(row["media_info"]),
             subtitles=subtitles,
             recipe=recipe,

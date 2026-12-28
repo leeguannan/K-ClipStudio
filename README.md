@@ -257,6 +257,25 @@ v3.4 起字幕不再可能顶出画面：**折行在前、缩字号在后**，�
 
 ---
 
+### 封面图（v3.10，纯本地生成，不调用任何模型）
+
+成片渲染完成后会自动配一张封面图，在「成片导出」面板里直接预览与下载：
+
+| 能力 | 行为 |
+| --- | --- |
+| 出图时机 | 渲染成片之后立刻生成，落在任务工作目录 `cover.jpg`（与成片一起保留，清理缓存时不删） |
+| 选帧 | 本机 FFmpeg 把成片降采样成一串灰度小图，用 numpy 算每帧的**清晰度**（拉普拉斯响应方差）、**亮度**与**位置**（片头片尾降权），综合评分取最高的那一帧 |
+| 合成 | 抽出的全分辨率帧叠一层底部暗色带 + 配方里的顶部标题（白字黑边、居中），字体与成片渲染共用同一套解析与转义 |
+| 交付 | 落库 `tasks.cover_path`；`GET /api/tasks/{id}/cover` 直接回 jpg（未生成时 404），前端面板可下载 |
+
+- **零模型调用**：选帧、抽帧、叠字全部是 FFmpeg + numpy + 系统字体，不发任何网络请求，
+  也就不会因为模型限流或超时让成片交付受阻。
+- **失败不拖累成片**：封面环节的任何异常只记一条告警，成片照常交付；面板在封面缺失时
+  显示「渲染完成后会自动生成」，不会报错。
+- 旧任务的 `cover_path` 为 `NULL`，面板不显示封面；重跑一次渲染即可补上。
+
+---
+
 ### 采集与登录态（YouTube 反爬应对）
 
 YouTube 对匿名或高频请求会返回 `Sign in to confirm you're not a bot`，这是**站点
@@ -403,6 +422,7 @@ cd backend
 .venv/bin/python smoke_sse_http.py   # 事件流 HTTP 契约：id 行 + Last-Event-ID 续传 + last_event_seq + 状态快照（真起 uvicorn）
 .venv/bin/python smoke_tiktok.py     # TikTok 平台轨：页面解析 / 语种归一 / 选流（短边）/ 下载管线 / 真实 yt-dlp callable 协议（离线）
 .venv/bin/python smoke_bgm.py        # BGM 曲库：清单解析 / 取曲备料 / 配方解析 / 真 FFmpeg 混音（人声不被压低 + 短曲循环铺满）
+.venv/bin/python smoke_cover.py      # 封面图：探针 / 清晰度选帧 / 抽帧 / 叠字合成 / 失败容错（真 FFmpeg + numpy，不发网络请求）
 .venv/bin/python scripts/verify_tiktok_real.py "<tiktok-url>"  # 真机链路：下载 + 抓 TikTok 原文轨 + 百炼精翻（需要 .env 的 DASHSCOPE_API_KEY）
 ```
 

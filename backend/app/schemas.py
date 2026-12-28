@@ -410,6 +410,9 @@ class TaskResponse(BaseModel):
     source_path: str | None = None
     proxy_path: str | None = None
     output_path: str | None = None
+    cover_path: str | None = Field(
+        default=None, description="本地生成的封面图路径（纯 FFmpeg 选帧合成）"
+    )
     media_info: dict[str, Any] = Field(default_factory=dict)
 
     subtitles: list[SubtitleItem] = Field(default_factory=list)

@@ -402,6 +402,20 @@ async def download_task(task_id: str) -> FileResponse:
     return FileResponse(path, media_type="video/mp4")
 
 
+@app.get("/api/tasks/{task_id}/cover")
+async def task_cover(task_id: str) -> FileResponse:
+    """封面图：本机 FFmpeg 选帧合成的 jpg，供前端展示与另存。"""
+    task = await _db.get_task(task_id)
+    if task is None:
+        raise _not_found(task_id)
+    if not task.cover_path:
+        raise HTTPException(status_code=404, detail="封面尚未生成")
+    path = Path(task.cover_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="封面已被清理")
+    return FileResponse(path, media_type="image/jpeg")
+
+
 # ---- 系统能力 -----------------------------------------------------------
 
 @app.get("/api/system/capabilities")

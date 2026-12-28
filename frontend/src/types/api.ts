@@ -248,6 +248,8 @@ export interface TaskResponse {
   source_path: string | null;
   proxy_path: string | null;
   output_path: string | null;
+  /** 本地生成的封面图（纯 FFmpeg 选帧合成），未生成时为 null。 */
+  cover_path?: string | null;
   media_info: Record<string, unknown>;
   subtitles: SubtitleItem[];
   recipe: RemixRecipe | null;

@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import cover
+
 from ..schemas import (
     EffectsConfig,
     FrameConfig,
@@ -335,6 +337,115 @@ class VideoRenderer:
             encoder,
             total,
         )
+        return output_path
+
+    async def render_cover(
+        self,
+        video_path: Path,
+        output_path: Path,
+        recipe: RemixRecipe,
+        *,
+        duration: float | None = None,
+    ) -> Path:
+        """生成封面图，返回 ``output_path``；失败抛 :class:`RendererError`。
+
+        **全程只用本机工具**：选帧与抽帧在 :mod:`app.workers.cover` 里用
+        FFmpeg + numpy 完成，叠字用与成片同一套字体解析与 drawtext 转义，
+        不调用任何模型。
+
+        底图取自成片本身（画面与用户看到的一致），再叠一层底部暗色带与
+        大号封面标题：成片顶部已有一行小标题，封面底部的大字层级不同，
+        两者不冲突。若配方没写标题，则只输出原帧。
+        """
+        video_path = Path(video_path)
+        output_path = Path(output_path)
+        if not video_path.is_file():
+            raise RendererError(f"成片不存在，无法生成封面: {video_path}")
+
+        ffmpeg = await self._require_ffmpeg()
+        ffprobe = self._resolve_ffprobe(ffmpeg)
+        if duration is None or duration <= 0:
+            try:
+                duration = cover.probe_duration(ffprobe, video_path)
+            except cover.CoverError as exc:
+                raise RendererError(f"读不到成片时长: {exc}") from exc
+
+        layout = _Layout.build(recipe.output_preset)
+        frame_path = output_path.parent / ".cover_frame.jpg"
+        text_files: dict[str, Path] = {}
+        try:
+            pick = cover.pick_best_frame(ffmpeg, ffprobe, video_path, duration)
+            cover.extract_frame(ffmpeg, video_path, pick.timestamp, frame_path)
+
+            filters: list[str] = []
+            title = recipe.frame.top_title_text.strip()
+            if title:
+                # 一切按**抽出来的这一帧**的真实像素算，不按预设画幅：
+                # 源片与预设不一致时，暗带与字号才不会跑出画面。
+                frame_w, frame_h = cover.probe_dimensions(ffprobe, frame_path)
+                unit = min(layout.unit, frame_h)
+                # 底部暗色带：保证大字在浅色画面上也读得清。
+                band_height = int(frame_h * 0.30)
+                band_y = frame_h - band_height
+                filters.append(
+                    f"drawbox=x=0:y={band_y}:w={frame_w}:h={band_height}"
+                    f":color=black@0.38:t=fill"
+                )
+                cover_size = max(18, int(unit * 0.085))
+                if len(title) > 14:
+                    cover_size = int(cover_size * 0.72)
+                if len(title) > 22:
+                    cover_size = int(cover_size * 0.58)
+                font_file = self._resolve_font_file()
+                text_files = self._write_text_files(output_path.parent, recipe.frame)
+                filters.append(
+                    self._drawtext_filter(
+                        text_path=text_files["title"],
+                        font_file=font_file,
+                        fontsize=cover_size,
+                        fontcolor="0xFFFFFF",
+                        x="(w-text_w)/2",
+                        y=str(band_y + int(band_height * 0.20)),
+                        line_spacing=int(cover_size * 0.18),
+                        border_width=max(2, cover_size // 12),
+                        y_align=0,
+                    )
+                )
+
+            cmd = [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(frame_path),
+                "-vf",
+                ",".join(filters) if filters else "null",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(output_path),
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                raise RendererError(
+                    f"封面合成失败（退出码 {proc.returncode}）: "
+                    f"{stderr.decode('utf-8', 'replace').strip()[-400:]}"
+                )
+        except cover.CoverError as exc:
+            raise RendererError(f"封面生成失败: {exc}") from exc
+        finally:
+            frame_path.unlink(missing_ok=True)
+            for path in text_files.values():
+                path.unlink(missing_ok=True)
+
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RendererError(f"封面生成结束但没有产出图片: {output_path}")
+        logger.info("封面生成完成: %s（选帧 t=%.2fs）", output_path, pick.timestamp)
         return output_path
 
     async def probe_capabilities(self) -> dict:
@@ -636,21 +747,19 @@ class VideoRenderer:
         return filters
 
     @staticmethod
-    def _drawtext_part(
+    def _drawtext_filter(
         *,
-        label: str,
-        out_label: str,
         text_path: Path,
         font_file: Path | None,
         fontsize: int,
         fontcolor: str,
         x: str,
         y: str,
-        line_spacing: int,
-        border_width: int,
-        y_align: int,
+        line_spacing: int = 0,
+        border_width: int = 0,
+        y_align: int = 0,
     ) -> str:
-        """拼一个 drawtext 片段。
+        """拼一个 ``drawtext`` 滤镜（不含进出标签）。
 
         正文走 ``textfile`` 并强制 ``expansion=none``：前者让正文中的引号、
         ``%``、换行完全脱离 filtergraph 语法，后者关闭 drawtext 的表达式
@@ -672,7 +781,36 @@ class VideoRenderer:
             opts.append(f"borderw={border_width}")
             opts.append("bordercolor=0x000000")
         opts.append(f"y_align={y_align}")
-        return f"{label}drawtext={':'.join(opts)}{out_label}"
+        return f"drawtext={':'.join(opts)}"
+
+    def _drawtext_part(
+        self,
+        *,
+        label: str,
+        out_label: str,
+        text_path: Path,
+        font_file: Path | None,
+        fontsize: int,
+        fontcolor: str,
+        x: str,
+        y: str,
+        line_spacing: int,
+        border_width: int,
+        y_align: int,
+    ) -> str:
+        """拼一个 drawtext 片段（带进出标签）。"""
+        filter_str = self._drawtext_filter(
+            text_path=text_path,
+            font_file=font_file,
+            fontsize=fontsize,
+            fontcolor=fontcolor,
+            x=x,
+            y=y,
+            line_spacing=line_spacing,
+            border_width=border_width,
+            y_align=y_align,
+        )
+        return f"{label}{filter_str}{out_label}"
 
     def _progress_bar_part(
         self,

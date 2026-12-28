@@ -288,4 +288,13 @@ export const api = {
   downloadUrl(taskId: string): string {
     return `/api/tasks/${encodeURIComponent(taskId)}/download`;
   },
+
+  /**
+   * 封面图地址（本机 FFmpeg 选帧合成）。
+   *
+   * 任务尚未渲染出封面时后端返回 404，前端按「无封面」降级。
+   */
+  coverUrl(taskId: string): string {
+    return `/api/tasks/${encodeURIComponent(taskId)}/cover`;
+  },
 };
