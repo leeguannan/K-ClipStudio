@@ -370,7 +370,11 @@ class VideoRenderer:
         ffprobe = self._resolve_ffprobe(ffmpeg)
         if duration is None or duration <= 0:
             try:
-                duration = cover.probe_duration(ffprobe, video_path)
+                # 选帧链路全是阻塞调用（ffprobe / ffmpeg 子进程 + numpy 计算），
+                # 丢进线程池，别把事件循环卡住。
+                duration = await asyncio.to_thread(
+                    cover.probe_duration, ffprobe, video_path
+                )
             except cover.CoverError as exc:
                 raise RendererError(f"读不到成片时长: {exc}") from exc
 
@@ -378,8 +382,12 @@ class VideoRenderer:
         frame_path = output_path.parent / ".cover_frame.jpg"
         text_files: dict[str, Path] = {}
         try:
-            pick = cover.pick_best_frame(ffmpeg, ffprobe, video_path, duration)
-            cover.extract_frame(ffmpeg, video_path, pick.timestamp, frame_path)
+            pick = await asyncio.to_thread(
+                cover.pick_best_frame, ffmpeg, ffprobe, video_path, duration
+            )
+            await asyncio.to_thread(
+                cover.extract_frame, ffmpeg, video_path, pick.timestamp, frame_path
+            )
 
             filters: list[str] = []
             title_text = (
@@ -400,7 +408,7 @@ class VideoRenderer:
                 cover_size = max(18, int(unit * 0.085))
                 if len(title_text) > 14:
                     cover_size = int(cover_size * 0.72)
-                if len(title_text) > 22:
+                elif len(title_text) > 22:
                     cover_size = int(cover_size * 0.58)
                 font_file = self._resolve_font_file()
                 # 封面标题走自己的文本文件：用户手填的字不能被配方标题覆盖。
@@ -414,7 +422,8 @@ class VideoRenderer:
                         fontsize=cover_size,
                         fontcolor="0xFFFFFF",
                         x="(w-text_w)/2",
-                        y=str(band_y + int(band_height * 0.20)),
+                        # 标题在底部暗色带里垂直居中（text_h 由 drawtext 给出）。
+                        y=f"{band_y}+({band_height}-text_h)/2",
                         line_spacing=int(cover_size * 0.18),
                         border_width=max(2, cover_size // 12),
                         y_align=0,

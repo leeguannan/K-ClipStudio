@@ -198,6 +198,36 @@ def test_api(tmp: Path) -> None:
         missing = client.post("/api/tasks/not_exist_task/cover", json={"title": "x"})
         check("不存在的任务返回 404", missing.status_code == 404, missing.text[:120])
 
+        # 成片被清理 -> 404（不可用），不是 500。
+        backup = video.with_suffix(".mp4.bak")
+        video.rename(backup)
+        try:
+            gone = client.post(f"/api/tasks/{task_id}/cover", json={"title": "x"})
+            check("成片缺失返回 404", gone.status_code == 404, gone.text[:120])
+        finally:
+            backup.rename(video)
+
+        # FFmpeg 渲染失败 -> 500（服务端错误），不是 404。
+        orchestrator = main_module._orchestrator
+
+        async def _boom(**_kwargs: object) -> Path:
+            raise RuntimeError("模拟 FFmpeg 渲染失败")
+
+        orchestrator.renderer.render_cover = _boom  # type: ignore[method-assign]
+        try:
+            broken = client.post(f"/api/tasks/{task_id}/cover", json={"title": "x"})
+            check("渲染失败返回 500", broken.status_code == 500, broken.text[:120])
+        finally:
+            del orchestrator.renderer.render_cover
+
+        # 封面 GET 不吃缓存：封面会被同名覆盖重出。
+        head = client.get(f"/api/tasks/{task_id}/cover")
+        check(
+            "GET 封面带 no-cache",
+            head.headers.get("cache-control", "") == "no-cache",
+            head.headers.get("cache-control", ""),
+        )
+
 
 def test_failures(tmp: Path) -> None:
     print("容错：源文件缺失时明确报错")

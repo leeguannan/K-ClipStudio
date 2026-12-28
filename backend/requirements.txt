@@ -13,6 +13,10 @@ pydantic>=2.9
 # yt_dlp 在 downloader 内延迟导入，未安装时下载接口给出明确安装指引。
 yt-dlp>=2025.1.1
 
+# ---- 封面选帧：ffmpeg rawvideo 解帧 + numpy 算清晰度/亮度评分 ----
+# cover.py 用 numpy 做拉普拉斯方差与均值统计，纯本地、不调用任何模型。
+numpy>=1.26
+
 # ---- HTTP 客户端：翻译阶段调用阿里云百炼（DashScope）OpenAI 兼容端点 ----
 # 仅用 httpx，不引入任何重型云厂商 SDK。
 httpx>=0.27

@@ -230,7 +230,11 @@ class TaskNotFoundError(LookupError):
 
 
 class CoverUnavailableError(RuntimeError):
-    """封面无法生成：成片已被清理（缓存清理/删任务）或封面渲染失败。"""
+    """封面无法生成：成片已被清理（缓存清理/删任务）。"""
+
+
+class CoverRenderError(RuntimeError):
+    """封面渲染失败：成片还在，但 FFmpeg 选帧/合成这一步没成功。"""
 
 
 class EventBus:
@@ -1481,25 +1485,39 @@ class Orchestrator:
             )
 
         # 封面：成片出来后再做，纯本地 FFmpeg 选帧合成，失败不影响成片交付。
-        await self._generate_cover(task_id, workdir, recipe)
+        # 用户手填过的封面标题要透传：重新渲染时别把人家写的字冲掉。
+        await self._generate_cover(
+            task_id, workdir, recipe, cover_title=task.cover_title
+        )
 
     async def _generate_cover(
-        self, task_id: str, workdir: Path, recipe: RemixRecipe
+        self,
+        task_id: str,
+        workdir: Path,
+        recipe: RemixRecipe,
+        cover_title: str | None = None,
     ) -> None:
         """为成片生成封面图并登记路径。
 
         全程本地工具（FFmpeg 选帧 + drawtext 叠字），不调用任何模型；
         失败只告警，绝不把已渲染好的成片拖成失败任务。
+
+        ``cover_title`` 给定时用它当封面标题（用户手填的那行字），
+        为 ``None`` 时回落到配方里的顶部标题。
         """
         video_path = workdir / _OUTPUT_FILE
         if not video_path.is_file():
             return
         cover_path = workdir / _COVER_FILE
         try:
+            extra: dict[str, str] = {}
+            if cover_title is not None:
+                extra["title"] = cover_title
             await self.renderer.render_cover(
                 video_path=video_path,
                 output_path=cover_path,
                 recipe=recipe,
+                **extra,
             )
         except Exception as exc:  # noqa: BLE001 —— 封面失败不该影响成片
             logger.warning("封面生成失败（不影响成片）: %s", exc)
@@ -1529,7 +1547,7 @@ class Orchestrator:
                 title=title,
             )
         except Exception as exc:  # noqa: BLE001 —— 对外报可读原因
-            raise CoverUnavailableError(f"封面生成失败：{exc}") from exc
+            raise CoverRenderError(f"封面生成失败：{exc}") from exc
         await self.db.update_task(
             task_id, cover_path=str(cover_path), cover_title=title.strip()
         )

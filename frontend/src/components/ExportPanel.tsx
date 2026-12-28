@@ -64,8 +64,16 @@ export function ExportPanel({
   const [coverError, setCoverError] = useState<string | null>(null);
   /** 封面版本号：每次重新生成 +1，用来给图片 URL 加时间戳破缓存。 */
   const [coverVersion, setCoverVersion] = useState(0);
+  /**
+   * 本地「有没有封面」标记。
+   *
+   * 老任务库里 cover_path 是空的，点一次「生成带字封面」后后端已出图，
+   * 但 task.cover_path 要等下一次轮询才会回填 —— 那之前界面上一张都不显示。
+   * 所以这里用本地状态顶着：生成成功立刻显示。
+   */
+  const [hasCover, setHasCover] = useState(Boolean(task.cover_path));
 
-  // 切换任务时重置预览降级态。
+  // 切换任务时重置预览降级态；任务自带封面状态变化时同步本地标记。
   useEffect(() => {
     setPreviewFailed(false);
     setCoverFailed(false);
@@ -73,6 +81,10 @@ export function ExportPanel({
     setCoverError(null);
     setCoverVersion(0);
   }, [task.id]);
+
+  useEffect(() => {
+    setHasCover(Boolean(task.cover_path));
+  }, [task.id, task.cover_path]);
 
   const completed = task.status === "COMPLETED";
   /** 成片阶段顺手导出字幕：字幕为空（还没翻译 / 被清空）时按钮置灰。 */
@@ -106,6 +118,7 @@ export function ExportPanel({
     setCoverError(null);
     try {
       await api.regenerateCover(task.id, coverTitle.trim());
+      setHasCover(true);
       setCoverFailed(false);
       setCoverVersion((v) => v + 1);
     } catch (err) {
@@ -268,7 +281,7 @@ export function ExportPanel({
               <p className="mb-2 text-xs text-amber-300">{coverError}</p>
             ) : null}
 
-            {task.cover_path && !coverFailed ? (
+            {hasCover && !coverFailed ? (
               <div className="flex flex-wrap items-start gap-4">
                 <img
                   src={`${api.coverUrl(task.id)}?v=${coverVersion}`}
@@ -293,7 +306,7 @@ export function ExportPanel({
               </div>
             ) : (
               <p className="text-xs text-zinc-500">
-                {task.cover_path
+                {hasCover
                   ? "封面文件已被清理，重新渲染或点上面的按钮即可再生成。"
                   : "该任务还没有封面图：渲染成片后会自动生成一张；也可以在上面输入标题直接生成。"}
               </p>

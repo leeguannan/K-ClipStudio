@@ -39,6 +39,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from .db import Database, default_db_path
 from .env import load_dotenv
 from .orchestrator import (
+    CoverRenderError,
     CoverUnavailableError,
     Orchestrator,
     TaskConflictError,
@@ -415,7 +416,10 @@ async def task_cover(task_id: str) -> FileResponse:
     path = Path(task.cover_path)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="封面已被清理")
-    return FileResponse(path, media_type="image/jpeg")
+    # 不缓存：封面会被重新生成同名覆盖，缓存会把旧图一直发下去。
+    return FileResponse(
+        path, media_type="image/jpeg", headers={"Cache-Control": "no-cache"}
+    )
 
 
 @app.post("/api/tasks/{task_id}/cover")
@@ -427,6 +431,8 @@ async def regenerate_task_cover(task_id: str, body: CoverTitleRequest) -> dict:
         raise _not_found(task_id) from None
     except CoverUnavailableError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
+    except CoverRenderError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from None
 
 
 # ---- 系统能力 -----------------------------------------------------------
