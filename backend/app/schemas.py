@@ -413,6 +413,9 @@ class TaskResponse(BaseModel):
     cover_path: str | None = Field(
         default=None, description="本地生成的封面图路径（纯 FFmpeg 选帧合成）"
     )
+    cover_title: str | None = Field(
+        default=None, description="封面图上叠的标题（用户可手填，与成片顶部标题无关）"
+    )
     media_info: dict[str, Any] = Field(default_factory=dict)
 
     subtitles: list[SubtitleItem] = Field(default_factory=list)
@@ -454,3 +457,18 @@ class EventStreamState(BaseModel):
     terminal: bool = Field(default=False, description="是否已出现终态事件")
     terminal_seq: int = Field(default=0, ge=0, description="最近一次终态事件的 seq")
     updated_at: datetime | None = None
+
+
+class CoverTitleRequest(BaseModel):
+    """封面标题输入（用户在成片导出面板里手填的那行字）。
+
+    标题只作用于封面图，与成片顶部标题 ``recipe.frame.top_title_text``
+    各存各的：改封面不会回头改已渲染成片的配方，重渲染也不会把用户手填的
+    封面文字冲掉。
+    """
+
+    title: str = Field(
+        default="",
+        max_length=40,
+        description="封面主标题；空串表示生成无字封面（只出原帧）",
+    )

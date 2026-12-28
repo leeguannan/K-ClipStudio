@@ -19,6 +19,7 @@ import type {
   BgmTrack,
   CacheClearResult,
   Capabilities,
+  CoverResult,
   LoginSourceInfo,
   NarrationSegment,
   PublishMeta,
@@ -296,5 +297,18 @@ export const api = {
    */
   coverUrl(taskId: string): string {
     return `/api/tasks/${encodeURIComponent(taskId)}/cover`;
+  },
+
+  /**
+   * 按用户手填的标题重新生成封面图。
+   *
+   * 纯本地 FFmpeg 合成（选帧 + 叠字），不调用任何模型；成片已被清理时
+   * 后端返回 404。
+   */
+  regenerateCover(taskId: string, title: string): Promise<CoverResult> {
+    return request<CoverResult>(`/tasks/${encodeURIComponent(taskId)}/cover`, {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    });
   },
 };

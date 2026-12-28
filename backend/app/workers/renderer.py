@@ -346,8 +346,12 @@ class VideoRenderer:
         recipe: RemixRecipe,
         *,
         duration: float | None = None,
+        title: str | None = None,
     ) -> Path:
         """生成封面图，返回 ``output_path``；失败抛 :class:`RendererError`。
+
+        ``title`` 给定时用它当封面主标题（用户在界面上手填的那行字），
+        否则回落到配方里的顶部标题；两者都为空则只输出原帧。
 
         **全程只用本机工具**：选帧与抽帧在 :mod:`app.workers.cover` 里用
         FFmpeg + numpy 完成，叠字用与成片同一套字体解析与 drawtext 转义，
@@ -378,8 +382,10 @@ class VideoRenderer:
             cover.extract_frame(ffmpeg, video_path, pick.timestamp, frame_path)
 
             filters: list[str] = []
-            title = recipe.frame.top_title_text.strip()
-            if title:
+            title_text = (
+                recipe.frame.top_title_text.strip() if title is None else title.strip()
+            )
+            if title_text:
                 # 一切按**抽出来的这一帧**的真实像素算，不按预设画幅：
                 # 源片与预设不一致时，暗带与字号才不会跑出画面。
                 frame_w, frame_h = cover.probe_dimensions(ffprobe, frame_path)
@@ -392,12 +398,15 @@ class VideoRenderer:
                     f":color=black@0.38:t=fill"
                 )
                 cover_size = max(18, int(unit * 0.085))
-                if len(title) > 14:
+                if len(title_text) > 14:
                     cover_size = int(cover_size * 0.72)
-                if len(title) > 22:
+                if len(title_text) > 22:
                     cover_size = int(cover_size * 0.58)
                 font_file = self._resolve_font_file()
-                text_files = self._write_text_files(output_path.parent, recipe.frame)
+                # 封面标题走自己的文本文件：用户手填的字不能被配方标题覆盖。
+                title_file = output_path.parent / ".cover_title.txt"
+                title_file.write_text(title_text, encoding="utf-8")
+                text_files["title"] = title_file
                 filters.append(
                     self._drawtext_filter(
                         text_path=text_files["title"],

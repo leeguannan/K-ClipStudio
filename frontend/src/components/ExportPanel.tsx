@@ -16,7 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 
-import { api } from "../api/client";
+import { api, ApiError } from "../api/client";
 import { statusLabel } from "../lib/format";
 import { PublishMetaPanel } from "./PublishMetaPanel";
 import { downloadText, formatSrt, safeFileName } from "../lib/subtitleExport";
@@ -56,11 +56,22 @@ export function ExportPanel({
   const [previewFailed, setPreviewFailed] = useState(false);
   /** 封面图加载失败（文件已被清理）的降级标记。 */
   const [coverFailed, setCoverFailed] = useState(false);
+  /** 用户手填的封面标题。 */
+  const [coverTitle, setCoverTitle] = useState(task.cover_title ?? "");
+  /** 封面重生成进行中。 */
+  const [coverBusy, setCoverBusy] = useState(false);
+  /** 封面重生成的错误提示。 */
+  const [coverError, setCoverError] = useState<string | null>(null);
+  /** 封面版本号：每次重新生成 +1，用来给图片 URL 加时间戳破缓存。 */
+  const [coverVersion, setCoverVersion] = useState(0);
 
   // 切换任务时重置预览降级态。
   useEffect(() => {
     setPreviewFailed(false);
     setCoverFailed(false);
+    setCoverTitle(task.cover_title ?? "");
+    setCoverError(null);
+    setCoverVersion(0);
   }, [task.id]);
 
   const completed = task.status === "COMPLETED";
@@ -82,6 +93,28 @@ export function ExportPanel({
       `${base}.srt`,
       "application/x-subrip;charset=utf-8",
     );
+  };
+
+  /**
+   * 按输入框里的文字重新生成封面图。
+   *
+   * 后端是纯本地 FFmpeg 合成（重新选帧 + 叠字），不调用任何模型；
+   * 成功后图片 URL 加版本号破缓存，浏览器立刻看到新封面。
+   */
+  const handleRegenerateCover = async () => {
+    setCoverBusy(true);
+    setCoverError(null);
+    try {
+      await api.regenerateCover(task.id, coverTitle.trim());
+      setCoverFailed(false);
+      setCoverVersion((v) => v + 1);
+    } catch (err) {
+      setCoverError(
+        err instanceof ApiError ? err.detail : "封面生成失败，请稍后再试"
+      );
+    } finally {
+      setCoverBusy(false);
+    }
   };
 
   /** 未完成时的原因说明。 */
@@ -211,17 +244,41 @@ export function ExportPanel({
             <h3 className="mb-2 text-sm font-medium text-zinc-200">
               封面图（成片自动选帧生成）
             </h3>
+
+            {/* 手填标题 → 重新生成带字封面 */}
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={coverTitle}
+                maxLength={40}
+                onChange={(e) => setCoverTitle(e.target.value)}
+                placeholder="输入封面上的大字（留空则只出原帧）"
+                className="studio-input flex-1"
+              />
+              <button
+                type="button"
+                onClick={handleRegenerateCover}
+                disabled={coverBusy}
+                className="studio-btn disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {coverBusy ? "生成中…" : "生成带字封面"}
+              </button>
+            </div>
+            {coverError ? (
+              <p className="mb-2 text-xs text-amber-300">{coverError}</p>
+            ) : null}
+
             {task.cover_path && !coverFailed ? (
               <div className="flex flex-wrap items-start gap-4">
                 <img
-                  src={api.coverUrl(task.id)}
+                  src={`${api.coverUrl(task.id)}?v=${coverVersion}`}
                   alt="成片封面图"
                   className="max-h-56 rounded-lg border border-zinc-800 bg-black object-contain"
                   onError={() => setCoverFailed(true)}
                 />
                 <div className="flex min-w-0 flex-col gap-2">
                   <a
-                    href={api.coverUrl(task.id)}
+                    href={`${api.coverUrl(task.id)}?v=${coverVersion}`}
                     download={`${safeFileName(task.title ?? task.id)}.jpg`}
                     className="studio-btn w-fit"
                   >
@@ -229,16 +286,16 @@ export function ExportPanel({
                     下载封面 JPG
                   </a>
                   <p className="max-w-xs text-xs text-zinc-500">
-                    本机 FFmpeg 从成片里挑出最清晰的一帧，叠上配方标题合成；
-                    全程不调用任何模型。
+                    本机 FFmpeg 从成片里挑出最清晰的一帧，叠上你输入的标题合成；
+                    全程不调用任何模型。留空标题即得无字封面。
                   </p>
                 </div>
               </div>
             ) : (
               <p className="text-xs text-zinc-500">
                 {task.cover_path
-                  ? "封面文件已被清理，重新渲染即可再生成。"
-                  : "该任务还没有封面图：渲染成片后会自动生成一张。"}
+                  ? "封面文件已被清理，重新渲染或点上面的按钮即可再生成。"
+                  : "该任务还没有封面图：渲染成片后会自动生成一张；也可以在上面输入标题直接生成。"}
               </p>
             )}
           </div>

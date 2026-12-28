@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import sys
@@ -132,6 +133,71 @@ def test_render_cover(tmp: Path) -> None:
     leftovers = [p.name for p in tmp.iterdir() if p.name.startswith(".cover_frame")]
     check("中间产物已清理", not leftovers, f"残留 {leftovers}")
 
+    # 用户手填的标题必须覆盖配方标题（两者文字不同 → 出的图不同）。
+    out_custom = tmp / "cover_custom.jpg"
+    asyncio.run(
+        renderer.render_cover(video, out_custom, recipe, title="手填封面标题")
+    )
+    check("手填标题封面已产出", out_custom.is_file() and out_custom.stat().st_size > 0)
+    check(
+        "手填标题与配方标题出图不同",
+        out_custom.read_bytes() != out.read_bytes(),
+    )
+    leftovers2 = [p.name for p in tmp.iterdir() if p.name.startswith(".cover_")]
+    check("手填标题的文本中间文件已清理", not leftovers2, f"残留 {leftovers2}")
+
+
+def test_api(tmp: Path) -> None:
+    """API 契约：POST /api/tasks/{id}/cover 按手填标题出图并落库。"""
+    print("API：按手填标题重新生成封面")
+    # 指向临时库：不污染仓库里的真实任务库。
+    os.environ["KCLIP_DB_PATH"] = str(tmp / "cover_api.db")
+    from fastapi.testclient import TestClient
+
+    from app import main as main_module
+
+    with TestClient(main_module.app) as client:
+        # 造一个假任务：直接写库，不走 POST /api/tasks（那会真的启动下载流水线）。
+        task_id = "cover_api_test"
+        workdir = tmp / "tasks" / task_id
+        workdir.mkdir(parents=True, exist_ok=True)
+        video = workdir / "out_1080p.mp4"
+        make_test_video(_ffmpeg(), video)
+        db = main_module._db
+
+        async def seed() -> None:
+            await db.create_task(
+                task_id=task_id,
+                source_url="https://example.invalid/video",
+                workdir=str(workdir),
+                cookies_path=None,
+            )
+            await db.update_task(
+                task_id, workdir=str(workdir), output_path=str(video)
+            )
+
+        asyncio.run(seed())
+        response = client.post(
+            f"/api/tasks/{task_id}/cover", json={"title": "接口封面标题"}
+        )
+        check("POST 封面返回 200", response.status_code == 200, response.text[:200])
+        if response.status_code == 200:
+            body = response.json()
+            check("返回封面路径", bool(body.get("cover_path")))
+            check("回显封面标题", body.get("cover_title") == "接口封面标题")
+            get = client.get(f"/api/tasks/{task_id}/cover")
+            check("GET 封面返回图片", get.status_code == 200)
+            check(
+                "GET 返回 jpeg",
+                get.headers.get("content-type", "").startswith("image/jpeg"),
+            )
+            again = client.post(
+                f"/api/tasks/{task_id}/cover", json={"title": ""}
+            )
+            check("空标题也能出无字封面", again.status_code == 200, again.text[:200])
+        missing = client.post("/api/tasks/not_exist_task/cover", json={"title": "x"})
+        check("不存在的任务返回 404", missing.status_code == 404, missing.text[:120])
+
 
 def test_failures(tmp: Path) -> None:
     print("容错：源文件缺失时明确报错")
@@ -165,6 +231,7 @@ def main() -> None:
         test_extract(ffmpeg, ffprobe, video, tmp)
         test_render_cover(tmp)
         test_failures(tmp)
+        test_api(tmp)
 
     print()
     if FAILED:

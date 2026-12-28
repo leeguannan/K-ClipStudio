@@ -128,6 +128,7 @@ class Database:
                 proxy_path       TEXT,
                 output_path      TEXT,
                 cover_path       TEXT,
+                cover_title      TEXT,
                 media_info       TEXT NOT NULL DEFAULT '{}',
                 subtitles        TEXT NOT NULL DEFAULT '[]',
                 recipe           TEXT,
@@ -200,6 +201,9 @@ class Database:
             # v3.10 新增封面图路径：渲染成片后由本地 FFmpeg 选帧合成。
             # 列可空：老任务补列后为 NULL，前端据此不显示封面。
             "cover_path": "ALTER TABLE tasks ADD COLUMN cover_path TEXT",
+            # 封面专用标题：用户在成片导出面板里手输的封面文字，与成片顶部标题
+            # 各存各的，改封面不会回头改已渲染成片的配方。
+            "cover_title": "ALTER TABLE tasks ADD COLUMN cover_title TEXT",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -618,6 +622,9 @@ class Database:
             output_path=row["output_path"],
             cover_path=(
                 row["cover_path"] if "cover_path" in row.keys() else None
+            ),
+            cover_title=(
+                row["cover_title"] if "cover_title" in row.keys() else None
             ),
             media_info=json.loads(row["media_info"]),
             subtitles=subtitles,

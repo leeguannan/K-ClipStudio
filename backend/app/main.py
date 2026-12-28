@@ -39,12 +39,14 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from .db import Database, default_db_path
 from .env import load_dotenv
 from .orchestrator import (
+    CoverUnavailableError,
     Orchestrator,
     TaskConflictError,
     TaskNotFoundError,
 )
 from .schemas import (
     BgmTrackInfo,
+    CoverTitleRequest,
     EventStreamState,
     LoginSourceInfo,
     NarrationPlanUpdate,
@@ -414,6 +416,17 @@ async def task_cover(task_id: str) -> FileResponse:
     if not path.is_file():
         raise HTTPException(status_code=404, detail="封面已被清理")
     return FileResponse(path, media_type="image/jpeg")
+
+
+@app.post("/api/tasks/{task_id}/cover")
+async def regenerate_task_cover(task_id: str, body: CoverTitleRequest) -> dict:
+    """按用户手填的标题重新生成封面图（纯本地 FFmpeg，不调用任何模型）。"""
+    try:
+        return await _orchestrator.regenerate_cover(task_id, body.title)
+    except TaskNotFoundError:
+        raise _not_found(task_id) from None
+    except CoverUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
 
 
 # ---- 系统能力 -----------------------------------------------------------

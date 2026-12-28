@@ -229,6 +229,10 @@ class TaskNotFoundError(LookupError):
     """任务不存在。"""
 
 
+class CoverUnavailableError(RuntimeError):
+    """封面无法生成：成片已被清理（缓存清理/删任务）或封面渲染失败。"""
+
+
 class EventBus:
     """进程内发布/订阅总线；持久化由编排层在发布时同步写库。"""
 
@@ -1502,6 +1506,35 @@ class Orchestrator:
             return
         await self.db.update_task(task_id, cover_path=str(cover_path))
         logger.info("封面已生成: %s", cover_path)
+
+    async def regenerate_cover(self, task_id: str, title: str) -> dict[str, str]:
+        """按用户手填的标题重新生成封面图。
+
+        与成片顶部标题各存各的：这里只改封面，不动配方，也不动已渲染的成片。
+        全程本地工具（FFmpeg 选帧 + drawtext 叠字），不调用任何模型。
+        """
+        task = await self._require_task(task_id)
+        workdir = self._workdir_of(task_id, task)
+        video_path = workdir / _OUTPUT_FILE
+        if not video_path.is_file():
+            raise CoverUnavailableError(
+                "成片已被清理（清理缓存或删任务），无法重新生成封面"
+            )
+        cover_path = workdir / _COVER_FILE
+        try:
+            await self.renderer.render_cover(
+                video_path=video_path,
+                output_path=cover_path,
+                recipe=task.recipe or RemixRecipe(),
+                title=title,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 对外报可读原因
+            raise CoverUnavailableError(f"封面生成失败：{exc}") from exc
+        await self.db.update_task(
+            task_id, cover_path=str(cover_path), cover_title=title.strip()
+        )
+        logger.info("封面已重新生成（标题=%r）: %s", title, cover_path)
+        return {"cover_path": str(cover_path), "cover_title": title.strip()}
 
     async def _render_narration(
         self,

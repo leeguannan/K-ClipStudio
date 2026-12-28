@@ -250,6 +250,8 @@ export interface TaskResponse {
   output_path: string | null;
   /** 本地生成的封面图（纯 FFmpeg 选帧合成），未生成时为 null。 */
   cover_path?: string | null;
+  /** 封面图上叠的标题（用户手填），与成片顶部标题无关。 */
+  cover_title?: string | null;
   media_info: Record<string, unknown>;
   subtitles: SubtitleItem[];
   recipe: RemixRecipe | null;
@@ -364,6 +366,12 @@ export interface CacheClearResult {
   removed: string[];
   freed_bytes: number;
   kept: string;
+}
+
+/** POST /api/tasks/{id}/cover 返回结构（按手填标题重新生成封面）。 */
+export interface CoverResult {
+  cover_path: string;
+  cover_title: string;
 }
 
 /** DELETE /api/tasks/{id} 返回结构（彻底删除任务）。 */
