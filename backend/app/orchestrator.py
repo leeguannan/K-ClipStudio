@@ -65,6 +65,7 @@ from .workers.asr import BailianFileTransASR
 from .workers.asr import KoreanASR
 from .workers.asr import resolve_asr_engine
 from .workers.ass_builder import build_ass_file
+from .workers import bgm as bgm_library
 from .workers.downloader import DownloadOutcome, MediaInfo, VideoDownloader
 from .workers.platform_subs import (
     PlatformSubtitleError,
@@ -1399,6 +1400,24 @@ class Orchestrator:
             },
         )
 
+    def _resolve_bgm_path(self, recipe: RemixRecipe, workdir: Path) -> Path | None:
+        """按配方解析 BGM 路径：未选曲、音量为 0、曲目缺失都返回 ``None``。
+
+        曲库曲目随产品分发，这里只负责把选中曲目复制进任务工作目录，
+        让渲染阶段完全自包含（不依赖安装目录在渲染时仍然可读）。
+        """
+        effects = recipe.effects
+        if not effects.bgm_key or effects.bgm_volume <= 0:
+            return None
+        try:
+            path = bgm_library.stage_track(effects.bgm_key, workdir)
+        except OSError as exc:
+            logger.warning("BGM 曲目准备失败（key=%s）: %s", effects.bgm_key, exc)
+            return None
+        if path is None:
+            logger.warning("BGM 曲目不存在（key=%s），本次渲染不加 BGM", effects.bgm_key)
+        return path
+
     async def _stage_rendering(self, task_id: str) -> None:
         """成片渲染：重新读库拿审校后的字幕与配方，烧录字幕输出成片。"""
         # 铁律：渲染前重新读一次 DB，拿人工校对后的字幕与二创配方。
@@ -1444,6 +1463,7 @@ class Orchestrator:
             output_path=output_path,
             recipe=recipe,
             duration=duration,
+            bgm_path=self._resolve_bgm_path(recipe, workdir),
             on_progress=on_progress,
         )
         await self.db.update_task(
@@ -1534,6 +1554,7 @@ class Orchestrator:
                 output_path=output_path,
                 recipe=narrate_recipe,
                 duration=assemble_result.duration,
+                bgm_path=self._resolve_bgm_path(narrate_recipe, workdir),
                 # 混剪已占用 12%~72%，把渲染器的 0~100% 折算进 72%~98%，
                 # 否则进度条会在渲染阶段整段回退（用户看到的「进度倒退/卡住」）。
                 on_progress=(

@@ -16,6 +16,7 @@
  */
 
 import type {
+  BgmTrack,
   CacheClearResult,
   Capabilities,
   LoginSourceInfo,
@@ -155,6 +156,15 @@ export const api = {
    */
   listLoginSources(): Promise<LoginSourceInfo[]> {
     return request<LoginSourceInfo[]>("/system/login-sources");
+  },
+
+  /**
+   * 列出内置 BGM 曲库（随产品分发的免版权曲目），供配方面板选曲。
+   *
+   * 只返回曲目元数据（key/曲名/曲风/时长/许可），不含文件路径。
+   */
+  listBgmTracks(): Promise<BgmTrack[]> {
+    return request<BgmTrack[]>("/system/bgm-tracks");
   },
 
   // ---- 预留端点（后端对应模块落地后即可用）------------------------------

@@ -1,0 +1,2 @@
+# 内置 BGM 曲库音频走 Git LFS：避免二进制把仓库历史撑爆。
+backend/assets/bgm/*.mp3 filter=lfs diff=lfs merge=lfs -text

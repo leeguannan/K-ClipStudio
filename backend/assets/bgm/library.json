@@ -1,0 +1,113 @@
+{
+  "note": "内置 BGM 曲库清单。曲目均来自 Mixkit Free Stock Music（Mixkit Free License：可免费用于商业项目、无需署名）。新增曲目时把 mp3 放进同目录并在此登记。",
+  "tracks": [
+    {
+      "key": "sleepy-cat",
+      "title": "Sleepy Cat",
+      "style": "chillout / lo-fi",
+      "file": "135.mp3",
+      "duration": 119.16,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/sleepy-cat-135/"
+    },
+    {
+      "key": "serene-view",
+      "title": "Serene View",
+      "style": "chillout / ambient",
+      "file": "443.mp3",
+      "duration": 113.93,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/serene-view-443/"
+    },
+    {
+      "key": "digital-clouds",
+      "title": "Digital Clouds",
+      "style": "chillout",
+      "file": "175.mp3",
+      "duration": 101.02,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/digital-clouds-175/"
+    },
+    {
+      "key": "lofi-04",
+      "title": "Lo-Fi 04",
+      "style": "lo-fi",
+      "file": "766.mp3",
+      "duration": 164.36,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/lo-fi-04-766/"
+    },
+    {
+      "key": "lofi-02",
+      "title": "Lo-Fi 02",
+      "style": "lo-fi",
+      "file": "764.mp3",
+      "duration": 98.17,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/lo-fi-02-764/"
+    },
+    {
+      "key": "thinking-about-you",
+      "title": "Thinking About You",
+      "style": "chillout",
+      "file": "234.mp3",
+      "duration": 118.29,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/thinking-about-you-234/"
+    },
+    {
+      "key": "forest-mist-whispers",
+      "title": "Forest Mist Whispers",
+      "style": "ambient / nature",
+      "file": "148.mp3",
+      "duration": 150.94,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/forest-mist-whispers-148/"
+    },
+    {
+      "key": "relaxation-05",
+      "title": "Relaxation 05",
+      "style": "ambient",
+      "file": "749.mp3",
+      "duration": 117.73,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/relaxation-05-749/"
+    },
+    {
+      "key": "rest-now",
+      "title": "Rest Now",
+      "style": "ambient / long form",
+      "file": "584.mp3",
+      "duration": 299.77,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/rest-now-584/"
+    },
+    {
+      "key": "meditation",
+      "title": "Meditation",
+      "style": "ambient",
+      "file": "441.mp3",
+      "duration": 118.08,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/meditation-441/"
+    },
+    {
+      "key": "relax-beat",
+      "title": "Relax Beat",
+      "style": "ambient / chillout",
+      "file": "292.mp3",
+      "duration": 108.01,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/relax-beat-292/"
+    },
+    {
+      "key": "vastness",
+      "title": "Vastness",
+      "style": "ambient / cinematic",
+      "file": "184.mp3",
+      "duration": 229.82,
+      "license": "Mixkit Free License",
+      "source": "https://mixkit.co/free-stock-music/discover/vastness-184/"
+    }
+  ]
+}

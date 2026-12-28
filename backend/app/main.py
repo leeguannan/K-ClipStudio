@@ -43,6 +43,7 @@ from .orchestrator import (
     TaskNotFoundError,
 )
 from .schemas import (
+    BgmTrackInfo,
     EventStreamState,
     LoginSourceInfo,
     NarrationPlanUpdate,
@@ -55,6 +56,7 @@ from .schemas import (
     TrimRequest,
     TTSPreviewRequest,
 )
+from .workers import bgm as bgm_library
 from .workers.downloader import VideoDownloader, discover_login_sources
 from .workers.tts import BailianTTS, TTSError
 
@@ -405,6 +407,15 @@ async def download_task(task_id: str) -> FileResponse:
 async def system_capabilities() -> dict:
     return await _orchestrator.detect_capabilities()
 
+
+@app.get("/api/system/bgm-tracks", response_model=list[BgmTrackInfo])
+async def list_bgm_tracks() -> list[BgmTrackInfo]:
+    """列出内置 BGM 曲库，供配方面板选曲。
+
+    曲目随产品分发（Mixkit Free License：可商用、无需署名），
+    这里只暴露曲库元数据，不返回任何文件路径。
+    """
+    return [BgmTrackInfo(**track.to_dict()) for track in bgm_library.list_tracks()]
 
 @app.get("/health")
 async def health() -> dict:

@@ -41,6 +41,7 @@ from typing import Any, Callable, Literal
 
 logger = logging.getLogger(__name__)
 
+from . import tiktok_subs
 from .platform_subs import PlatformSubtitleError, select_source_track
 
 # 进度回调：percent 为 0-100，message 为人类可读的阶段说明。
@@ -64,14 +65,138 @@ _SUBTITLE_TRACK_HEADERS = {
     "Accept-Language": "ko,ja,en;q=0.8",
 }
 
-# 仅取不超过 1080p 的流，优先独立视频+音频合并为 mp4，逐级回退到单文件最佳。
-_FORMAT_SELECTOR = (
-    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-    "best[height<=1080][ext=mp4]/"
-    "best[height<=1080]"
-)
+# 源视频短边上限（像素）：横屏 1920x1080 与竖屏 1080x1920 的短边都是 1080。
+_MAX_SHORT_EDGE = 1080
 _PROXY_HEIGHT = 480
 _PROXY_V_BITRATE = "1500k"
+
+
+# ---- 选流（按短边而非 height） -------------------------------------------
+#
+# yt-dlp 的 `[height<=1080]` 对竖屏视频整体失效：TikTok 竖屏是 1080x1920，
+# height=1920 > 1080 会被全部过滤掉。统一改成「短边 ≤ 1080」：横屏取
+# 1920x1080，竖屏取 1080x1920。
+#
+# 实现方式：构造期把 ``params['format']`` 注入 callable（见
+# :class:`_ShortEdgeFormatSelector`），等 yt-dlp 拿到真实 formats 后再现算
+# spec。之所以不能沿用固定串：yt-dlp 在 ``extract_info(download=False)``
+# 阶段就会执行选流并在落空时抛 ``ExtractorError: Requested format is not
+# available``，事后重算 spec 救不回来。
+
+
+def _format_short_edge(fmt: dict[str, Any]) -> int:
+    """格式的短边像素数（横竖通吃）；分辨率缺失时返回 0。"""
+    try:
+        width = int(fmt.get("width") or 0)
+        height = int(fmt.get("height") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if width and height:
+        return min(width, height)
+    return width or height
+
+
+def _is_video_stream(fmt: dict[str, Any]) -> bool:
+    """是否为视频流（纯音频流 vcodec 为 'none'）。"""
+    return fmt.get("vcodec") not in (None, "none")
+
+
+def _has_audio(fmt: dict[str, Any]) -> bool:
+    """该流是否自带音轨（acodec 非 none）。"""
+    return fmt.get("acodec") not in (None, "none")
+
+
+def _build_format_spec(
+    formats: list[dict[str, Any]], prefer_muxed_h264: bool = False
+) -> str:
+    """按「短边 ≤1080」算出 yt-dlp 格式选择串。
+
+    返回 yt-dlp 格式语法（如 ``h264_720p_x+audio``），由 yt-dlp 自己完成
+    下载与合并，保留它的协议/编码兼容检查。
+
+    规则（与旧固定串 ``bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]``
+    语义对齐，只把 height 换成短边）：
+    1. 只保留短边 ≤1080 的视频流（无分辨率信息的流不参与排序，避免误选）；
+    2. 容器优先 mp4，其次按短边从高到低；同组内保持 yt-dlp 原序（它已按编码
+       质量与码率排好序）；
+    3. 音频优先 m4a/mp4，其次按码率从高到低；
+    4. 有独立视频流（无音轨）时取最高者并叠加最佳音频流（yt-dlp 负责合并）；
+    5. ``prefer_muxed_h264=True`` 时优先取「自带音轨的 h264 单文件」——
+       TikTok 的 1080p 只提供 h265（bytevc1），而下游只生成 480p 代理片，
+       1080p h265 的收益抵不过合并与兼容性成本，720p h264 单文件更稳。
+    """
+    videos = [f for f in formats if _is_video_stream(f) and _format_short_edge(f)]
+    if not videos:
+        return "best"
+    allowed = [f for f in videos if _format_short_edge(f) <= _MAX_SHORT_EDGE] or videos
+    # 容器优先 mp4（对齐旧固定串的 ext=mp4 意图：合并输出 mp4，且下游
+    # ffmpeg/proxy 对 mp4 最稳）；组内按短边从高到低。
+    mp4s = [f for f in allowed if f.get("ext") == "mp4"]
+    allowed = mp4s or allowed
+    # list.sort 稳定：同短边保持 yt-dlp 原序。
+    allowed.sort(key=lambda f: -_format_short_edge(f))
+    standalone = [f for f in allowed if not _has_audio(f)]
+    muxed = [f for f in allowed if _has_audio(f)]
+    audios = [f for f in formats if not _is_video_stream(f) and _has_audio(f)]
+
+    if prefer_muxed_h264:
+        h264 = [f for f in muxed if "h264" in str(f.get("vcodec") or "")]
+        if h264:
+            return str(h264[0].get("format_id"))
+
+    if standalone:
+        video = standalone[0]
+        if audios:
+            # 音频优先 m4a/mp4（对齐旧固定串 bestaudio[ext=m4a]），其次码率高者。
+            audios = sorted(
+                audios,
+                key=lambda f: (
+                    0 if f.get("ext") in ("m4a", "mp4") else 1,
+                    -float(f.get("abr") or f.get("tbr") or 0 or 0),
+                ),
+            )
+            audio_id = audios[0].get("format_id")
+            if audio_id:
+                return f"{video.get('format_id')}+{audio_id}"
+        return str(video.get("format_id"))
+    if muxed:
+        return str(muxed[0].get("format_id"))
+    return "best"
+
+
+class _ShortEdgeFormatSelector:
+    """构造期注入 yt-dlp 的选流器：拿到真实 formats 后现算「短边 ≤1080」spec。
+
+    yt-dlp 在 ``YoutubeDL.__init__`` 里就把 ``params['format']`` 编译成选择器
+    （固定串 ``[height<=1080]`` 对竖屏 1080x1920 整体落空），而且
+    ``extract_info(download=False)`` 阶段**同样执行选流**并在结果为空时抛
+    ``ExtractorError: Requested format is not available``——事后重算救不了。
+
+    这里传 callable：yt-dlp 的 ``_select_formats`` 会把
+    ``{'formats', 'has_merged_format', 'incomplete_formats'}`` 交给它，我们用
+    真实 formats 现算 spec，再委托 yt-dlp 自己的 ``build_format_selector``
+    完成匹配与音视频合并，保留它的协议/编码兼容检查。
+    """
+
+    def __init__(self, prefer_muxed_h264: bool = False) -> None:
+        self.prefer_muxed_h264 = prefer_muxed_h264
+        self.spec: str | None = None
+        self._ydl: Any = None
+
+    def attach(self, ydl: Any) -> None:
+        """构造完成后回填 yt-dlp 实例（要用它的 build_format_selector）。"""
+        self._ydl = ydl
+
+    def __call__(self, ctx: dict[str, Any]) -> list[dict[str, Any]]:
+        formats = list(ctx.get("formats") or [])
+        spec = _build_format_spec(
+            formats, prefer_muxed_h264=self.prefer_muxed_h264
+        )
+        self.spec = spec
+        logger.info("选流计算 %s", spec)
+        if self._ydl is None:
+            return []
+        return list(self._ydl.build_format_selector(spec)(ctx))
 
 # ffmpeg 候选路径：与 workers/renderer.py 的 _FFMPEG_CANDIDATE_PATHS 保持一致，
 # macOS 上 homebrew 默认的 ffmpeg 与 ffmpeg-full 是两个不同的安装，前者路径不同，
@@ -856,8 +981,14 @@ class VideoDownloader:
             else:
                 on_progress(-1.0, "正在下载（总量未知）")
 
+        # 构造期注入 callable 选流器：yt-dlp 拿到真实 formats 后现算「短边 ≤1080」
+        # 的 spec。固定串（bestvideo[height<=1080]+...）对竖屏 1080x1920 整体落空，
+        # 且 extract_info(download=False) 阶段就会抛「Requested format is not available」。
+        selector = _ShortEdgeFormatSelector(
+            prefer_muxed_h264=tiktok_subs.is_tiktok_url(source_url)
+        )
         ydl_opts: dict[str, Any] = {
-            "format": _FORMAT_SELECTOR,
+            "format": selector,
             "outtmpl": str(workdir / "source.%(ext)s"),
             "merge_output_format": "mp4",
             "progress_hooks": [hook],
@@ -883,10 +1014,21 @@ class VideoDownloader:
         ydl_opts.update(_ejs_ydl_options())
 
         with YoutubeDL(ydl_opts) as ydl:
-            # download=True：一次调用同时完成元数据提取与下载，info 字典带 title。
-            info = ydl.extract_info(source_url, download=True)
-        if not isinstance(info, dict):
-            return None, {}
+            selector.attach(ydl)
+            # 先取元数据，再按实际 formats 算「短边 ≤1080」的选流串，最后下载。
+            # 一次性 extract_info(download=True) 无法做这件事：竖屏 1080x1920 在
+            # 固定格式语法下会被 [height<=1080] 全部过滤掉（TikTok 竖屏即此情况）。
+            info = ydl.extract_info(source_url, download=False)
+            if not isinstance(info, dict):
+                return None, {}
+            self._apply_format_spec(ydl, info, source_url)
+            process = getattr(ydl, "process_ie_result", None)
+            if callable(process):
+                result = process(info, download=True)
+                if isinstance(result, dict):
+                    info = result
+            else:  # 旧版 / 桩实现没有 process_ie_result：退回一次性下载
+                info = ydl.extract_info(source_url, download=True)
         title = info.get("title")
         title = str(title) if title else None
         return title, self._extract_metadata(info)
@@ -937,8 +1079,11 @@ class VideoDownloader:
             else:
                 on_progress(-1.0, "正在下载（总量未知）")
 
+        selector = _ShortEdgeFormatSelector(
+            prefer_muxed_h264=tiktok_subs.is_tiktok_url(source_url)
+        )
         ydl_opts: dict[str, Any] = {
-            "format": _FORMAT_SELECTOR,
+            "format": selector,
             "outtmpl": str(workdir / "source.%(ext)s"),
             "merge_output_format": "mp4",
             "progress_hooks": [hook],
@@ -962,16 +1107,32 @@ class VideoDownloader:
         ydl_opts.update(_ejs_ydl_options())
 
         with YoutubeDL(ydl_opts) as ydl:
+            selector.attach(ydl)
             # Fail-Fast（v3.8）：先只取元数据，只选并校验好 1 条原文轨后即下载视频。
             # 不再拉取 zh-Hans 轨，省去第二次请求与轨间等待，降低 429 概率。
             info = ydl.extract_info(source_url, download=False)
             if not isinstance(info, dict):
                 raise DownloaderError("平台字幕获取失败：yt-dlp 未返回视频信息")
-            tracks = select_source_track(info, source_language)
-            source_file = workdir / f"platform_source.{tracks.source_ext}"
-            self._write_track(ydl, tracks.source_entry, source_file, info)
+            if tiktok_subs.is_tiktok_url(source_url):
+                # TikTok 的字幕不在 yt-dlp 的 subtitles 桶里（TikTokIE 依赖 app API
+                # 的 interaction_stickers 才拿得到，匿名 web 路径恒为空），只能直接
+                # 解析视频页里的 __UNIVERSAL_DATA_FOR_REHYDRATION__ 数据块。
+                (
+                    source_file,
+                    source_ext,
+                    source_lang,
+                    source_key,
+                ) = self._fetch_tiktok_track(source_url, workdir, source_language)
+            else:
+                tracks = select_source_track(info, source_language)
+                source_file = workdir / f"platform_source.{tracks.source_ext}"
+                self._write_track(ydl, tracks.source_entry, source_file, info)
+                source_ext = tracks.source_ext
+                source_lang = tracks.source_lower
+                source_key = tracks.source_key
             self._validate_track_file(source_file)
-            # 原文轨落盘且非空后，才真正下载视频。
+            # 原文轨落盘且非空后，才真正下载视频（选流按实际 formats 重算）。
+            self._apply_format_spec(ydl, info, source_url)
             result = ydl.process_ie_result(info, download=True)
             if isinstance(result, dict):
                 info = result
@@ -979,11 +1140,48 @@ class VideoDownloader:
         title = str(title) if title else None
         platform = {
             "source_file": source_file,
-            "source_ext": tracks.source_ext,
-            "source_lang": tracks.source_lower,
-            "source_key": tracks.source_key,
+            "source_ext": source_ext,
+            "source_lang": source_lang,
+            "source_key": source_key,
         }
         return title, self._extract_metadata(info), platform
+
+    @staticmethod
+    def _apply_format_spec(ydl: Any, info: dict[str, Any], source_url: str) -> str:
+        """按实际 formats 重算选流串并注入 yt-dlp 实例，返回最终选流串。
+
+        yt-dlp 在构造时就把 ``format`` 编译成选择器，所以这里要同时改
+        ``params['format']`` 与实例上的 ``format_selector``，让后续
+        ``process_ie_result`` 用新选择器。
+        """
+        formats = info.get("formats")
+        if not isinstance(formats, list):
+            formats = []
+        spec = _build_format_spec(
+            formats, prefer_muxed_h264=tiktok_subs.is_tiktok_url(source_url)
+        )
+        params = getattr(ydl, "params", None)
+        if isinstance(params, dict):
+            params["format"] = spec
+        builder = getattr(ydl, "build_format_selector", None)
+        if callable(builder):
+            ydl.format_selector = builder(spec)
+        logger.info("选流 %s -> %s", source_url, spec)
+        return spec
+
+    @staticmethod
+    def _fetch_tiktok_track(
+        source_url: str, workdir: Path, source_language: str
+    ) -> tuple[Path, str, str, str]:
+        """抓取 TikTok 原文轨并落盘，返回 (文件, 扩展名, 语种, 原始语种名)。"""
+        tracks = tiktok_subs.fetch_tracks(source_url)
+        track = tiktok_subs.select_track(tracks, source_language)
+        text = tiktok_subs.fetch_track_text(track)
+        if not text.strip():
+            raise PlatformSubtitleError(f"TikTok 字幕轨内容为空: {track.lang_name}")
+        target = workdir / f"platform_source.{track.ext}"
+        target.write_text(text, encoding="utf-8")
+        return target, track.ext, track.lang or "auto", track.lang_name
 
     @staticmethod
     def _is_retryable_track_error(exc: BaseException) -> bool:

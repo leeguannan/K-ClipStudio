@@ -47,8 +47,8 @@ export type FrameStyle = "blur_bg" | "solid_bg" | "none";
 export type ColorPreset = "none" | "vivid" | "warm";
 export type SubtitleMode = "zh_only";
 
-/** 原片语种：ko 韩语 / ja 日语 / auto 由 whisper 自动检测。 */
-export type SourceLanguage = "ko" | "ja" | "auto";
+/** 原片语种：ko 韩语 / ja 日语 / en 英语 / auto 由 whisper 自动检测。 */
+export type SourceLanguage = "ko" | "ja" | "en" | "auto";
 
 /**
  * 制作模式：subtitle 字幕精翻（默认）/ narration AI 解说混剪。
@@ -103,6 +103,8 @@ export interface EffectsConfig {
   progress_bar: boolean;
   /** 0.0 ~ 1.0 */
   bgm_volume: number;
+  /** 内置 BGM 曲库曲目 key；空串 = 不加 BGM */
+  bgm_key: string;
 }
 
 export interface SubtitleStyleConfig {
@@ -164,7 +166,7 @@ export interface TaskCreate {
   glossary: Record<string, string>;
   /** 下载完成后是否暂停等待人工剪裁去广告（auto_pipeline=true 时后端自动跳过） */
   pause_for_trim: boolean;
-  /** 原片语种：ko 韩语 / ja 日语 / auto 自动检测 */
+  /** 原片语种：ko 韩语 / ja 日语 / en 英语 / auto 自动检测 */
   source_language?: SourceLanguage;
   /** 制作模式：subtitle 字幕精翻 / narration AI 解说混剪 */
   creation_mode?: CreationMode;
@@ -232,7 +234,7 @@ export interface TaskResponse {
   glossary: Record<string, string>;
   /** 下载完成后是否暂停等待人工剪裁去广告 */
   pause_for_trim: boolean;
-  /** 原片语种：ko 韩语 / ja 日语 / auto 自动检测 */
+  /** 原片语种：ko 韩语 / ja 日语 / en 英语 / auto 自动检测 */
   source_language?: SourceLanguage;
   /** 制作模式：subtitle 字幕精翻 / narration AI 解说混剪 */
   creation_mode?: CreationMode;
@@ -286,6 +288,18 @@ export interface TaskEventState {
 export interface ToolCapability {
   available: boolean;
   path: string | null;
+}
+
+/** GET /api/system/bgm-tracks 返回结构：内置 BGM 曲库条目。 */
+export interface BgmTrack {
+  /** 曲目稳定标识，写入配方 effects.bgm_key */
+  key: string;
+  title: string;
+  style: string;
+  /** 曲目时长（秒） */
+  duration: number;
+  license: string;
+  source: string;
 }
 
 /**

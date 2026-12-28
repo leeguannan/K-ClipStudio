@@ -115,9 +115,9 @@ pnpm dev
 | `COMPLETED` | 落库成片路径，前端可预览 / 下载 | — |
 
 - **进度语义**：任务进度是**当前阶段的相对进度**（0-100），每阶段各自从 0 起算。
-- **原片语种**：新建任务时选 `韩语（ko）` / `日语（ja）` / `自动检测（auto）`，默认 `ko`。
-  语种决定两件事——① whisper 的转写语言与**日文紧凑拼接**（日语没有词间空格）；
-  ② 百炼提示词的语境措辞（韩综 / 日综 / 原片）。翻译目标恒为简体中文。
+- **原片语种**：新建任务时选 `韩语（ko）` / `日语（ja）` / `英语（en）` / `自动检测（auto）`，
+  默认 `ko`。语种决定两件事——① whisper 的转写语言与**日文紧凑拼接**（日语没有词间空格）；
+  ② 百炼提示词的语境措辞（韩综 / 日综 / 英文 / 原片）。翻译目标恒为简体中文。
 - **发布文案（v3.4）**：`TRANSLATING` 出字幕之后自动写一份「标题 ×3 / 简介 / 标签」发布套件，
   落库到 `tasks.publish_meta`；生成失败**不阻断流水线**，只在事件流里挂一条提示，
   导出面板可随时手动重生成。人工校对过字幕、或历史老任务，都能点「重新生成」按
@@ -153,6 +153,17 @@ pnpm dev
   `KCLIP_PLATFORM_SUBS_VISION=0` 时精翻阶段不传视频路径（纯文本翻译）、不抽帧。
   剪裁（`trim_plan`）后字幕会按保留区间自动平移重映射（`subtitles_remapped` 幂等标记，只做一次）。
   断点续跑时发布文案从本任务 workdir 的 `show_brief.txt` 读取，不依赖单例 translator 内存。
+  **v3.9 起支持 TikTok**：TikTok 的字幕不在 yt-dlp 的 `subtitles` 桶里，而是嵌在页面
+  `__UNIVERSAL_DATA_FOR_REHYDRATION__` → `__DEFAULT_SCOPE__["webapp.video-detail"]
+  .itemInfo.itemStruct.video.subtitleInfos[]`（字段 `Url` / `LanguageCodeName` / `Format` /
+  `Source`(ASR|MANUAL) / `Version`(`1:whisper_lid` 表示 ASR)）。由
+  `backend/app/workers/tiktok_subs.py` 解析页面 JSON（不依赖 yt-dlp 抽取器），
+  抓轨时带浏览器 UA + `Accept-Language`（缺头会被 CDN 挡成 403），落盘为
+  `platform_source.<vtt|srt>`，后续与 YouTube 原文轨走同一条精翻链路。
+  TikTok 竖屏视频（1080×1920）历史上会被固定选流串 `[height<=1080]` 全部过滤掉，
+  yt-dlp 在 `extract_info(download=False)` 阶段就会抛 `ExtractorError: Requested format is
+  not available`；v3.9 起改为**构造期注入 callable 选流器**（`_ShortEdgeFormatSelector`），
+  按**短边 ≤ 1080** 选流，事后重算 spec 救不回来这件事不再发生。
 
 ### 清理：清缓存 vs 删任务
 
@@ -221,6 +232,27 @@ v3.4 起字幕不再可能顶出画面：**折行在前、缩字号在后**，�
   面板会显示失败原因并允许重试；自动生成阶段的失败则降级为一条提示。
 - 剪辑器局域网访问时 `navigator.clipboard` 可能不可用（非安全上下文），复制会
   自动降级到 `execCommand`，失败时在面板内留一行提示而不是弹 `alert`。
+
+---
+
+### 背景音乐（内置 BGM 曲库）
+
+成片默认不带 BGM；「二创配方」面板的「背景音乐」下拉可以直接挑一首内置曲目：
+
+| 能力 | 行为 |
+| --- | --- |
+| 曲库 | 随产品分发的 12 首免版权曲目，位于 `backend/assets/bgm/`，清单文件 `backend/assets/bgm/library.json` 是唯一来源 |
+| 选曲 | `GET /api/system/bgm-tracks` 下发曲目元数据（key / 曲名 / 曲风 / 时长 / 许可），前端不写死曲目表 |
+| 写入配方 | 选中曲目写进 `recipe.effects.bgm_key`，音量写进 `recipe.effects.bgm_volume`（选中时默认给 10% 垫底音量） |
+| 渲染注入 | 渲染前把曲目复制进任务工作目录 `bgm/`，再由 FFmpeg 混音；任务目录自包含，不依赖安装目录 |
+| 循环铺满 | 曲库曲目普遍短于成片，BGM 输入以 `-stream_loop -1` 循环，片长由人声（`amix=duration=first`）与 `-t` 决定 |
+| 不压人声 | 混音用 `amix=...:normalize=false`：BGM 是叠加层，不会把人声按输入数除 2（否则加了 BGM 反而把人声压低 6dB），峰值由 `alimiter` 兜底 |
+| 容错 | 未选曲 / 音量为 0 / 曲目缺失都按「不加 BGM」处理，不会让渲染失败 |
+
+- 许可：曲目来自 [Mixkit](https://mixkit.co/free-stock-music/)（Mixkit Free License，
+  可用于商业项目、无需署名）；`library.json` 里逐首记录了许可名与来源页。
+- 新增曲目：把 mp3 放进 `backend/assets/bgm/`，在 `library.json` 登记
+  `key` / `title` / `style` / `file` / `duration` 即可，前端下拉自动出现。
 
 ---
 
@@ -368,6 +400,9 @@ cd backend
 .venv/bin/python smoke_wav_probe.py  # 百炼流式 WAV 占位头时长口径 + 头修复 + 超长护栏 + 端到端混剪
 .venv/bin/python smoke_sse.py        # SSE 事件流：回放完整性 + 续传游标 + 终态断流 + 进度帧语义 + 状态快照 + 旧库回填
 .venv/bin/python smoke_sse_http.py   # 事件流 HTTP 契约：id 行 + Last-Event-ID 续传 + last_event_seq + 状态快照（真起 uvicorn）
+.venv/bin/python smoke_tiktok.py     # TikTok 平台轨：页面解析 / 语种归一 / 选流（短边）/ 下载管线 / 真实 yt-dlp callable 协议（离线）
+.venv/bin/python smoke_bgm.py        # BGM 曲库：清单解析 / 取曲备料 / 配方解析 / 真 FFmpeg 混音（人声不被压低 + 短曲循环铺满）
+.venv/bin/python scripts/verify_tiktok_real.py "<tiktok-url>"  # 真机链路：下载 + 抓 TikTok 原文轨 + 百炼精翻（需要 .env 的 DASHSCOPE_API_KEY）
 ```
 
 ---
@@ -397,5 +432,9 @@ cd backend
   不再要求 `zh-Hans` 自动翻译轨；找不到原文轨时命中「平台字幕轨缺失」并失败，
   此时请取消勾选改用转写+精译，或确认原片语种设置是否正确。平台原文轨的条目切分
   以平台轨自身时间轴为准，中文一律由百炼大模型精翻补齐，不再做原文-中文轨对齐。
+- **TikTok 原文轨依赖页面数据块**：TikTok 页面若返回风控空壳页（拿不到
+  `__UNIVERSAL_DATA_FOR_REHYDRATION__`）或该视频本身没有字幕轨，会明确失败并提示，
+  不静默回退到转写。此时可取消勾选改用转写 + 精译。字幕轨 URL 带时效签名，
+  抓轨需带浏览器 UA + `Referer`，否则 CDN 返回 403。
 - `yarn/pnpm install` 之外的产物（`node_modules/`、`dist/`、`data/`）不入库。
 - `.env` 含真实密钥，**已在 `.gitignore` 中**，切勿手动 `git add`。

@@ -1426,9 +1426,15 @@ _LANGUAGE_PROFILES: dict[str, dict[str, str]] = {
         "content": "日综",
         "script": "日文",
     },
+    "en": {
+        "role": "资深英文视频字幕翻译",
+        "task": "为中国观众翻译英文视频字幕",
+        "content": "英文",
+        "script": "英文",
+    },
     "auto": {
         "role": "资深综艺字幕翻译",
-        "task": "为中国观众翻译原片语种（韩语或日语）的综艺字幕",
+        "task": "为中国观众翻译原片语种（韩语、日语或英语）的视频字幕",
         "content": "综艺",
         "script": "原片",
     },
@@ -1436,7 +1442,7 @@ _LANGUAGE_PROFILES: dict[str, dict[str, str]] = {
 
 
 def _normalize_source_language(language: str | None) -> str:
-    """把语种参数归一到受支持的取值（ko / ja / auto），非法值回落 ``ko``。"""
+    """把语种参数归一到受支持的取值（ko / ja / en / auto），非法值回落 ``ko``。"""
     candidate = str(language or "").strip().lower()
     if candidate not in _LANGUAGE_PROFILES:
         return "ko"

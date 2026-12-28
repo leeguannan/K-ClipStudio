@@ -321,6 +321,7 @@ export function NewTaskDialog({
                     [
                       { value: "ko", label: "韩语（ko）" },
                       { value: "ja", label: "日语（ja）" },
+                      { value: "en", label: "英语（en）" },
                       { value: "auto", label: "自动检测（auto）" },
                     ] as const
                   ).map((option) => (

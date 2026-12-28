@@ -57,7 +57,7 @@ DEFAULT_LANGUAGE = "ko"
 # auto = 由 whisper 自动检测语种（此时不向 mlx_whisper 传 language 参数）。
 LANGUAGE_AUTO = "auto"
 # 支持的原片语种白名单。
-SUPPORTED_LANGUAGES = ("ko", "ja", LANGUAGE_AUTO)
+SUPPORTED_LANGUAGES = ("ko", "ja", "en", LANGUAGE_AUTO)
 
 # ---- ASR 引擎路由（v3.1：云端高精度 + 本地回退）--------------------------
 

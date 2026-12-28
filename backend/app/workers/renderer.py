@@ -731,8 +731,11 @@ class VideoRenderer:
 
         if not has_audio:
             # 素材无音轨但指定了 BGM：BGM 本身就是节目音轨，同样做归一化。
+            # 顺序是「先 loudnorm 再 volume」：loudnorm 会把电平拉回目标值，
+            # 反过来写就会把用户设定的 bgm_volume 冲掉。
             parts.append(
-                f"[1:a]{_LOUDNESS_TARGET},aresample={_AUDIO_SAMPLE_RATE}[aout]"
+                f"[1:a]{_LOUDNESS_TARGET},volume={effects.bgm_volume:.3f},"
+                f"aresample={_AUDIO_SAMPLE_RATE}[aout]"
             )
             return "[aout]"
 
@@ -747,7 +750,11 @@ class VideoRenderer:
         )
         parts.append(
             # duration=first 以人声为准，BGM 过长会被截到片长，不会拖出黑场。
-            "[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0,"
+            # normalize=false：BGM 是叠加层，不该把人声按输入数除 2（否则加了
+            # BGM 反而把人声压低 6dB）；峰值交由后面的 alimiter 兜底。
+            # 注意 amix 的选项用「:」分隔，逗号是滤镜链分隔符。
+            "[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0:"
+            "normalize=false,"
             "alimiter=limit=0.95[aout]"
         )
         return "[aout]"
@@ -777,7 +784,9 @@ class VideoRenderer:
             str(source_path),
         ]
         if bgm_path is not None:
-            cmd.extend(["-i", str(bgm_path)])
+            # 曲库曲目普遍短于成片（1~5 分钟），循环铺满片长；
+            # 截断由 ``-t total`` 与 ``amix=duration=first`` 兜底。
+            cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
         cmd.extend(["-filter_complex", graph, "-map", "[vout]"])
 
         if audio_label is None:

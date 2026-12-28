@@ -964,6 +964,7 @@ async def check_source_language_prompts() -> None:
     """原片语种只切换提示词语境，翻译目标恒为简体中文。"""
     ko_p1, ko_p2 = await _capture_prompts("ko")
     ja_p1, ja_p2 = await _capture_prompts("ja")
+    en_p1, en_p2 = await _capture_prompts("en")
     auto_p1, auto_p2 = await _capture_prompts("auto")
 
     check("韩语档：Pass 1 称「韩综 / 韩文」", "韩综" in ko_p1 and "韩文" in ko_p1, ko_p1[:120])
@@ -973,15 +974,18 @@ async def check_source_language_prompts() -> None:
     check("日语档：Pass 2 为资深日综字幕翻译", "资深日综字幕翻译" in ja_p2, ja_p2[:120])
     check("日语档：Pass 2 用「日文原文」措辞", "日文原文" in ja_p2, ja_p2[:200])
 
+    check("英语档：Pass 1 称「英文」", "英文" in en_p1, en_p1[:120])
+    check("英语档：Pass 2 为资深英文视频字幕翻译", "资深英文视频字幕翻译" in en_p2, en_p2[:120])
+
     check("自动档：Pass 1 称「综艺 / 原片」", "综艺" in auto_p1 and "原片" in auto_p1, auto_p1[:120])
     check("自动档：Pass 2 用「原片原文」措辞", "原片原文" in auto_p2, auto_p2[:200])
     check(
-        "自动档：Pass 2 交代原片语种可能是韩语或日语",
-        "韩语或日语" in auto_p2,
+        "自动档：Pass 2 交代原片语种可能是韩语、日语或英语",
+        "韩语、日语或英语" in auto_p2,
         auto_p2[:200],
     )
 
-    for label, p2 in (("韩语", ko_p2), ("日语", ja_p2), ("自动", auto_p2)):
+    for label, p2 in (("韩语", ko_p2), ("日语", ja_p2), ("英语", en_p2), ("自动", auto_p2)):
         check(
             f"{label}档：输出目标恒为中文译文",
             '"zh": "地道中文译文' in p2 and "不要自行扩写" in p2,
@@ -999,12 +1003,13 @@ async def check_source_language_prompts() -> None:
         )
 
     check(
-        "非法 / 空语种回落 ko，大写 JA 归一为 ja",
+        "非法 / 空语种回落 ko，大写 JA / EN 归一为 ja / en",
         translator_mod._normalize_source_language("xx") == "ko"
         and translator_mod._normalize_source_language(None) == "ko"
         and translator_mod._normalize_source_language("") == "ko"
-        and translator_mod._normalize_source_language("JA") == "ja",
-        "ko/ja/auto 归一化",
+        and translator_mod._normalize_source_language("JA") == "ja"
+        and translator_mod._normalize_source_language("EN") == "en",
+        "ko/ja/en/auto 归一化",
     )
 
 

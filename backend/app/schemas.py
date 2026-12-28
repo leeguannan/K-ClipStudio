@@ -68,9 +68,9 @@ class EventType(str, Enum):
     FAILED = "failed"               # 任务失败收尾
 
 
-# 原片语种：ko 韩语 / ja 日语 / auto 由 whisper 自动检测。
+# 原片语种：ko 韩语 / ja 日语 / en 英语 / auto 由 whisper 自动检测。
 # 该取值贯穿「转写语言参数 → 翻译提示词语境 → 幻觉过滤与拼接规则」。
-SourceLanguage = Literal["ko", "ja", "auto"]
+SourceLanguage = Literal["ko", "ja", "en", "auto"]
 
 
 # 制作模式：
@@ -169,6 +169,10 @@ class EffectsConfig(BaseModel):
     )
     progress_bar: bool = Field(default=True, description="是否渲染底部进度条")
     bgm_volume: float = Field(default=0.0, ge=0.0, le=1.0, description="BGM 音量 0-1")
+    bgm_key: str = Field(
+        default="",
+        description="内置 BGM 曲库曲目 key（见 /api/system/bgm-tracks），空串 = 不加 BGM",
+    )
 
 
 class SubtitleStyleConfig(BaseModel):
@@ -297,6 +301,17 @@ class LoginSourceInfo(BaseModel):
     cookie_db: str = Field(..., description="cookie 库文件路径（仅用于展示存在性）")
 
 
+class BgmTrackInfo(BaseModel):
+    """内置 BGM 曲库中的一条曲目（供配方面板选曲）。"""
+
+    key: str = Field(..., description="曲目稳定标识，写入配方 effects.bgm_key")
+    title: str = Field(..., description="曲名")
+    style: str = Field(default="", description="曲风标签")
+    duration: float = Field(default=0.0, description="曲目时长（秒）")
+    license: str = Field(default="", description="许可名称")
+    source: str = Field(default="", description="来源页地址")
+
+
 class TaskEvent(BaseModel):
     """事件总线上的单条事件，也是 SSE 推送给前端的载荷。"""
 
@@ -343,7 +358,7 @@ class TaskCreate(BaseModel):
         default_factory=dict, description="专有名词映射表（原片原词 → 中文译名）"
     )
     source_language: SourceLanguage = Field(
-        default="ko", description="原片语种：ko 韩语 / ja 日语 / auto 自动检测"
+        default="ko", description="原片语种：ko 韩语 / ja 日语 / en 英语 / auto 自动检测"
     )
     creation_mode: CreationMode = Field(
         default="subtitle", description="制作模式：subtitle 字幕精翻 / narration AI 解说混剪"
@@ -382,7 +397,7 @@ class TaskResponse(BaseModel):
     use_platform_subtitles: bool = False
     glossary: dict[str, str] = Field(default_factory=dict)
     source_language: SourceLanguage = Field(
-        default="ko", description="原片语种：ko 韩语 / ja 日语 / auto 自动检测"
+        default="ko", description="原片语种：ko 韩语 / ja 日语 / en 英语 / auto 自动检测"
     )
     creation_mode: CreationMode = Field(
         default="subtitle", description="制作模式：subtitle 字幕精翻 / narration AI 解说混剪"

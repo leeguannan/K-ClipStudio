@@ -23,6 +23,8 @@ export interface RecipePreviewProps {
   progress: number;
   /** 模拟字幕译文，默认示例文本 */
   subtitleZh?: string;
+  /** 已选 BGM 曲名（只用于预览徽标展示） */
+  bgmTitle?: string;
 }
 
 const DEFAULT_ZH = "今天就用这一条视频，把字幕也一并做完";
@@ -94,6 +96,7 @@ export function RecipePreview({
   recipe,
   progress,
   subtitleZh,
+  bgmTitle,
 }: RecipePreviewProps) {
   const { width: canvasWidth, height: canvasHeight } = presetCanvasSize(
     recipe.output_preset,
@@ -299,7 +302,7 @@ export function RecipePreview({
                 className="text-zinc-100"
               />
               <span style={{ fontSize: 26 }} className="font-medium text-zinc-100">
-                BGM {bgmPercent}%
+                {bgmTitle ? `${bgmTitle} · BGM ${bgmPercent}%` : `BGM ${bgmPercent}%`}
               </span>
             </div>
           )}

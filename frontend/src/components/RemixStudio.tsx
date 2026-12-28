@@ -7,6 +7,7 @@
  */
 
 import type { ReactNode } from "react";
+import { useEffect, useState } from "react";
 import {
   CircleAlert,
   CircleCheck,
@@ -19,12 +20,14 @@ import {
   WandSparkles,
 } from "lucide-react";
 import type {
+  BgmTrack,
   ColorPreset,
   FrameStyle,
   OutputPreset,
   RemixRecipe,
   SubtitleStyleConfig,
 } from "../types/api";
+import { api } from "../api/client";
 import type { ActionState } from "../types/ui";
 import { actionFeedbackClass } from "../types/ui";
 import {
@@ -274,6 +277,33 @@ export function RemixStudio({
   const subtitle = recipe.subtitle_style;
   const canvas = presetCanvasSize(recipe.output_preset);
 
+  // 内置 BGM 曲库：随产品分发的免版权曲目，由后端下发，前端不写死曲目表。
+  const [bgmTracks, setBgmTracks] = useState<BgmTrack[]>([]);
+  useEffect(() => {
+    let alive = true;
+    api
+      .listBgmTracks()
+      .then((tracks) => {
+        if (alive) setBgmTracks(tracks);
+      })
+      .catch(() => {
+        if (alive) setBgmTracks([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  /** 选曲：选中即给出垫底用的默认音量（此前为 0 时），取消选曲保留音量设置。 */
+  const changeBgmKey = (key: string) => {
+    const nextVolume =
+      key && effects.bgm_volume <= 0 ? 0.1 : effects.bgm_volume;
+    onRecipeChange({
+      ...recipe,
+      effects: { ...effects, bgm_key: key, bgm_volume: nextVolume },
+    });
+  };
+
   return (
     <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(300px,400px)]">
       <div className="flex min-w-0 flex-col gap-4">
@@ -457,6 +487,26 @@ export function RemixStudio({
             onRecipeChange({ ...recipe, effects: { ...effects, bgm_volume: value } })
           }
         />
+
+        <div>
+          <span className="studio-label">背景音乐</span>
+          <select
+            value={effects.bgm_key ?? ""}
+            onChange={(event) => changeBgmKey(event.target.value)}
+            className="studio-input w-full text-xs"
+            aria-label="背景音乐"
+          >
+            <option value="">不加背景音乐</option>
+            {bgmTracks.map((track) => (
+              <option key={track.key} value={track.key}>
+                {track.title}（{track.style} · {Math.round(track.duration)}s）
+              </option>
+            ))}
+          </select>
+          <p className="mt-1 text-[11px] text-zinc-500">
+            内置曲库随产品分发，可商用免署名；渲染时自动循环铺满片长。
+          </p>
+        </div>
       </Panel>
 
       {/* 4. 字幕样式 */}
@@ -703,6 +753,9 @@ export function RemixStudio({
           <RecipePreview
             recipe={recipe}
             progress={previewProgress ?? PREVIEW_FALLBACK_PROGRESS}
+            bgmTitle={
+              bgmTracks.find((track) => track.key === effects.bgm_key)?.title
+            }
           />
 
           <p className="mt-3 text-[11px] leading-relaxed text-zinc-500">

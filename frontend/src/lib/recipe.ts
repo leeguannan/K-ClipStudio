@@ -29,6 +29,7 @@ export const DEFAULT_EFFECTS: EffectsConfig = {
   color_preset: "none",
   progress_bar: true,
   bgm_volume: 0.0,
+  bgm_key: "",
 };
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {

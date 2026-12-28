@@ -244,9 +244,9 @@ class Database:
         # 创建即固化一份带全部安全默认值的强类型配方，后续模块只读/改这份结构。
         recipe = RemixRecipe(output_preset=output_preset)
         glossary = glossary or {}
-        # 语种白名单：只接受 ko / ja / auto，其余一律回落到 ko。
+        # 语种白名单：只接受 ko / ja / en / auto，其余一律回落到 ko。
         source_language = (
-            source_language if source_language in ("ko", "ja", "auto") else "ko"
+            source_language if source_language in ("ko", "ja", "en", "auto") else "ko"
         )
         # 制作模式白名单：只接受 subtitle / narration，其余一律回落到 subtitle。
         creation_mode = (
