@@ -397,12 +397,153 @@ def test_selector_accepted_by_real_ytdlp() -> None:
     )
 
 
+def test_unsupported_tiktok_formats() -> None:
+    """TikTok Format 只认解析器真正支持的 vtt / srt / json3；ttml / json 不得混入。"""
+    payload = {
+        "subtitleInfos": [
+            {"LanguageCodeName": "eng-US", "Format": "ttml", "Source": "ASR",
+             "Url": "https://v16.example/a.ttml"},
+            {"LanguageCodeName": "eng-US", "Format": "json", "Source": "ASR",
+             "Url": "https://v16.example/b.json"},
+            {"LanguageCodeName": "eng-US", "Format": "webvtt", "Source": "ASR",
+             "Url": "https://v16.example/c.vtt"},
+            {"LanguageCodeName": "kor-KR", "Format": "srt", "Source": "ASR",
+             "Url": "https://v16.example/d.srt"},
+            {"LanguageCodeName": "jpn-JP", "Format": "json3", "Source": "ASR",
+             "Url": "https://v16.example/e.json3"},
+        ]
+    }
+    tracks = ts.extract_tracks(payload)
+    check(
+        "TikTok 轨抽取：ttml / json 被跳过，只留 vtt / srt / json3",
+        [t.ext for t in tracks] == ["vtt", "srt", "json3"]
+        and [t.lang for t in tracks] == ["en", "ko", "ja"],
+        str([(t.lang, t.ext) for t in tracks]),
+    )
+
+
+def test_m3u8_relative_segments() -> None:
+    """m3u8 分片行是相对路径时用 urljoin 按字幕轨地址补全。"""
+    requested: list[str] = []
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float) -> bytes:
+        requested.append(url)
+        if url.endswith("master.m3u8"):
+            return (
+                b"#EXTM3U\n#EXT-X-TARGETDURATION:3\n"
+                b"seg-1.vtt\n./sub/seg-2.vtt\n/sub/seg-3.vtt\n"
+                b"https://cdn2.example/seg-4.vtt\n"
+            )
+        return b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n"
+
+    original = ts._http_get
+    ts._http_get = fake_get
+    try:
+        track = ts.TikTokSubtitleTrack(
+            lang="en",
+            lang_name="eng-US",
+            ext="vtt",
+            url="https://v16.example/path/master.m3u8",
+            source="ASR",
+        )
+        text = ts.fetch_track_text(track)
+    finally:
+        ts._http_get = original
+
+    expected = [
+        "https://v16.example/path/master.m3u8",
+        "https://v16.example/path/seg-1.vtt",
+        "https://v16.example/path/sub/seg-2.vtt",
+        "https://v16.example/sub/seg-3.vtt",
+        "https://cdn2.example/seg-4.vtt",
+    ]
+    check(
+        "m3u8 分片：相对路径按字幕轨地址 urljoin 补全",
+        requested == expected,
+        str(requested),
+    )
+    check(
+        "m3u8 分片：拼成完整 VTT",
+        text.startswith("WEBVTT") and "hello" in text,
+        text[:60].replace("\n", "\\n"),
+    )
+
+
+def test_format_spec_edges() -> None:
+    """选流边界：avc1 等价 h264；无音频流时不选无声独立视频流。"""
+    avc_formats: list[dict[str, Any]] = [
+        {"format_id": "hevc_720p", "ext": "mp4", "vcodec": "hevc", "acodec": "aac",
+         "width": 720, "height": 1280},
+        {"format_id": "avc_720p", "ext": "mp4", "vcodec": "AVC1.4D401F", "acodec": "aac",
+         "width": 720, "height": 1280},
+    ]
+    check(
+        "选流：avc1（大小写不敏感）等同 h264，优先于排在前面的 hevc",
+        dl._build_format_spec(avc_formats, prefer_muxed_h264=True) == "avc_720p",
+        dl._build_format_spec(avc_formats, prefer_muxed_h264=True),
+    )
+
+    no_audio_formats: list[dict[str, Any]] = [
+        {"format_id": "v1080", "ext": "mp4", "vcodec": "h265", "acodec": "none",
+         "width": 1080, "height": 1920},
+        {"format_id": "mux720", "ext": "mp4", "vcodec": "h264", "acodec": "aac",
+         "width": 720, "height": 1280},
+    ]
+    check(
+        "选流：没有音频流时退回 muxed 单文件（不选无声独立视频流）",
+        dl._build_format_spec(no_audio_formats, prefer_muxed_h264=False) == "mux720",
+        dl._build_format_spec(no_audio_formats, prefer_muxed_h264=False),
+    )
+
+
+def test_en_source_language() -> None:
+    """en 原文轨：候选 en-orig → en，并能经 select_tracks 选中。"""
+    info: dict[str, Any] = {
+        "language": "en",
+        "automatic_captions": {
+            "en-orig": [{"ext": "vtt", "url": "https://x.example/en-orig.vtt"}],
+            "en": [{"ext": "vtt", "url": "https://x.example/en.vtt"}],
+            "zh-Hans": [{"ext": "vtt", "url": "https://x.example/zh.vtt"}],
+        },
+    }
+    candidates = ps._source_language_candidates(info, "en")
+    check(
+        "en 语种：原文轨候选先 en-orig 再 en",
+        candidates == ["en-orig", "en"],
+        str(candidates),
+    )
+    choice = ps.select_tracks(info, source_language="en")
+    check(
+        "en 语种：select_tracks 选中 en-orig 原文轨 + zh-Hans 中文轨",
+        choice.source_key == "en-orig"
+        and choice.source_lower == "en"
+        and choice.zh_key == "zh-Hans",
+        f"{choice.source_key}/{choice.source_lower}/{choice.zh_key}",
+    )
+    variant_info = {
+        "automatic_captions": {
+            "en-US": [{"ext": "vtt", "url": "https://x.example/en-us.vtt"}],
+        }
+    }
+    variant_candidates = ps._source_language_candidates(variant_info, "en")
+    check(
+        "en 语种：地区变体 en-US 也可作兜底候选",
+        variant_candidates[:2] == ["en-orig", "en"]
+        and "en-US" in variant_candidates,
+        str(variant_candidates),
+    )
+
+
 def main() -> int:
     test_url_and_language()
     test_parse_and_select()
     test_format_spec()
     test_tiktok_download_pipeline()
     test_selector_accepted_by_real_ytdlp()
+    test_unsupported_tiktok_formats()
+    test_m3u8_relative_segments()
+    test_format_spec_edges()
+    test_en_source_language()
     if FAILED:
         print(f"\n失败 {len(FAILED)} 项: {FAILED}")
         return 1

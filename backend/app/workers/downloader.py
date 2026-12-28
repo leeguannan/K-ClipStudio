@@ -140,27 +140,34 @@ def _build_format_spec(
     audios = [f for f in formats if not _is_video_stream(f) and _has_audio(f)]
 
     if prefer_muxed_h264:
-        h264 = [f for f in muxed if "h264" in str(f.get("vcodec") or "")]
+        h264 = [
+            f
+            for f in muxed
+            if "h264" in str(f.get("vcodec") or "").lower()
+            or "avc" in str(f.get("vcodec") or "").lower()
+        ]
         if h264:
             return str(h264[0].get("format_id"))
 
-    if standalone:
+    # 只有「独立视频流 + 音频流」都在时才走合并；否则宁可退回自带音轨的
+    # muxed 单文件，也不选出一条无声的独立视频流。
+    if standalone and audios:
         video = standalone[0]
-        if audios:
-            # 音频优先 m4a/mp4（对齐旧固定串 bestaudio[ext=m4a]），其次码率高者。
-            audios = sorted(
-                audios,
-                key=lambda f: (
-                    0 if f.get("ext") in ("m4a", "mp4") else 1,
-                    -float(f.get("abr") or f.get("tbr") or 0 or 0),
-                ),
-            )
-            audio_id = audios[0].get("format_id")
-            if audio_id:
-                return f"{video.get('format_id')}+{audio_id}"
-        return str(video.get("format_id"))
+        # 音频优先 m4a/mp4（对齐旧固定串 bestaudio[ext=m4a]），其次码率高者。
+        audios = sorted(
+            audios,
+            key=lambda f: (
+                0 if f.get("ext") in ("m4a", "mp4") else 1,
+                -float(f.get("abr") or f.get("tbr") or 0 or 0),
+            ),
+        )
+        audio_id = audios[0].get("format_id")
+        if audio_id:
+            return f"{video.get('format_id')}+{audio_id}"
     if muxed:
         return str(muxed[0].get("format_id"))
+    if standalone:
+        return str(standalone[0].get("format_id"))
     return "best"
 
 

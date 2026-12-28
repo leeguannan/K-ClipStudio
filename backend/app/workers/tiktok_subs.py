@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Iterator
@@ -85,18 +86,18 @@ _LANGUAGE_639_3_TO_1 = {
     "fil": "tl",
 }
 
-# TikTok Format → 本项目字幕解析器认识的扩展名。
+# TikTok Format → 本项目字幕解析器真正支持的扩展名。
+# 只收 parse_track_file 认识的格式：json（裸 JSON）与 ttml 解析器并不支持，
+# 不能硬映射成 vtt 混进白名单，否则下游解析会失败。
 _FORMAT_TO_EXT = {
     "webvtt": "vtt",
     "vtt": "vtt",
     "srt": "srt",
-    "json": "json",
     "json3": "json3",
-    "ttml": "vtt",
 }
 
 # 字幕轨文件的扩展名白名单（与 platform_subs.parse_track_file 对齐）。
-_SUPPORTED_EXTS = ("vtt", "srt", "json", "json3")
+_SUPPORTED_EXTS = ("vtt", "srt", "json3")
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ class TikTokSubtitleTrack:
     """TikTok 原始语种名（eng-US / kor-KR ...），用于日志与溯源。"""
 
     ext: str
-    """字幕文件扩展名：vtt / srt / json / json3。"""
+    """字幕文件扩展名：vtt / srt / json3。"""
 
     url: str
     """字幕文件地址（TikTok CDN，需带 Referer 才能取回）。"""
@@ -240,8 +241,8 @@ def extract_tracks(payload: dict[str, Any]) -> list[TikTokSubtitleTrack]:
             item.get("LanguageCodeName") or item.get("LanguageID") or item.get("Language") or ""
         ).strip()
         fmt = str(item.get("Format") or "").strip().lower()
-        ext = _FORMAT_TO_EXT.get(fmt, "vtt")
-        if ext not in _SUPPORTED_EXTS:
+        ext = _FORMAT_TO_EXT.get(fmt)
+        if ext is None or ext not in _SUPPORTED_EXTS:
             continue
         tracks.append(
             TikTokSubtitleTrack(
@@ -373,10 +374,13 @@ def fetch_track_text(track: TikTokSubtitleTrack, timeout: float = 30.0) -> str:
         entry = line.strip()
         if not entry or entry.startswith("#"):
             continue
-        if not entry.startswith(("http://", "https://")):
-            continue
+        # m3u8 里的分片行可能是相对路径（如 "seg-1.vtt" 或 "./x/seg.vtt"），
+        # 用 urljoin 基于字幕轨地址补全；绝对地址 urljoin 原样保留。
+        segment_url = urllib.parse.urljoin(track.url, entry)
         try:
-            segments.append(_http_get(entry, _TRACK_HEADERS, timeout).decode("utf-8", "replace"))
+            segments.append(
+                _http_get(segment_url, _TRACK_HEADERS, timeout).decode("utf-8", "replace")
+            )
         except (urllib.error.HTTPError, urllib.error.URLError) as exc:
             raise PlatformSubtitleError(f"TikTok 字幕分片下载失败：{exc}") from exc
     if not segments:

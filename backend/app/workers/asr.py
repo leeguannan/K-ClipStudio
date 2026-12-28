@@ -928,7 +928,7 @@ class BailianFileTransASR:
             "enable_itn": False,
         }
         # auto = 让模型自己判定语种，此时**不传** language 参数。
-        if language in ("ko", "ja"):
+        if language in ("ko", "ja", "en"):
             parameters["language"] = language
         payload: dict[str, Any] = {
             "model": self.model,

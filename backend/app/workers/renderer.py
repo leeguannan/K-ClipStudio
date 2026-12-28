@@ -406,10 +406,10 @@ class VideoRenderer:
                     f":color=black@0.38:t=fill"
                 )
                 cover_size = max(18, int(unit * 0.085))
-                if len(title_text) > 14:
-                    cover_size = int(cover_size * 0.72)
-                elif len(title_text) > 22:
+                if len(title_text) > 22:
                     cover_size = int(cover_size * 0.58)
+                elif len(title_text) > 14:
+                    cover_size = int(cover_size * 0.72)
                 font_file = self._resolve_font_file()
                 # 封面标题走自己的文本文件：用户手填的字不能被配方标题覆盖。
                 title_file = output_path.parent / ".cover_title.txt"

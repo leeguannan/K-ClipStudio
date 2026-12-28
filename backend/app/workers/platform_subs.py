@@ -166,7 +166,7 @@ def _source_language_candidates(
     lang = (source_language or "").strip().lower()
     keys = _track_keys(info, "automatic_captions") + _track_keys(info, "subtitles")
     auto = str(info.get("language") or "").strip().lower()
-    if lang in ("ko", "ja"):
+    if lang in ("ko", "ja", "en"):
         candidates = [f"{lang}-orig", lang]
         # 补充匹配地区变体（如 ko-KR / ja-JP）：有些视频没有 <lang>-orig，
         # 自动字幕轨的键只带地区后缀。

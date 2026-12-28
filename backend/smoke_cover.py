@@ -146,6 +146,18 @@ def test_render_cover(tmp: Path) -> None:
     leftovers2 = [p.name for p in tmp.iterdir() if p.name.startswith(".cover_")]
     check("手填标题的文本中间文件已清理", not leftovers2, f"残留 {leftovers2}")
 
+    # 超长标题（>22 字）：走 0.58 缩放分支，必须能出图不报错（旧分支顺序写反，>14 先命中）。
+    long_title = "这是一个超过二十二个字的超长封面标题用来验证缩放分支"
+    out_long = tmp / "cover_long.jpg"
+    asyncio.run(renderer.render_cover(video, out_long, recipe, title=long_title))
+    check(
+        "超长标题（>22 字）封面已产出",
+        out_long.is_file() and out_long.stat().st_size > 0,
+    )
+    check("超长标题样例确实 >22 字", len(long_title) > 22, f"{len(long_title)} 字")
+    leftovers3 = [p.name for p in tmp.iterdir() if p.name.startswith(".cover_")]
+    check("超长标题的文本中间文件已清理", not leftovers3, f"残留 {leftovers3}")
+
 
 def test_api(tmp: Path) -> None:
     """API 契约：POST /api/tasks/{id}/cover 按手填标题出图并落库。"""
