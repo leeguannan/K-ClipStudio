@@ -248,6 +248,7 @@ v3.4 起字幕不再可能顶出画面：**折行在前、缩字号在后**，�
 | 循环铺满 | 曲库曲目普遍短于成片，BGM 输入以 `-stream_loop -1` 循环，片长由人声（`amix=duration=first`）与 `-t` 决定 |
 | 不压人声 | 混音用 `amix=...:normalize=false`：BGM 是叠加层，不会把人声按输入数除 2（否则加了 BGM 反而把人声压低 6dB），峰值由 `alimiter` 兜底 |
 | 容错 | 未选曲 / 音量为 0 / 曲目缺失都按「不加 BGM」处理，不会让渲染失败 |
+| 试听 | 选曲下拉右侧的「试听」按钮就地播放该曲目，按当前 BGM 音量（10% 时听到的就是成片里的相对关系）；接口 `GET /api/system/bgm-tracks/{key}/audio` 支持 HTTP Range（206 断点续传），浏览器可秒开并拖动进度 |
 
 - 许可：曲目来自 [Mixkit](https://mixkit.co/free-stock-music/)（Mixkit Free License，
   可用于商业项目、无需署名）；`library.json` 里逐首记录了许可名与来源页。

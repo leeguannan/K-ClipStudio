@@ -30,6 +30,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Iterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -416,6 +417,68 @@ async def list_bgm_tracks() -> list[BgmTrackInfo]:
     这里只暴露曲库元数据，不返回任何文件路径。
     """
     return [BgmTrackInfo(**track.to_dict()) for track in bgm_library.list_tracks()]
+
+
+def _bgm_audio_response(track: bgm_library.BgmTrack, request: Request) -> Response:
+    """BGM 试听音频响应：**带 Range 支持**，浏览器才能秒开并拖动进度。
+
+    浏览器 ``<audio>`` 播放时默认发 ``Range: bytes=...``；直接用 FileResponse
+    会整文件 200 返回（几 MB 的 mp3 尚可忍受，但没法 seek）。
+    """
+    path = track.path
+    size = path.stat().st_size
+    media_type = "audio/mpeg"
+    filename = f"{track.key}.mp3"
+
+    range_header = request.headers.get("range") or ""
+    if not range_header.startswith("bytes="):
+        return FileResponse(path, media_type=media_type, filename=filename)
+
+    spec = range_header[len("bytes=") :].split(",")[0].strip()
+    start_raw, _, end_raw = spec.partition("-")
+    try:
+        start = int(start_raw) if start_raw else 0
+        end = int(end_raw) if end_raw else size - 1
+    except ValueError:
+        return FileResponse(path, media_type=media_type, filename=filename)
+    if start >= size or start > end:
+        return Response(
+            status_code=416, headers={"Content-Range": f"bytes */{size}"}
+        )
+    end = min(end, size - 1)
+    length = end - start + 1
+
+    def _iter() -> "Iterator[bytes]":
+        with path.open("rb") as fh:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(
+        _iter(),
+        status_code=206,
+        media_type=media_type,
+        headers={
+            "Content-Range": f"bytes {start}-{end}/{size}",
+            "Content-Length": str(length),
+            "Accept-Ranges": "bytes",
+        },
+    )
+
+
+@app.get("/api/system/bgm-tracks/{key}/audio")
+async def bgm_track_audio(key: str, request: Request) -> Response:
+    """BGM 试听音频流（支持 Range 断点续传）。"""
+    track = bgm_library.get_track(key)
+    if track is None:
+        raise HTTPException(status_code=404, detail="BGM 曲目不存在")
+    return _bgm_audio_response(track, request)
+
 
 @app.get("/health")
 async def health() -> dict:

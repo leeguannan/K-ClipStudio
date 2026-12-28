@@ -7,7 +7,7 @@
  */
 
 import type { ReactNode } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CircleAlert,
   CircleCheck,
@@ -15,7 +15,9 @@ import {
   Eye,
   Film,
   LoaderCircle,
+  Play,
   Save,
+  Square,
   Type,
   WandSparkles,
 } from "lucide-react";
@@ -304,6 +306,68 @@ export function RemixStudio({
     });
   };
 
+  // 试听：正在播放的曲目 key（空串 = 未播放）。
+  const [previewKey, setPreviewKey] = useState("");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  /** 停止试听并清掉播放态。 */
+  const stopPreview = () => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+    }
+    setPreviewKey("");
+  };
+
+  /**
+   * 试听/停止试听某首曲目。
+   *
+   * 播放音量跟随当前「BGM 音量」滑杆，这样听到的就是成片里的相对关系；
+   * 滑杆为 0（还没定音量）时按满音量播，至少能听清曲风。
+   */
+  const togglePreview = (key: string) => {
+    if (!key) return;
+    if (previewKey === key) {
+      stopPreview();
+      return;
+    }
+    let audio = audioRef.current;
+    if (!audio) {
+      audio = new Audio();
+      audio.preload = "none";
+      audioRef.current = audio;
+    }
+    audio.pause();
+    audio.src = api.bgmTrackAudioUrl(key);
+    audio.volume = Math.min(1, Math.max(0.05, effects.bgm_volume || 1));
+    audio.onended = () => setPreviewKey("");
+    audio.onerror = () => setPreviewKey("");
+    void audio.play().then(
+      () => setPreviewKey(key),
+      () => setPreviewKey(""),
+    );
+  };
+
+  // 组件卸载时停掉试听，避免后台继续出声。
+  useEffect(() => {
+    return () => {
+      const audio = audioRef.current;
+      if (audio) {
+        audio.pause();
+        audio.src = "";
+      }
+    };
+  }, []);
+
+  // 换曲时若正在试听旧曲，停止它（避免听到的和选中的不是同一首）。
+  useEffect(() => {
+    if (previewKey && previewKey !== effects.bgm_key) {
+      stopPreview();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effects.bgm_key]);
+
   return (
     <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(300px,400px)]">
       <div className="flex min-w-0 flex-col gap-4">
@@ -490,21 +554,43 @@ export function RemixStudio({
 
         <div>
           <span className="studio-label">背景音乐</span>
-          <select
-            value={effects.bgm_key ?? ""}
-            onChange={(event) => changeBgmKey(event.target.value)}
-            className="studio-input w-full text-xs"
-            aria-label="背景音乐"
-          >
-            <option value="">不加背景音乐</option>
-            {bgmTracks.map((track) => (
-              <option key={track.key} value={track.key}>
-                {track.title}（{track.style} · {Math.round(track.duration)}s）
-              </option>
-            ))}
-          </select>
+          <div className="flex items-center gap-2">
+            <select
+              value={effects.bgm_key ?? ""}
+              onChange={(event) => changeBgmKey(event.target.value)}
+              className="studio-input min-w-0 flex-1 text-xs"
+              aria-label="背景音乐"
+            >
+              <option value="">不加背景音乐</option>
+              {bgmTracks.map((track) => (
+                <option key={track.key} value={track.key}>
+                  {track.title}（{track.style} · {Math.round(track.duration)}s）
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => togglePreview(effects.bgm_key ?? "")}
+              disabled={!effects.bgm_key}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950/70 px-2.5 py-1.5 text-xs text-zinc-100 transition hover:border-brand-400 disabled:cursor-not-allowed disabled:opacity-40"
+              aria-label={previewKey === effects.bgm_key ? "停止试听" : "试听背景音乐"}
+            >
+              {previewKey === effects.bgm_key ? (
+                <>
+                  <Square className="h-3 w-3" />
+                  停止
+                </>
+              ) : (
+                <>
+                  <Play className="h-3 w-3" />
+                  试听
+                </>
+              )}
+            </button>
+          </div>
           <p className="mt-1 text-[11px] text-zinc-500">
-            内置曲库随产品分发，可商用免署名；渲染时自动循环铺满片长。
+            试听按当前 BGM 音量播放（{Math.round(effects.bgm_volume * 100)}%）；
+            内置曲库随产品分发，可商用免署名，渲染时自动循环铺满片长。
           </p>
         </div>
       </Panel>

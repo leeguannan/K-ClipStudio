@@ -306,6 +306,49 @@ def test_render_mix() -> None:
         ok("BGM 输入开启循环（短曲自动铺满片长）")
 
 
+def test_preview_endpoint() -> None:
+    """试听音频端点：整文件 200 + Range 206 + 未知曲目 404。"""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    resp = client.get("/api/system/bgm-tracks")
+    if resp.status_code != 200:
+        fail("试听端点", f"曲库列表返回 {resp.status_code}")
+    tracks = resp.json()
+    if not tracks:
+        fail("试听端点", "曲库列表为空")
+        return
+    key = tracks[0]["key"]
+
+    resp = client.get(f"/api/system/bgm-tracks/{key}/audio")
+    if resp.status_code != 200:
+        fail("试听端点", f"整文件返回 {resp.status_code}")
+    elif len(resp.content) < 1024:
+        fail("试听端点", "整文件内容过短")
+    else:
+        ok(f"整文件 200（{key}，{len(resp.content)} 字节）")
+
+    resp = client.get(
+        f"/api/system/bgm-tracks/{key}/audio", headers={"Range": "bytes=0-1023"}
+    )
+    if resp.status_code != 206:
+        fail("试听端点", f"Range 请求返回 {resp.status_code}，应为 206")
+    elif len(resp.content) != 1024:
+        fail("试听端点", f"Range 返回 {len(resp.content)} 字节，应为 1024")
+    elif resp.headers.get("content-range", "").split("/")[0] != "bytes 0-1023":
+        fail("试听端点", f"Content-Range 不对：{resp.headers.get('content-range')}")
+    else:
+        ok("Range 断点续传 206（bytes 0-1023）")
+
+    resp = client.get("/api/system/bgm-tracks/__missing__/audio")
+    if resp.status_code != 404:
+        fail("试听端点", f"未知曲目返回 {resp.status_code}，应为 404")
+    else:
+        ok("未知曲目返回 404")
+
+
 def main() -> int:
     print("=" * 60)
     print("BGM 曲库 / 混音链路冒烟测试")
@@ -314,6 +357,7 @@ def main() -> int:
     test_lookup_and_stage()
     test_recipe_resolution()
     test_render_mix()
+    test_preview_endpoint()
     print("\n" + "=" * 60)
     print(f"BGM SMOKE OK —— {len(PASSED)} 项全部通过")
     print("=" * 60)

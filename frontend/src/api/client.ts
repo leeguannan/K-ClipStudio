@@ -167,6 +167,15 @@ export const api = {
     return request<BgmTrack[]>("/system/bgm-tracks");
   },
 
+  /**
+   * BGM 试听音频地址（后端支持 Range 断点续传）。
+   *
+   * 直接给 `<audio>` 用，不走 JSON 封装。
+   */
+  bgmTrackAudioUrl(key: string): string {
+    return `/api/system/bgm-tracks/${encodeURIComponent(key)}/audio`;
+  },
+
   // ---- 预留端点（后端对应模块落地后即可用）------------------------------
 
   saveRecipe(taskId: string, recipe: RemixRecipe): Promise<TaskResponse> {
