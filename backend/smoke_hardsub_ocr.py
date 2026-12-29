@@ -250,6 +250,33 @@ async def test_detect_and_crops(video: Path) -> None:
     )
 
 
+    # 回归：空帧（n_frames <= 0）时 _detect_sync 返回 ([], False)，detect 返回 []，不抛解包异常。
+    _zero_frame_run_calls = {"n": 0}
+
+    def _zero_frame_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+        _zero_frame_run_calls["n"] += 1
+        if kwargs.get("text"):
+            # ffprobe 探尺寸（_probe_video_size 传 text=True）
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout='{"streams":[{"width":640,"height":360}]}', stderr="")
+        # ffmpeg 解码 ROI 灰度流：返回空 stdout（0 帧）
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+
+    _real_run = ho.subprocess.run
+    ho.subprocess.run = _zero_frame_run  # type: ignore[assignment]
+    try:
+        direct = ho._detect_sync(
+            FFMPEG, FFPROBE, video, 8.0, ho.ROI_PRESETS["bottom"], 1.5, 320, 8.0, 0.3, 60.0
+        )
+        via_public = await ho.detect_subtitle_segments(FFMPEG, FFPROBE, video, 8.0, "bottom", 1.5)
+    finally:
+        ho.subprocess.run = _real_run  # type: ignore[assignment]
+    check(
+        "回归：n_frames<=0 空帧时 _detect_sync 返回 ([], False)、detect 返回 []（无解包异常）",
+        direct == ([], False) and via_public == [],
+        f"direct={direct} detect={via_public}",
+    )
+
+
 # ---- 2. Mock 百炼视觉模型 -----------------------------------------------------
 
 

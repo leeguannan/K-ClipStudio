@@ -1168,27 +1168,13 @@ class Orchestrator:
             f"画面硬字幕 OCR：源片 {source.name}，ROI 预设 {task.hardsub_roi}",
             {"stage": TaskStatus.TRANSCRIBING.value, "hardsub_roi": task.hardsub_roi},
         )
-        # 抽稀等提示同时写入任务日志（on_progress 只推进度，不一定带文本事件）。
-        def _relay(progress: float, message: str) -> None:
-            if on_progress:
-                on_progress(progress, message)
-            if "抽稀" in (message or ""):
-                # 该回调运行在 asyncio.to_thread 的工作线程里，直接 publish 到内存总线（不落盘）。
-                self.bus.publish(task_id, {
-                    "seq": _EPHEMERAL_PROGRESS_SEQ,
-                    "task_id": task_id,
-                    "type": EventType.PROGRESS,
-                    "message": message,
-                    "data": {"stage": TaskStatus.TRANSCRIBING.value},
-                })
-
         return await hardsub_ocr.extract_hardsub_subtitles(
             ffmpeg,
             ffprobe,
             source,
             duration,
             task.hardsub_roi,
-            on_progress=_relay,
+            on_progress=on_progress,
         )
 
     async def _transcribe_with_bailian(

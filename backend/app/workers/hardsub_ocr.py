@@ -230,7 +230,7 @@ def _detect_sync(
     raw = np.frombuffer(proc.stdout, dtype=np.uint8)
     n_frames = int(raw.size // frame_size)
     if n_frames <= 0:
-        return []
+        return [], False
     frames = raw[: n_frames * frame_size].reshape(n_frames, frame_size).astype(np.float32)
 
     # 变化评分：边缘强度图帧差（主）与原始灰度帧差（兜底，仅在边缘差极小的
@@ -483,8 +483,6 @@ async def _post_with_retry(
     backoff: tuple[float, ...] = RETRY_BACKOFF_SECONDS,
 ) -> Any:
     """POST 视觉模型，对 HTTP 429 / 5xx 及临时网络异常做最多 len(backoff) 次退避重试（0.5s / 1.0s）。"""
-    import asyncio as _asyncio
-
     last_exc: HardsubOcrError | None = None
     attempts = len(backoff) + 1
     for attempt in range(attempts):
@@ -493,7 +491,7 @@ async def _post_with_retry(
         except Exception as exc:  # noqa: BLE001 - httpx 网络/超时错误统一包装
             last_exc = HardsubOcrError(f"百炼视觉模型请求失败: {exc}")
             if attempt < len(backoff):
-                await _asyncio.sleep(backoff[attempt])
+                await asyncio.sleep(backoff[attempt])
                 continue
             raise last_exc from exc
         status = int(getattr(resp, "status_code", 200) or 200)
@@ -506,7 +504,7 @@ async def _post_with_retry(
             last_exc = HardsubOcrError(f"百炼视觉模型调用失败（HTTP {status}）: {detail}")
             retryable = status == 429 or 500 <= status < 600
             if retryable and attempt < len(backoff):
-                await _asyncio.sleep(backoff[attempt])
+                await asyncio.sleep(backoff[attempt])
                 continue
             raise last_exc
         try:
