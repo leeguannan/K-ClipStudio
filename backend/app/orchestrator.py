@@ -1125,7 +1125,15 @@ class Orchestrator:
             return
 
         # 断点：阶段已完成且字幕已落库则跳过。
-        if TaskStatus.TRANSCRIBING in task.completed_stages and task.subtitles:
+        has_downstream_checkpoint = any(
+            stage in task.completed_stages
+            for stage in (TaskStatus.TRANSLATING, TaskStatus.AWAITING_REVIEW)
+        )
+        if (
+            TaskStatus.TRANSCRIBING in task.completed_stages
+            and task.subtitles
+            and not has_downstream_checkpoint
+        ):
             await self._publish(task_id, EventType.LOG, "字幕已存在，断点跳过转写阶段")
             return
 
@@ -1176,10 +1184,19 @@ class Orchestrator:
         if not items:
             raise TaskConflictError("转写结果为空，未生成任何字幕")
 
+        # 重新跑 ASR 后字幕内容可能变化：与 OCR 分支一致，清掉下游断点（翻译/审校）
+        # 与旧翻译警告，让流水线继续执行翻译、审校，避免被旧断点误判为已完成。
+        remaining_stages = [
+            s.value
+            for s in task.completed_stages
+            if s not in (TaskStatus.TRANSLATING, TaskStatus.AWAITING_REVIEW)
+        ]
         await self.db.update_task(
             task_id,
             subtitles=[item.model_dump() for item in items],
             progress=100.0,
+            completed_stages=remaining_stages,
+            translation_warning="",
         )
         await self._publish_progress(
             task_id, f"字幕生成完成，共 {len(items)} 条",
@@ -1408,6 +1425,21 @@ class Orchestrator:
             except (TypeError, ValueError):
                 duration = None
         video_meta = self._load_video_meta(workdir)
+        text_model = getattr(self.translator, "text_model", "")
+        start_msg = (
+            f"开始翻译：待译={len(task.subtitles)} 条，"
+            f"源语种={task.source_language}，文本模型={text_model}"
+        )
+        logger.info(start_msg)
+        await self._publish(
+            task_id, EventType.LOG, start_msg,
+            {
+                "stage": TaskStatus.TRANSLATING.value,
+                "subtitle_count": len(task.subtitles),
+                "source_language": task.source_language,
+                "text_model": text_model,
+            },
+        )
         translated = await self.translator.translate(
             task.subtitles,
             glossary=task.glossary,
@@ -1438,6 +1470,11 @@ class Orchestrator:
                 f"警告：{len(fallback_ids)}/{len(translated)} 条字幕未获得中文译文，"
                 f"已保留原片原文（ids={fallback_ids[:10]}）"
             )
+            last_batch_error = str(
+                getattr(self.translator, "last_batch_error", "") or ""
+            ).strip()
+            if last_batch_error:
+                warn_msg = f"{warn_msg}；原因：{last_batch_error}"
             await self.db.update_task(task_id, translation_warning=warn_msg)
             await self._publish(
                 task_id, EventType.LOG, warn_msg,
@@ -1644,8 +1681,27 @@ class Orchestrator:
             )
         else:
             ass_path = workdir / _ASS_FILE
+            ass_subtitles = task.subtitles
+            speed = float(recipe.effects.speed)
+            if abs(speed - 1.0) > 1e-9 and speed > 0:
+                # 成片按 setpts=PTS/speed（视频）与 atempo=speed（音频）变速；
+                # ASS 时间轴必须同步除以 speed，且用副本，绝不改 DB 原字幕对象。
+                ass_subtitles = [
+                    item.model_copy(
+                        update={
+                            "start": round(item.start / speed, 3),
+                            "end": round(
+                                max(item.start / speed + 0.05, item.end / speed), 3
+                            ),
+                        }
+                    )
+                    for item in task.subtitles
+                ]
+                speed_msg = f"ASS 时间轴已按 speed={speed:g} 缩放"
+                logger.info(speed_msg)
+                await self._publish(task_id, EventType.LOG, speed_msg)
             build_ass_file(
-                task.subtitles, recipe.subtitle_style, recipe.output_preset, ass_path
+                ass_subtitles, recipe.subtitle_style, recipe.output_preset, ass_path
             )
             await self.renderer.render(
                 source_path=source,

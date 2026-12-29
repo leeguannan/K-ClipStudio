@@ -235,10 +235,10 @@ def check_japanese_keeps_ascii_spacing() -> None:
             _seg(0.0, 1.0, "Hello world", [("Hello", 0.0, 0.4), ("world", 0.4, 1.0)]),
             # 日文字符与 ASCII 相邻 → 不插空格
             _seg(
-                1.8,
-                2.6,
+                2.1,
+                2.9,
                 "今日はHello",
-                [("今日は", 1.8, 2.2), ("Hello", 2.2, 2.6)],
+                [("今日は", 2.1, 2.5), ("Hello", 2.5, 2.9)],
             ),
         ]
     }

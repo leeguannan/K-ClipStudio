@@ -31,6 +31,7 @@ import difflib
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -89,18 +90,51 @@ BAILIAN_POLL_INTERVAL = 2.5
 # 上传到中转服务前的本地临时 MP3 文件名（落在任务 workdir 内）。
 _ASR_UPLOAD_MP3_NAME = "asr_upload.mp3"
 
-# 单条字幕目标上限（规范硬性要求“尽量不超过 3.5 秒”）。
-MAX_SEGMENT_SECONDS = 3.5
-# 弹性上限：句子尚未结束且语流连贯时，允许突破 3.5 秒继续吸收，
-# 直到遇到句末标点或触到该上限为止，避免把句尾最后一个短词
-# （例如 0.3s 的“없어요?”）单独劈成一条碎片字幕。
-SOFT_MAX_SEGMENT_SECONDS = 4.4
-# 词间停顿达到该阈值视为自然句读，优先在此断句。
-PAUSE_GAP_SECONDS = 0.5
-# 短于该时长的片段在合并 pass 中尝试与邻接片段合并。
-MIN_SEGMENT_SECONDS = 0.7
+# v3.13.2 整句切分默认值（更贴近自然说话节奏，避免一句话被切成碎片）：
+# 单条字幕目标上限 6.0s（KCLIP_ASR_MAX_SEGMENT_SECONDS 可覆盖）。
+MAX_SEGMENT_SECONDS = 6.0
+# 弹性上限 8.0s（KCLIP_ASR_SOFT_MAX_SEGMENT_SECONDS）：句子尚未结束且语流连贯时
+# 允许突破 MAX 继续吸收，直到遇到句末标点或触到软上限为止。
+SOFT_MAX_SEGMENT_SECONDS = 8.0
+# 词间停顿达到 0.85s 才视为自然句读优先断句（KCLIP_ASR_PAUSE_GAP_SECONDS）。
+PAUSE_GAP_SECONDS = 0.85
+# 短于 1.0s 的片段在合并 pass 中尝试与邻接片段合并（KCLIP_ASR_MIN_SEGMENT_SECONDS）。
+MIN_SEGMENT_SECONDS = 1.0
+# 相邻两条未以句末标点结尾、间隔小于该值且合并后不超过软上限时，合并成一句完整台词。
+_UNFINISHED_MERGE_GAP_SECONDS = 0.6
 # 时间戳保留精度，与 media_info 的三位小数风格一致。
 _TIME_ROUND = 3
+
+
+def _resolve_positive_seconds(env_name: str, default: float) -> float:
+    """读取正数秒级环境变量；未设/非法/<=0 时回落到默认值。"""
+    raw = os.environ.get(env_name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
+def resolve_max_segment_seconds() -> float:
+    return _resolve_positive_seconds("KCLIP_ASR_MAX_SEGMENT_SECONDS", MAX_SEGMENT_SECONDS)
+
+
+def resolve_soft_max_segment_seconds() -> float:
+    return _resolve_positive_seconds("KCLIP_ASR_SOFT_MAX_SEGMENT_SECONDS", SOFT_MAX_SEGMENT_SECONDS)
+
+
+def resolve_pause_gap_seconds() -> float:
+    return _resolve_positive_seconds("KCLIP_ASR_PAUSE_GAP_SECONDS", PAUSE_GAP_SECONDS)
+
+
+def resolve_min_segment_seconds() -> float:
+    return _resolve_positive_seconds("KCLIP_ASR_MIN_SEGMENT_SECONDS", MIN_SEGMENT_SECONDS)
+
 
 # ---- Whisper 幻觉过滤阈值 ------------------------------------------------
 
@@ -1692,7 +1726,46 @@ def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleI
             continue
         pending.append(segment)
     flush_pending()
-    return _shape_timeline(items, language)
+    return _shape_timeline(_merge_unfinished_fragments(items, language), language)
+
+
+def _merge_unfinished_fragments(
+    items: list[SubtitleItem], language: str = "ko"
+) -> list[SubtitleItem]:
+    """把相邻的「半句」字幕合并成一句完整台词。
+
+    条件：相邻两条都未以句末标点结尾、间隔 < 0.6s，且合并后总时长不超过
+    :func:`resolve_soft_max_segment_seconds`。句末标点优先：只要任一条已经
+    收句（以 ``.?!…。？！`` 结尾）就不合并，避免把两句话糊在一起。
+    """
+    if len(items) <= 1:
+        return [item.model_copy() for item in items]
+    soft_max = resolve_soft_max_segment_seconds()
+    result: list[SubtitleItem] = []
+    for item in sorted(items, key=lambda row: (row.start, row.end)):
+        if result:
+            prev = result[-1]
+            gap = item.start - prev.end
+            combined = max(prev.end, item.end) - prev.start
+            if (
+                prev.ko.strip()
+                and item.ko.strip()
+                and gap < _UNFINISHED_MERGE_GAP_SECONDS
+                and not _ends_sentence(prev.ko)
+                and not _ends_sentence(item.ko)
+                and combined <= soft_max + 1e-9
+            ):
+                result[-1] = prev.model_copy(
+                    update={
+                        "ko": _join_item_texts(prev.ko, item.ko, language),
+                        "start": prev.start,
+                        "end": max(prev.end, item.end),
+                        "zh": "",
+                    }
+                )
+                continue
+        result.append(item.model_copy())
+    return result
 
 
 def _shape_timeline(items: list[SubtitleItem], language: str = "ko") -> list[SubtitleItem]:
@@ -2232,19 +2305,22 @@ def _is_repetition_noise(text: str) -> bool:
 def _split_segments(
     words: list[dict[str, float | str]],
 ) -> list[list[dict[str, float | str]]]:
-    """按自然停顿与 3.5 秒上限把词流切成候选片段。
+    """按自然停顿与时长上限（默认 6.0s）把词流切成候选片段。
 
     断句规则：
     - 词间停顿达到 :data:`PAUSE_GAP_SECONDS`：正常断句；
-    - 累计时长达到 :data:`MAX_SEGMENT_SECONDS`（3.5s）：若当前词与上一词
+    - 累计时长达到 max_segment（默认 6.0s）：若当前词与上一词
       仍属同一连贯语流（gap < 0.25s）且上一词没有收尾，允许弹性延长，
-      直到遇到句末标点或累计时长触到 :data:`SOFT_MAX_SEGMENT_SECONDS`
-      （4.4s）为止——避免把句尾最后一个短词（如 0.3s 的“없어요?”）
+      直到遇到句末标点或累计时长触到 soft_max（默认 8.0s）为止——
+      避免把句尾最后一个短词（如 0.3s 的“없어요?”）
       单独劈成一条碎片字幕。
     """
     if not words:
         return []
 
+    max_segment = resolve_max_segment_seconds()
+    soft_max = resolve_soft_max_segment_seconds()
+    pause_gap = resolve_pause_gap_seconds()
     segments: list[list[dict[str, float | str]]] = []
     current: list[dict[str, float | str]] = [words[0]]
 
@@ -2253,17 +2329,17 @@ def _split_segments(
         gap = float(w["start"]) - float(current[-1]["end"])
         projected = float(w["end"]) - seg_start
 
-        if gap >= PAUSE_GAP_SECONDS:
+        if gap >= pause_gap:
             # 自然句读停顿：优先在此断句。
             segments.append(current)
             current = [w]
             continue
 
-        if projected >= MAX_SEGMENT_SECONDS:
+        if projected >= max_segment:
             # 常规上限已到：句子还没收尾且语流连贯时，弹性延长到软上限。
             coherent = gap < _COHERENT_GAP_SECONDS
             unfinished = not _ends_sentence(str(current[-1]["word"]))
-            if coherent and unfinished and projected <= SOFT_MAX_SEGMENT_SECONDS:
+            if coherent and unfinished and projected <= soft_max:
                 current.append(w)
                 continue
             segments.append(current)
@@ -2282,19 +2358,22 @@ def _merge_short_segments(
     """合并过短片段，避免 0.2~0.5 秒的碎片字幕。
 
     两轮合并：
-    1. 短片段吸收下一段（合并后不超过 3.5s）——与既有行为一致；
+    1. 短片段吸收下一段（合并后不超过 max_segment，默认 6.0s）；
     2. 兜底向前贴靠：仍过短的片段（多出现在句尾）与前一段间隔 < 0.35s
-       且合并后不超过弹性上限 4.4s 时，并入前一段。
+       且合并后不超过弹性上限（默认 8.0s）时，并入前一段。
     """
     if len(segments) <= 1:
         return segments
 
+    max_segment = resolve_max_segment_seconds()
+    soft_max = resolve_soft_max_segment_seconds()
+    min_segment = resolve_min_segment_seconds()
     merged: list[list[dict[str, float | str]]] = [segments[0]]
     for seg in segments[1:]:
         prev = merged[-1]
         prev_dur = float(prev[-1]["end"]) - float(prev[0]["start"])
         combined_dur = float(seg[-1]["end"]) - float(prev[0]["start"])
-        if prev_dur < MIN_SEGMENT_SECONDS and combined_dur <= MAX_SEGMENT_SECONDS:
+        if prev_dur < min_segment and combined_dur <= max_segment:
             merged[-1] = prev + seg
         else:
             merged.append(seg)
@@ -2303,11 +2382,11 @@ def _merge_short_segments(
     result: list[list[dict[str, float | str]]] = []
     for seg in merged:
         seg_dur = float(seg[-1]["end"]) - float(seg[0]["start"])
-        if result and seg_dur < MIN_SEGMENT_SECONDS:
+        if result and seg_dur < min_segment:
             prev = result[-1]
             gap = float(seg[0]["start"]) - float(prev[-1]["end"])
             combined_dur = float(seg[-1]["end"]) - float(prev[0]["start"])
-            if gap < _TAIL_ATTACH_GAP_SECONDS and combined_dur <= SOFT_MAX_SEGMENT_SECONDS:
+            if gap < _TAIL_ATTACH_GAP_SECONDS and combined_dur <= soft_max:
                 result[-1] = prev + seg
                 continue
         result.append(seg)

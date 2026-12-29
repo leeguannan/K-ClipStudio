@@ -223,6 +223,10 @@ class SubtitleTranslator:
         self.last_fallback_ids: list[int] = []
         # 真正未拿到译文（既非正常译文也非 [BGM] 噪音）的条目 id，由 translate 收尾回填。
         self.last_untranslated_ids: list[int] = []
+        # 最近一次 translate() 中 Pass 2 捕获到的最近失败原因摘要（已脱敏，含模型名）。
+        # 仅在字段为空串时表示本轮没有记录到 HTTP/解析异常；由 orchestrator 拼入
+        # translation_warning，让前端的「未翻译」告警带出真实原因。
+        self.last_batch_error: str = ""
         # 是否剔除被 Pass 2 判定为 [BGM] 的噪音行。默认开启：残余 BGM 幻听
         # 留在字幕里就是观众看到的鬼畜碎词；可用 ``KCLIP_FILTER_BGM=0`` 关闭，
         # 关闭后退化为"保留原文"的普通兜底（用于排查模型误判）。
@@ -272,6 +276,7 @@ class SubtitleTranslator:
         # 先清空，避免上一次调用的残留被当成本次结果。
         self.last_fallback_ids = []
         self.last_untranslated_ids = []
+        self.last_batch_error = ""
         self.last_visual_context = {}
         # BGM 噪音行：Pass 2 标了 [BGM] 的条目 id，收尾统一从结果里剔除。
         bgm_ids: set[int] = set()
@@ -1051,18 +1056,26 @@ class SubtitleTranslator:
                 source_language=source_language,
                 allow_bgm=allow_bgm,
             )
-            payload = {
+            # v3.13.2：Pass 2 与 Pass 1.5 / 发布文案一样改用 _apply_json_mode()。
+            # 百炼文本模型上的 json_object 会反向诱导出裸数组等非法结构；
+            # 默认不发送（KCLIP_LLM_JSON_MODE=1 时才恢复）。
+            payload = self._apply_json_mode({
                 "model": self.text_model,
                 "messages": messages,
                 "stream": False,
-                "response_format": {"type": "json_object"},
                 "enable_thinking": False,
-            }
+            })
             try:
                 async with httpx.AsyncClient(timeout=self.request_timeout) as own:
                     raw = await self._request_chat(own, payload)
                 mapping = self._parse_translations(raw, required_ids, allow_bgm=allow_bgm)
             except (httpx.HTTPError, ValueError) as exc:
+                # 记录脱敏后的失败摘要（含异常类型与批译模型名），供上层写进
+                # translation_warning，避免「只看到漏译、看不到 404/超时/JSON 原因」。
+                self.last_batch_error = (
+                    f"{type(exc).__name__}: {self._scrub(str(exc))[:200]} "
+                    f"（model={self.text_model}）"
+                )
                 logger.warning(
                     "翻译批次 %s 第 %d 轮失败: %s",
                     sorted(required_ids), attempt + 1, self._scrub(str(exc)),
@@ -1204,8 +1217,7 @@ class SubtitleTranslator:
         只有显式设 ``KCLIP_LLM_JSON_MODE=1`` 才恢复发送。
 
         Pass 1 视觉摘要与 Pass 2 批译**不使用**本方法（它们保留原有行为）：
-        实测 ``qwen3-vl-plus`` 与批译链路带不带该参数都 8/8、6/6 全对，没有
-        证据支持去动每集几十批的核心链路——最小修复只落在真正受害的两处。
+        Pass 1 视觉摘要保留原有行为；Pass 2 批译自 v3.13.2 起同样使用本方法。
         """
         if env_flag(JSON_MODE_ENV, False):
             return {**payload, "response_format": {"type": "json_object"}}
