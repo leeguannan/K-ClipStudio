@@ -249,6 +249,7 @@ export function TaskDetail({
             rendering={actions.render.pending}
             renderState={actions.render.state}
             subtitleStyle={recipe.subtitle_style}
+            outputPreset={recipe.output_preset}
             exportMeta={{
               title: task.title ?? undefined,
               sourceUrl: task.source_url,

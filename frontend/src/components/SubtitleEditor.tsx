@@ -45,7 +45,7 @@ import {
 } from "lucide-react";
 
 import { api } from "../api/client";
-import { formatSeconds, parseTimecode, roundTenth } from "../lib/format";
+import { formatSeconds, parseTimecode, presetCanvasSize, roundTenth } from "../lib/format";
 import {
   downloadText,
   formatDebugTxt,
@@ -59,7 +59,7 @@ import {
 } from "../lib/subtitleImport";
 import { DEFAULT_SUBTITLE_STYLE, hexToRgba } from "../lib/recipe";
 import { fitSubtitleText, subtitleSafeWidth } from "../lib/subtitleFit";
-import type { SubtitleItem, SubtitleStyleConfig } from "../types/api";
+import type { OutputPreset, SubtitleItem, SubtitleStyleConfig } from "../types/api";
 import { actionFeedbackClass } from "../types/ui";
 import type { ActionState } from "../types/ui";
 
@@ -78,6 +78,8 @@ export interface SubtitleEditorProps {
   renderState: ActionState;
   /** 二创配方的字幕样式：字号 / 主色 / 描边色 / 底部边距，缺省回退默认样式。 */
   subtitleStyle?: SubtitleStyleConfig;
+  /** 成片输出画幅：决定叠加层的逻辑画布尺寸，默认竖屏 1080×1920。 */
+  outputPreset?: OutputPreset;
   /**
    * 导出对照 `.txt` 的头部元信息（标题 / 源链接 / 源语种 / 人声分离）。
    *
@@ -95,15 +97,12 @@ export interface SubtitleEditorProps {
 const GRID_COLUMNS =
   "grid grid-cols-[36px_172px_minmax(0,0.9fr)_minmax(0,1.15fr)]";
 
-/** 逻辑画布基准宽度（竖屏 1080）：字幕字号按视频显示宽度等比缩放，与成片比例一致。 */
-const LOGICAL_CANVAS_WIDTH = 1080;
 /**
- * 叠加层距视频底部的距离：必须让开原生控制条。
- *
- * 取舍说明：margin_v 描述的是「竖屏成片画布（1920 高）内字幕距底部的距离」，
- * 而预览区是横屏代理流本身，没有对应的竖屏画布，无从一一映射；
- * 若强行按宽度折算，字幕会被顶到画面中上部，反而与成片观感不符。
- * 因此预览固定贴底，margin_v 的真实效果以成片为准。
+ * 逻辑画布按 output_preset 换算（竖屏 1080×1920 / 横屏 1920×1080）：
+ * 字号、安全宽度与色块内边距都以画布宽度为基准等比缩放；
+ * 叠加层距底部的距离按配方 margin_v / canvasHeight × 容器高度映射。
+ * 因此字幕位置、字号与安全折行和 RecipePreview / 最终 ASS 成片同口径。
+ * OVERLAY_BOTTOM 仅在容器尚未测量（frameHeight <= 0）时作为初始回退值。
  */
 const OVERLAY_BOTTOM = 48;
 /** seek 落点与字幕起点可能有毫秒级偏差，跳转后短暂保底显示该条。 */
@@ -472,12 +471,16 @@ export function SubtitleEditor({
   rendering,
   renderState,
   subtitleStyle,
+  outputPreset = "portrait_1080p",
   exportMeta,
 }: SubtitleEditorProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   /** 播放器容器元素：测量显示宽度，字幕字号按此等比缩放。 */
   const [frameEl, setFrameEl] = useState<HTMLDivElement | null>(null);
   const [frameWidth, setFrameWidth] = useState(0);
+  const [frameHeight, setFrameHeight] = useState(0);
+  const { width: canvasWidth, height: canvasHeight } =
+    presetCanvasSize(outputPreset);
   /** 代理预览流不可用时的降级标记。 */
   const [videoFailed, setVideoFailed] = useState(false);
   /** 当前选中的字幕行 id。 */
@@ -588,24 +591,35 @@ export function SubtitleEditor({
     syncTime(videoRef.current?.currentTime ?? currentTimeRef.current);
   }, [subtitles, syncTime]);
 
-  // 容器宽度变化时重算字幕字号（预览区随窗口伸缩）。
+  /** 测量容器宽高：宽用于字号/折行缩放，高用于按 margin_v 等比定位。 */
+  const measureFrame = useCallback((element: HTMLElement) => {
+    const rect = element.getBoundingClientRect();
+    setFrameWidth(rect.width);
+    setFrameHeight(rect.height);
+  }, []);
+
+  // 容器尺寸变化时重算字幕字号与底部位置（预览区随窗口伸缩）。
   useEffect(() => {
     if (!frameEl) return;
-    const apply = (width: number) => setFrameWidth(width);
-    apply(frameEl.getBoundingClientRect().width);
+    const apply = (width: number, height: number) => {
+      setFrameWidth(width);
+      setFrameHeight(height);
+    };
+    const rect = frameEl.getBoundingClientRect();
+    apply(rect.width, rect.height);
     const observer = new ResizeObserver((entries) => {
-      const rect = entries[0];
-      if (rect) apply(rect.contentRect.width);
+      const entry = entries[0];
+      if (entry) apply(entry.contentRect.width, entry.contentRect.height);
     });
     observer.observe(frameEl);
     return () => observer.disconnect();
   }, [frameEl]);
 
-  // 首帧先量一次宽度，避免字幕字号从 0 跳到目标值。
+  // 首帧先量一次宽高，避免字幕字号与位置从 0 跳到目标值。
   useLayoutEffect(() => {
     if (!frameEl) return;
-    setFrameWidth(frameEl.getBoundingClientRect().width);
-  }, [frameEl]);
+    measureFrame(frameEl);
+  }, [frameEl, measureFrame]);
 
   // 总时长取所有字幕结束时间的最大值：改了中间某条的结束时间，统计也要跟着变。
   const totalDuration = subtitles.reduce((max, s) => Math.max(max, s.end), 0);
@@ -886,10 +900,19 @@ export function SubtitleEditor({
     () => ({ ...DEFAULT_SUBTITLE_STYLE, ...subtitleStyle }),
     [subtitleStyle],
   );
-  const scale = frameWidth > 0 ? frameWidth / LOGICAL_CANVAS_WIDTH : 0;
+  const scale = frameWidth > 0 ? frameWidth / canvasWidth : 0;
   const zhFontSize = Math.max(12, Math.round(style.font_size * scale));
   const strokeWidth = Math.max(1, Math.round(zhFontSize * 0.08));
-  const overlayBottom = OVERLAY_BOTTOM;
+  // 与成片 ASS 一致：margin_v 是逻辑画布底部边距，按容器实际高度等比映射。
+  // 即使 margin_v 很小、叠加层贴近原生控制条，也不强行抬回固定 48px。
+  const rawBottom =
+    frameHeight > 0
+      ? Math.round((style.margin_v / canvasHeight) * frameHeight)
+      : OVERLAY_BOTTOM;
+  const overlayBottom =
+    frameHeight > 0
+      ? Math.max(0, Math.min(rawBottom, Math.max(0, frameHeight - 24)))
+      : OVERLAY_BOTTOM;
 
   /** 当前命中字幕：画面叠加层与右侧高亮共用同一份数据。 */
   const activeSubtitle = useMemo(() => {
@@ -918,9 +941,9 @@ export function SubtitleEditor({
   const overlayFitted = useMemo(() => {
     if (!overlayText) return null;
     return fitSubtitleText(overlayText, style.font_size, (size) =>
-      subtitleSafeWidth(LOGICAL_CANVAS_WIDTH, size, overlayBgEnabled),
+      subtitleSafeWidth(canvasWidth, size, overlayBgEnabled),
     );
-  }, [overlayText, style.font_size, overlayBgEnabled]);
+  }, [overlayText, style.font_size, overlayBgEnabled, canvasWidth]);
 
   return (
     <section className="studio-panel p-4">
@@ -1210,6 +1233,11 @@ export function SubtitleEditor({
                 className="w-full"
                 src={api.proxyStreamUrl(taskId)}
                 onError={() => setVideoFailed(true)}
+                onLoadedMetadata={(event) => {
+                  // 竖屏视频 metadata 到达后容器高度才会稳定，立即补测一次。
+                  const container = event.currentTarget.parentElement;
+                  if (container) measureFrame(container);
+                }}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 onEnded={() => setIsPlaying(false)}
@@ -1246,14 +1274,14 @@ export function SubtitleEditor({
                             padding: `${Math.max(
                               2,
                               Math.round(
-                                (overlayFitted.fontSize / LOGICAL_CANVAS_WIDTH) *
+                                (overlayFitted.fontSize / canvasWidth) *
                                   frameWidth *
                                   0.16,
                               ),
                             )}px ${Math.max(
                               4,
                               Math.round(
-                                (overlayFitted.fontSize / LOGICAL_CANVAS_WIDTH) *
+                                (overlayFitted.fontSize / canvasWidth) *
                                   frameWidth *
                                   0.28,
                               ),
@@ -1261,7 +1289,7 @@ export function SubtitleEditor({
                             borderRadius: Math.max(
                               3,
                               Math.round(
-                                (overlayFitted.fontSize / LOGICAL_CANVAS_WIDTH) *
+                                (overlayFitted.fontSize / canvasWidth) *
                                   frameWidth *
                                   0.14,
                               ),
