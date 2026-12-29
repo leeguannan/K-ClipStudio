@@ -271,47 +271,46 @@ def recognize_image_vision(
     try:
         if objc is not None:
             with objc.autorelease_pool():
-                observations = _recognize_with_vision(
-                    Vision, Quartz, NSURL, path, languages, minimum_text_height
+                detections = _detect_with_vision(
+                    Vision,
+                    Quartz,
+                    NSURL,
+                    path,
+                    languages,
+                    min_confidence,
+                    minimum_text_height,
                 )
         else:
-            observations = _recognize_with_vision(
-                Vision, Quartz, NSURL, path, languages, minimum_text_height
+            detections = _detect_with_vision(
+                Vision,
+                Quartz,
+                NSURL,
+                path,
+                languages,
+                min_confidence,
+                minimum_text_height,
             )
     except HardsubOcrError:
         raise
     except Exception as exc:  # noqa: BLE001 - pyobjc 异常统一包装
         raise HardsubOcrError(f"Apple Vision 识别异常: {exc}") from exc
 
-    detections: list[dict[str, Any]] = []
-    for obs in observations:
-        try:
-            candidates = obs.topCandidates_(1)
-            if not candidates:
-                continue
-            top = candidates[0]
-            text = str(top.string() or "").strip()
-            confidence = float(top.confidence())
-        except Exception:  # noqa: BLE001 - 单条候选异常跳过
-            continue
-        if not text or confidence < float(min_confidence):
-            continue
-        x, y, w, h = _bbox_of(obs)
-        detections.append(
-            {"text": text, "confidence": confidence, "x": x, "y": y, "w": w, "h": h}
-        )
     return _cluster_lines(detections)
 
 
-def _recognize_with_vision(
+def _detect_with_vision(
     Vision: Any,
     Quartz: Any,
     NSURL: Any,
     path: Path,
     languages: list[str],
+    min_confidence: float,
     minimum_text_height: float,
-) -> list[Any]:
-    """单帧 CGImage 解码 + VNRecognizeTextRequest，返回 observations（调用方负责 autorelease pool）。"""
+) -> list[dict[str, Any]]:
+    """单帧 CGImage 解码 + VNRecognizeTextRequest + 候选提取，全部在调用方 autorelease pool 内完成。
+
+    返回纯 Python detections 列表（不返回任何 ObjC 对象，池释放后不再访问）。
+    """
     url = NSURL.fileURLWithPath_(str(path))
     source = Quartz.CGImageSourceCreateWithURL(url, None)
     if source is None:
@@ -329,7 +328,25 @@ def _recognize_with_vision(
     ok, err = handler.performRequests_error_([request], None)
     if not ok:
         raise HardsubOcrError(f"Apple Vision 识别失败: {err}")
-    return request.results() or []
+    observations = request.results() or []
+    detections: list[dict[str, Any]] = []
+    for obs in observations:
+        try:
+            candidates = obs.topCandidates_(1)
+            if not candidates:
+                continue
+            top = candidates[0]
+            text = str(top.string() or "").strip()
+            confidence = float(top.confidence())
+        except Exception:  # noqa: BLE001 - 单条候选异常跳过
+            continue
+        if not text or confidence < float(min_confidence):
+            continue
+        x, y, w, h = _bbox_of(obs)
+        detections.append(
+            {"text": text, "confidence": confidence, "x": x, "y": y, "w": w, "h": h}
+        )
+    return detections
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +434,59 @@ def _sample_crops_sync(
     return samples
 
 
+def _edge_from_image_sync(Quartz: Any, NSURL: Any, path: Path, width: int) -> np.ndarray | None:
+    """单张裁图 → 缩略灰度图 → 二维边缘强度图；解码失败返回 None。
+
+    调用方负责 autorelease pool（在池内完成 CGImage / CGBitmapContext 创建与读取，
+    返回的是纯 numpy 数组，池释放后不再访问任何 ObjC 对象）。
+    """
+    url = NSURL.fileURLWithPath_(str(path))
+    source = Quartz.CGImageSourceCreateWithURL(url, None)
+    cg = Quartz.CGImageSourceCreateImageAtIndex(source, 0, None) if source is not None else None
+    if cg is None:
+        return None
+    src_w = max(1, Quartz.CGImageGetWidth(cg))
+    src_h = max(1, Quartz.CGImageGetHeight(cg))
+    ow = max(2, min(width, src_w))
+    oh = max(2, int(round(src_h * ow / src_w)))
+    space = Quartz.CGColorSpaceCreateDeviceGray()
+    ctx = Quartz.CGBitmapContextCreate(None, ow, oh, 8, ow, space, 0)
+    if ctx is None:
+        return None
+    Quartz.CGContextSetInterpolationQuality(ctx, 1)
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, ow, oh), cg)
+    data = Quartz.CGBitmapContextGetData(ctx)
+    if data is None:
+        return None
+    count = ow * oh
+    raw = None
+    # CGBitmapContextGetData 在 pyobjc 下返回 objc.varlist（不是 bytes-like），
+    # 需要用 as_buffer(n) / 取内存视图读取；再兼容 memoryview / bytes 与 numpy buffer。
+    try:
+        as_buffer = getattr(data, "as_buffer", None)
+        if callable(as_buffer):
+            raw = np.frombuffer(as_buffer(count), dtype=np.uint8)
+        elif isinstance(data, (memoryview, bytes, bytearray)):
+            raw = np.frombuffer(data, dtype=np.uint8, count=count)
+        else:
+            raw = np.frombuffer(data, dtype=np.uint8, count=count)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("边缘图读取位图缓冲区失败: %s", exc)
+        try:
+            raw = np.frombuffer(bytes(data), dtype=np.uint8, count=count)
+        except Exception as exc2:  # noqa: BLE001
+            logger.debug("边缘图读取位图缓冲区 bytes 兜底失败: %s", exc2)
+            raw = None
+    if raw is None or raw.size < count:
+        return None
+    img = raw[:count].reshape(oh, ow).astype(np.float32)
+    # 缩略二维边缘强度图（gx + gy），逐像素比较而非压成单一标量，
+    # 这样同背景换句也能被识别为变化帧。
+    gx = np.abs(np.diff(img, axis=1, prepend=img[:, :1]))
+    gy = np.abs(np.diff(img, axis=0, prepend=img[:1, :]))
+    return (gx + gy).astype(np.float32)
+
+
 def _edge_mean_sync(paths: list[Path], width: int = STATIC_DIFF_MAX_WIDTH) -> list[np.ndarray | None]:
     """把每张裁图缩成小灰度图并求边缘强度均值（轻量跳帧比较用；解码失败返回 None）。"""
     try:
@@ -424,60 +494,21 @@ def _edge_mean_sync(paths: list[Path], width: int = STATIC_DIFF_MAX_WIDTH) -> li
         from Foundation import NSURL  # type: ignore[import-not-found]
     except Exception:  # noqa: BLE001
         return [None] * len(paths)
+    try:
+        import objc  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        objc = None
     out: list[np.ndarray | None] = []
     for path in paths:
         try:
-            url = NSURL.fileURLWithPath_(str(path))
-            source = Quartz.CGImageSourceCreateWithURL(url, None)
-            cg = Quartz.CGImageSourceCreateImageAtIndex(source, 0, None) if source is not None else None
-            if cg is None:
-                out.append(None)
-                continue
-            src_w = max(1, Quartz.CGImageGetWidth(cg))
-            src_h = max(1, Quartz.CGImageGetHeight(cg))
-            ow = max(2, min(width, src_w))
-            oh = max(2, int(round(src_h * ow / src_w)))
-            space = Quartz.CGColorSpaceCreateDeviceGray()
-            ctx = Quartz.CGBitmapContextCreate(None, ow, oh, 8, ow, space, 0)
-            if ctx is None:
-                out.append(None)
-                continue
-            Quartz.CGContextSetInterpolationQuality(ctx, 1)
-            Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, ow, oh), cg)
-            data = Quartz.CGBitmapContextGetData(ctx)
-            if data is None:
-                out.append(None)
-                continue
-            count = ow * oh
-            raw = None
-            # CGBitmapContextGetData 在 pyobjc 下返回 objc.varlist（不是 bytes-like），
-            # 需要用 as_buffer(n) / 取内存视图读取；再兼容 memoryview / bytes 与 numpy buffer。
-            try:
-                as_buffer = getattr(data, "as_buffer", None)
-                if callable(as_buffer):
-                    raw = np.frombuffer(as_buffer(count), dtype=np.uint8)
-                elif isinstance(data, (memoryview, bytes, bytearray)):
-                    raw = np.frombuffer(data, dtype=np.uint8, count=count)
-                else:
-                    raw = np.frombuffer(data, dtype=np.uint8, count=count)
-            except Exception as exc:  # noqa: BLE001
-                logging.debug("边缘图读取位图缓冲区失败: %s", exc)
-                try:
-                    raw = np.frombuffer(bytes(data), dtype=np.uint8, count=count)
-                except Exception as exc2:  # noqa: BLE001
-                    logging.debug("边缘图读取位图缓冲区 bytes 兜底失败: %s", exc2)
-                    raw = None
-            if raw is None or raw.size < count:
-                out.append(None)
-                continue
-            img = raw[:count].reshape(oh, ow).astype(np.float32)
-            # 缩略二维边缘强度图（gx + gy），逐像素比较而非压成单一标量，
-            # 这样同背景换句也能被识别为变化帧。
-            gx = np.abs(np.diff(img, axis=1, prepend=img[:, :1]))
-            gy = np.abs(np.diff(img, axis=0, prepend=img[:1, :]))
-            out.append((gx + gy).astype(np.float32))
+            if objc is not None:
+                with objc.autorelease_pool():
+                    edge = _edge_from_image_sync(Quartz, NSURL, path, width)
+            else:
+                edge = _edge_from_image_sync(Quartz, NSURL, path, width)
+            out.append(edge)
         except Exception as exc:  # noqa: BLE001 - 单张解码失败按需识别
-            logging.debug("边缘图计算失败 %s: %s", path, exc)
+            logger.debug("边缘图计算失败 %s: %s", path, exc)
             out.append(None)
     return out
 
@@ -725,7 +756,6 @@ def _run_vision_sync(
     last_ocr_t = -10**9
     last_result: list[dict[str, Any]] = []
     reused_flags: list[bool] = []
-    static_escaped = 0
     frame_lines: list[list[dict[str, Any]]] = []
     frame_conf: list[float] = []
     for idx, (t, path) in enumerate(samples):
@@ -741,11 +771,6 @@ def _run_vision_sync(
             )
             if (t - last_ocr_t) < force_interval:
                 reuse = static_frame
-            elif static_frame:
-                # 保底扫描到点但画面 ROI 与上次真实 OCR 帧几乎相同（字幕未变）：继续复用，
-                # 避免静态台标被强制重复识别成多条重复字幕。
-                reuse = True
-                static_escaped += 1
         if reuse:
             skipped += 1
             reused_flags.append(True)
@@ -765,15 +790,14 @@ def _run_vision_sync(
             frame_conf.append(max((float(d["confidence"]) for d in lines), default=0.0))
         if on_progress and ((idx + 1) % max(1, progress_step) == 0):
             on_progress(min(99.0, 100.0 * (idx + 1) / len(samples)))
-    # 收尾兜底：头部被复用的帧可能仍挂着上一镜头；尾部只有「从未有过真实 OCR 变化」
-    # （static_escaped == 0 且尾部紧跟最后一个真实 OCR 帧）时补测，避免整段沿用上一句。
-    # 画面确实静止且已按保底扫描顺延过的情况不复测，防止把静态台标拆成多条重复字幕。
+    # 收尾兜底：头部被复用的帧可能仍挂着上一镜头，尾部被复用则补测一次，避免整段沿用上一句。
+    # （现在每 force_interval 秒都有一次强制 OCR 保底扫描，静态画面也会被重新识别。）
     extra_indices: list[int] = []
     if reused_flags:
         if reused_flags[0]:
             extra_indices.append(0)
         tail_idx = len(samples) - 1
-        if reused_flags[-1] and tail_idx not in extra_indices and static_escaped == 0:
+        if reused_flags[-1] and tail_idx not in extra_indices:
             extra_indices.append(tail_idx)
     for extra_idx in extra_indices:
         lines = recognize_image_vision(samples[extra_idx][1], languages, min_confidence)
