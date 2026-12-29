@@ -1167,6 +1167,7 @@ class Orchestrator:
                     initial_prompt=self._build_asr_prompt(task, workdir),
                     language=task.source_language,
                     vad_enabled=vad_enabled,
+                    demucs_enabled=task.demucs_enabled,
                 )
         finally:
             # 铁律：转写结束（成功或失败）立即删除临时 WAV，释放 512GB SSD 空间。
@@ -1242,6 +1243,7 @@ class Orchestrator:
                 context=self._build_asr_context(task, workdir),
                 language=task.source_language,
                 vad_enabled=vad_enabled,
+                demucs_enabled=task.demucs_enabled,
             )
         except ASRError as exc:
             detail = self._scrub_secrets(str(exc))
@@ -1255,26 +1257,32 @@ class Orchestrator:
                 initial_prompt=self._build_asr_prompt(task, workdir),
                 language=task.source_language,
                 vad_enabled=vad_enabled,
+                demucs_enabled=task.demucs_enabled,
             )
 
     @staticmethod
     async def _call_transcribe_audio(
-        worker: Any, *args: Any, vad_enabled: bool = True, **kwargs: Any
+        worker: Any,
+        *args: Any,
+        vad_enabled: bool = True,
+        demucs_enabled: bool | None = None,
+        **kwargs: Any,
     ) -> list[SubtitleItem]:
-        """调用 ASR 工作器的 ``transcribe_audio``，按签名兼容地透传 ``vad_enabled``。
+        """调用 ASR 工作器的 ``transcribe_audio``，按签名兼容地透传 ``vad_enabled`` / ``demucs_enabled``。
 
-        自定义测试桩 / 旧子类若未声明 ``vad_enabled`` 也不抛 TypeError（向后兼容）。
+        自定义测试桩 / 旧子类若未声明 ``vad_enabled`` / ``demucs_enabled`` 也不抛 TypeError（向后兼容）。
         """
         try:
             params = inspect.signature(worker.transcribe_audio).parameters.values()
-            accepts = any(
-                p.name == "vad_enabled" or p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in params
-            )
+            names = {p.name for p in params}
+            var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
         except (TypeError, ValueError):
-            accepts = False
-        if accepts:
+            names = set()
+            var_kw = False
+        if "vad_enabled" in names or var_kw:
             kwargs["vad_enabled"] = vad_enabled
+        if demucs_enabled is not None and ("demucs_enabled" in names or var_kw):
+            kwargs["demucs_enabled"] = demucs_enabled
         return await worker.transcribe_audio(*args, **kwargs)
 
     @staticmethod

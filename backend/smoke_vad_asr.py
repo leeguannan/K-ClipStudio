@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 import shutil
@@ -20,6 +21,9 @@ for _key in (
     'KCLIP_ASR_VAD_MIN_SPEECH_SECONDS',
     'KCLIP_ASR_VAD_MERGE_GAP_SECONDS',
     'KCLIP_ASR_VAD_MAX_SEGMENT_SECONDS',
+    'KCLIP_ASR_VAD_THRESHOLD',
+    'KCLIP_ASR_NO_SPEECH_THRESHOLD',
+    'KCLIP_ASR_LOGPROB_THRESHOLD',
 ):
     os.environ.pop(_key, None)
 
@@ -94,6 +98,11 @@ EXPECTED = ((4.0, 6.0), (13.0, 15.0), (22.5, 24.5))
 
 def test_detect() -> tuple[Path, list[tuple[float, float]]]:
     wav = synth_speech(TMP / 'speech30.wav')
+    check('v3.13.1 高召回默认：PAD=0.45s / MIN_SPEECH=0.15s / THRESHOLD=0.30',
+          abs(vad.resolve_pad_seconds() - 0.45) < 1e-9
+          and abs(vad.resolve_min_speech_seconds() - 0.15) < 1e-9
+          and abs(vad.resolve_silero_threshold() - 0.30) < 1e-9,
+          f'{vad.resolve_pad_seconds()}/{vad.resolve_min_speech_seconds()}/{vad.resolve_silero_threshold()}')
     with wave.open(str(wav), 'rb') as wf:
         ok_fmt = wf.getframerate() == 16000 and wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getnframes() == 30 * 16000
     check('测试 WAV：30s / 16kHz / 单声道 / 16bit（3 段语音 4-6、13-15、22.5-24.5s）', ok_fmt and wav.stat().st_size > 0, str(wav.stat().st_size))
@@ -104,14 +113,14 @@ def test_detect() -> tuple[Path, list[tuple[float, float]]]:
     if len(segs) == 3:
         contains = all(s <= a + 0.05 and e >= b - 0.05 for (s, e), (a, b) in zip(segs, EXPECTED))
         bounds = all(s >= a - 0.6 and e <= b + 0.6 for (s, e), (a, b) in zip(segs, EXPECTED))
-        check('语音段覆盖真实语音区间（含默认 0.35s 余量）', contains and bounds, repr(segs))
+        check('语音段覆盖真实语音区间（含默认 0.45s 余量）', contains and bounds, repr(segs))
     kept = sum(e - s for s, e in segs)
     check('仅保留语音区间：总时长远小于 30s', 0 < kept < 15.0, f'{kept:.2f}s')
     with env_vars(KCLIP_ASR_VAD_PAD_SECONDS='0.05', KCLIP_ASR_VAD_MIN_SPEECH_SECONDS='0.25', KCLIP_ASR_VAD_MERGE_GAP_SECONDS='0.45', KCLIP_ASR_VAD_MAX_SEGMENT_SECONDS='25.0'):
         tuned = vad.detect_speech_segments(wav)
         ok_tuned = len(tuned) == 3 and all(abs(s - a) <= 0.15 and abs(e - b) <= 0.15 for (s, e), (a, b) in zip(tuned, EXPECTED))
         check('env 覆盖 PAD/MIN_SPEECH/MERGE_GAP/MAX_SEGMENT 生效（边界贴近真值）', ok_tuned, repr(tuned))
-    with env_vars(KCLIP_ASR_VAD_MIN_SPEECH_SECONDS='2.5'):
+    with env_vars(KCLIP_ASR_VAD_PAD_SECONDS='0.0', KCLIP_ASR_VAD_MIN_SPEECH_SECONDS='2.5'):
         dropped = vad.detect_speech_segments(wav)
         check('KCLIP_ASR_VAD_MIN_SPEECH_SECONDS=2.5：2s 语音段被过滤为空', dropped == [], repr(dropped))
     silence = synth_speech(TMP / 'silence.wav', total=6.0, bursts=(), noise=0.0003)
@@ -134,6 +143,158 @@ def test_detect() -> tuple[Path, list[tuple[float, float]]]:
         fallback_parts = vad.detect_speech_segments(long_wav)
         check('MAX_SEGMENT_SECONDS 低于下限 1.0 时回落默认 25.0（不切分）', len(fallback_parts) == 1, repr(fallback_parts))
     return wav, segs
+
+
+class _FakeTensor:
+    def __init__(self, arr: np.ndarray) -> None:
+        self.arr = arr
+
+    def __len__(self) -> int:
+        return len(self.arr)
+
+    def __getitem__(self, item):
+        return _FakeTensor(self.arr[item])
+
+
+class _FakeFunctional:
+    @staticmethod
+    def pad(tensor: _FakeTensor, pad: tuple[int, int]) -> _FakeTensor:
+        return _FakeTensor(np.pad(tensor.arr, (pad[0], pad[1])))
+
+
+class _FakeNN:
+    functional = _FakeFunctional()
+
+
+class _FakeNoGrad:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeTorch:
+    nn = _FakeNN()
+
+    @staticmethod
+    def from_numpy(arr: np.ndarray) -> _FakeTensor:
+        return _FakeTensor(arr)
+
+    @staticmethod
+    def no_grad() -> _FakeNoGrad:
+        return _FakeNoGrad()
+
+
+class _FakeSileroModel:
+    def __init__(self, events: list[str] | None = None, prob: float = 0.9, with_reset: bool = True) -> None:
+        self.events = events if events is not None else []
+        self.prob = prob
+        if with_reset:
+            self.reset_states = self._reset
+
+    def _reset(self) -> None:
+        self.events.append('reset')
+
+    def __call__(self, chunk, sr):
+        self.events.append('call')
+        prob = self.prob
+
+        class _Prob:
+            def item(self) -> float:
+                return prob
+
+        return _Prob()
+
+
+def test_silero_path() -> None:
+    pcm = np.full(16000 * 2, 1000, dtype=np.int16)
+    orig_load = vad._load_silero
+    orig_avail = vad._silero_modules_available
+    orig_cache = dict(vad._SILERO_CACHE)
+    try:
+        events: list[str] = []
+        model = _FakeSileroModel(events)
+        vad._load_silero = lambda: (_FakeTorch(), model)
+        vad._silero_modules_available = lambda: True
+        segs1 = vad._detect_silero(pcm, 2.0)
+        segs2 = vad._detect_silero(pcm, 2.0)
+        check('Silero：每次扫描前调用 reset_states（2 次扫描 → 2 次 reset 且先于模型调用）',
+              events.count('reset') == 2 and events[0] == 'reset' and events[1] == 'call'
+              and isinstance(segs1, list) and bool(segs1) and isinstance(segs2, list),
+              repr(events[:4]))
+        check('Silero：默认阈值 0.30 下 prob=0.9 判为语音（返回非空段）', bool(segs1), repr(segs1))
+        no_reset_model = _FakeSileroModel(with_reset=False)
+        vad._load_silero = lambda: (_FakeTorch(), no_reset_model)
+        segs3 = vad._detect_silero(pcm, 2.0)
+        check('Silero：模型缺少 reset_states 时安全跳过不报错', isinstance(segs3, list) and bool(segs3), repr(segs3))
+        low_prob_model = _FakeSileroModel(prob=0.4)
+        vad._load_silero = lambda: (_FakeTorch(), low_prob_model)
+        segs_default = vad._detect_silero(pcm, 2.0)
+        with env_vars(KCLIP_ASR_VAD_THRESHOLD='0.5'):
+            segs_strict = vad._detect_silero(pcm, 2.0)
+        check('Silero：概率阈值读 KCLIP_ASR_VAD_THRESHOLD（prob=0.4 默认 0.30 检出，0.5 无段）',
+              bool(segs_default) and segs_strict == [], f'default={segs_default} strict={segs_strict}')
+        with env_vars(KCLIP_ASR_VAD_THRESHOLD=None):
+            check('默认 KCLIP_ASR_VAD_THRESHOLD=0.30', abs(vad.resolve_silero_threshold() - 0.30) < 1e-9,
+                  str(vad.resolve_silero_threshold()))
+    finally:
+        vad._load_silero = orig_load
+        vad._silero_modules_available = orig_avail
+        vad._SILERO_CACHE.clear()
+        vad._SILERO_CACHE.update(orig_cache)
+
+
+def test_short_pause_merge() -> None:
+    wav = synth_speech(TMP / 'short_pause.wav', total=2.0, bursts=(), noise=0.0003)
+    raw = [(0.5, 0.62), (0.70, 0.82)]
+    orig_energy = vad._detect_energy
+    vad._detect_energy = lambda pcm, sr, total: (list(raw), np.zeros(1, dtype=np.float32), 160, 480)
+    try:
+        with env_vars(KCLIP_ASR_VAD_PAD_SECONDS='0.45', KCLIP_ASR_VAD_MIN_SPEECH_SECONDS='0.15',
+                      KCLIP_ASR_VAD_MERGE_GAP_SECONDS='0.45', KCLIP_ASR_VAD_MAX_SEGMENT_SECONDS='25.0'):
+            segs = vad.detect_speech_segments(wav, backend='energy')
+        check('80ms 短停顿：带短停顿的语音在 pad+merge 后不被 min_speech 提前误删',
+              len(segs) == 1 and segs[0][1] - segs[0][0] >= 0.15 and segs[0][0] < 0.5 and segs[0][1] > 0.82,
+              repr(segs))
+        with env_vars(KCLIP_ASR_VAD_PAD_SECONDS='0.0', KCLIP_ASR_VAD_MIN_SPEECH_SECONDS='0.15',
+                      KCLIP_ASR_VAD_MERGE_GAP_SECONDS='0.02'):
+            dropped = vad.detect_speech_segments(wav, backend='energy')
+        check('80ms 短停顿：不合并时 0.12s 碎片才被 min_speech 丢弃（对照）', dropped == [], repr(dropped))
+    finally:
+        vad._detect_energy = orig_energy
+
+
+def test_high_bgm_energy() -> None:
+    sr = 16000
+    total = 30.0
+    n = int(round(total * sr))
+    rng = np.random.default_rng(11)
+    x = rng.normal(0.0, 0.12, n).astype(np.float64)
+    for s, e in EXPECTED:
+        a, b = int(round(s * sr)), int(round(e * sr))
+        t = np.arange(b - a) / sr
+        tone = 0.6 * np.sin(2 * np.pi * 220 * t) + 0.25 * np.sin(2 * np.pi * 440 * t) + 0.15 * np.sin(2 * np.pi * 660 * t)
+        x[a:b] += 0.65 * tone
+    wav = write_wav(TMP / 'high_bgm.wav', x, sr)
+    segs = vad.detect_speech_segments(wav, backend='energy')
+    covered = all(any(s <= a + 0.15 and e >= b - 0.15 for s, e in segs) for a, b in EXPECTED)
+    kept = sum(e - s for s, e in segs)
+    check('高占比 BGM（底噪偏高、人声略高）：能量 VAD 仍检出覆盖 3 段人声的语音段',
+          len(segs) >= 1 and covered and kept > 0, f'segs={segs} kept={kept:.2f}s')
+    check('高占比 BGM：未把整片 BGM 误当人声（保留时长明显小于 30s）', 0 < kept < 0.6 * total, f'{kept:.2f}s')
+
+
+def test_whisper_runner_config() -> None:
+    src = asr._WHISPER_RUNNER
+    check('_WHISPER_RUNNER 抗幻听阈值可配置且默认高召回（0.85 / -1.5 / 2.4）',
+          'KCLIP_ASR_NO_SPEECH_THRESHOLD", 0.85' in src
+          and 'KCLIP_ASR_LOGPROB_THRESHOLD", -1.5' in src
+          and 'compression_ratio_threshold=2.4' in src,
+          '')
+    check('后置过滤阈值放宽（NO_SPEECH_PROB_THRESHOLD=0.80 / AVG_LOGPROB_THRESHOLD=-1.6）',
+          asr.NO_SPEECH_PROB_THRESHOLD == 0.80 and asr.AVG_LOGPROB_THRESHOLD == -1.6,
+          f'{asr.NO_SPEECH_PROB_THRESHOLD}/{asr.AVG_LOGPROB_THRESHOLD}')
 
 
 def test_slice_and_mute(wav: Path, segs: list[tuple[float, float]]) -> None:
@@ -192,6 +353,28 @@ def test_hallucination_filters() -> None:
     ]}
     v_items = asr.build_subtitles(raw_v, language='ko')
     check('verbatim（百炼整句）路径同样过滤音乐行与低置信套话', [it.ko for it in v_items] == ['진짜 좋은 영상이네요'], repr([it.ko for it in v_items]))
+    for lang in ('en', 'auto'):
+        check(f'language={lang!r}：短英文台词不被 _is_non_source_hallucination 误删',
+              asr._is_non_source_hallucination('Truck', 0.3, language=lang) is False
+              and asr._is_non_source_hallucination('Thank you', 0.4, language=lang) is False,
+              lang)
+    check('language="ko" / "ja"：仍启用非源语种碎片过滤',
+          asr._is_non_source_hallucination('Truck', 0.3, language='ko') is True
+          and asr._is_non_source_hallucination('Truck', 0.3, language='ja') is True,
+          '')
+    raw_en = {'segments': [{
+        'start': 0.0, 'end': 0.5, 'text': 'Thank you',
+        'words': [{'word': 'Thank', 'start': 0.0, 'end': 0.25}, {'word': 'you', 'start': 0.25, 'end': 0.5}],
+        'no_speech_prob': 0.05, 'avg_logprob': -0.2, 'compression_ratio': 1.2,
+    }]}
+    items_en = asr.build_subtitles(raw_en, language='en')
+    items_auto = asr.build_subtitles(raw_en, language='auto')
+    items_ko = asr.build_subtitles(raw_en, language='ko')
+    check('build_subtitles：language=en/auto 保留短英文台词「Thank you」，language=ko 仍按非源语种过滤为空',
+          len(items_en) == 1 and 'Thank' in items_en[0].ko
+          and len(items_auto) == 1 and 'Thank' in items_auto[0].ko
+          and items_ko == [],
+          f'en={[it.ko for it in items_en]} auto={[it.ko for it in items_auto]} ko={[it.ko for it in items_ko]}')
 
 
 ASR_TEXTS = ['첫 번째로 말씀드릴 내용은 이겁니다', '두 번째로 확인해 주실 부분입니다', '마지막으로 꼭 기억해 주세요']
@@ -213,11 +396,38 @@ class MockASR(asr.KoreanASR):
         return {'segments': [{'start': 0.25, 'end': 1.25, 'text': text, 'words': [{'word': text, 'start': 0.25, 'end': 1.25}], 'no_speech_prob': 0.05, 'avg_logprob': -0.2, 'compression_ratio': 1.2}]}
 
 
+class _LogCapture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
 async def test_korean_asr_vad(wav: Path, segs: list[tuple[float, float]]) -> None:
     work = TMP / 'work_asr'
     work.mkdir(parents=True, exist_ok=True)
     mock = MockASR()
-    items = await mock.transcribe_audio(wav, work, vad_enabled=True, language='ko')
+    capture = _LogCapture()
+    old_level = asr.logger.level
+    asr.logger.setLevel(logging.INFO)
+    asr.logger.addHandler(capture)
+    try:
+        items = await mock.transcribe_audio(wav, work, vad_enabled=True, language='ko', demucs_enabled=True)
+    finally:
+        asr.logger.removeHandler(capture)
+        asr.logger.setLevel(old_level)
+    stats = [m for m in capture.messages if m.startswith('ASR 统计：')]
+    stats_ok = any(
+        all(tok in m for tok in (
+            'engine=mlx_whisper', 'model=', 'demucs=true', 'vad=energy',
+            '检出 3 段', 'whisper原始段=3', '过滤丢弃=0', '最终字幕=3',
+        ))
+        for m in stats
+    )
+    check('ASR 统计日志字段完整输出（engine/model/demucs/vad/检出/原始段/过滤丢弃/最终字幕）',
+          stats_ok, repr(stats[:1]))
     check('本地 ASR + VAD：按语音段逐段转写（3 次子进程调用）', len(mock.calls) == 3, str(len(mock.calls)))
     check('切片路径位于 workdir/.vad_segments_* 临时目录', all(p.parent.name.startswith('.vad_segments_') and p.parent.parent == work for p in mock.calls), repr([str(p) for p in mock.calls]))
     check('切片 WAV 在 finally 中被清理（目录已删除）', all(not p.exists() for p in mock.calls) and not any(p.name.startswith('.vad_segments_') for p in work.iterdir()), repr(sorted(p.name for p in work.iterdir())))
@@ -227,8 +437,20 @@ async def test_korean_asr_vad(wav: Path, segs: list[tuple[float, float]]) -> Non
     check('时间轴加上 segment 起始偏移（local 0.25~1.25 → seg_start+0.25~seg_start+1.25）', ok_off, f'actual={actual} expected={offsets}')
     check('字幕 id 连续 0..2 且文本为各段台词', [it.id for it in items] == [0, 1, 2] and [it.ko for it in items] == ASR_TEXTS, repr([it.ko for it in items]))
     mock_off = MockASR()
-    await mock_off.transcribe_audio(wav, work, vad_enabled=False, language='ko')
+    capture_off = _LogCapture()
+    old_level = asr.logger.level
+    asr.logger.setLevel(logging.INFO)
+    asr.logger.addHandler(capture_off)
+    try:
+        await mock_off.transcribe_audio(wav, work, vad_enabled=False, language='ko', demucs_enabled=False)
+    finally:
+        asr.logger.removeHandler(capture_off)
+        asr.logger.setLevel(old_level)
     check('vad_enabled=False：只调用一次整片 WAV（不切片）', len(mock_off.calls) == 1 and mock_off.calls[0] == wav, repr([str(p) for p in mock_off.calls]))
+    off_stats = [m for m in capture_off.messages if m.startswith('ASR 统计：')]
+    check('VAD 关闭时统计日志仍完整（vad=off / demucs=false / 最终字幕=1）',
+          any(all(tok in m for tok in ('vad=off', 'demucs=false', '最终字幕=1')) for m in off_stats),
+          repr(off_stats[:1]))
     silent = TMP / 'silence.wav'
     mock_fb = MockASR(texts=['안녕하세요 반갑습니다'])
     fb_items = await mock_fb.transcribe_audio(silent, work, vad_enabled=True, language='ko')
@@ -329,6 +551,10 @@ async def test_orchestrator_contracts() -> None:
 
 def main() -> None:
     wav, segs = test_detect()
+    test_silero_path()
+    test_short_pause_merge()
+    test_high_bgm_energy()
+    test_whisper_runner_config()
     test_slice_and_mute(wav, segs)
     test_hallucination_filters()
     asyncio.run(test_korean_asr_vad(wav, segs))

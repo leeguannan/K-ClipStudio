@@ -38,3 +38,7 @@ mlx-whisper>=0.1.0
 #       （或 .venv/bin/python -m pip install -r requirements.txt）
 pyobjc-framework-Vision>=10.0; sys_platform == "darwin"
 pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+
+# ---- ASR VAD（v3.13.1 高召回；未安装时 vad.py 自动回退纯 numpy 能量 VAD）----
+# silero-vad 依赖 torch；有 onnxruntime 时用 ONNX 模型，否则自动改用包内 JIT 模型。
+silero-vad>=6.0

@@ -5,10 +5,12 @@
 - ``silero``：仅在 torch / silero_vad 可正常导入且权重可加载时使用（失败自动回退）；
 - ``energy``：零重依赖的 numpy 短时能量 + 过零率自适应 VAD（默认回退）。
 
-参数（环境变量覆盖）：
+参数（环境变量覆盖，v3.13.1 起默认高召回）：
 
-- ``KCLIP_ASR_VAD_PAD_SECONDS``（默认 0.35）：语音段前后补余量；
-- ``KCLIP_ASR_VAD_MIN_SPEECH_SECONDS``（默认 0.25）：丢弃极短咳声/爆音；
+- ``KCLIP_ASR_VAD_PAD_SECONDS``（默认 0.45）：语音段前后补余量；
+- ``KCLIP_ASR_VAD_MIN_SPEECH_SECONDS``（默认 0.15）：丢弃极短咳声/爆音
+  （在 pad + merge 之后才过滤，避免带短停顿的话被提前拆碎丢弃）；
+- ``KCLIP_ASR_VAD_THRESHOLD``（默认 0.30）：Silero 语音概率阈值；
 - ``KCLIP_ASR_VAD_MERGE_GAP_SECONDS``（默认 0.45）：间隔不超过该值的相邻段合并；
 - ``KCLIP_ASR_VAD_MAX_SEGMENT_SECONDS``（默认 25.0）：单段超长时在能量最低点切分。
 """
@@ -30,10 +32,11 @@ SAMPLE_RATE = 16000
 FRAME_MS = 30
 HOP_MS = 10
 DEFAULT_BACKEND = "auto"
-DEFAULT_PAD_SECONDS = 0.35
-DEFAULT_MIN_SPEECH_SECONDS = 0.25
+DEFAULT_PAD_SECONDS = 0.45
+DEFAULT_MIN_SPEECH_SECONDS = 0.15
 DEFAULT_MERGE_GAP_SECONDS = 0.45
 DEFAULT_MAX_SEGMENT_SECONDS = 25.0
+DEFAULT_SILERO_THRESHOLD = 0.30
 # 高过零率（接近白噪声/辅音）时要求更强的能量才会判为语音。
 _ZCR_SPEECH_MAX = 0.45
 # 语音帧需要比自适应阈值再高出该余量，才可无视过零率门限。
@@ -62,6 +65,10 @@ def resolve_pad_seconds() -> float:
 
 def resolve_min_speech_seconds() -> float:
     return _env_float("KCLIP_ASR_VAD_MIN_SPEECH_SECONDS", DEFAULT_MIN_SPEECH_SECONDS, minimum=0.0)
+
+
+def resolve_silero_threshold() -> float:
+    return min(1.0, _env_float("KCLIP_ASR_VAD_THRESHOLD", DEFAULT_SILERO_THRESHOLD, minimum=0.0))
 
 
 def resolve_merge_gap_seconds() -> float:
@@ -105,6 +112,9 @@ def _load_silero() -> tuple[object, object] | None:
         try:
             model = loader(onnx=True)
         except TypeError:
+            model = loader()
+        except Exception as onnx_exc:  # noqa: BLE001 - 缺 onnxruntime 时回退包内 JIT 模型
+            logger.info("Silero ONNX 模型不可用（%s），改用 JIT 模型", onnx_exc)
             model = loader()
         value = (torch, model)
     except Exception as exc:  # noqa: BLE001 - 任何加载失败都回退能量 VAD
@@ -155,6 +165,14 @@ def _detect_silero(pcm: np.ndarray, total: float) -> list[tuple[float, float]] |
         return None
     try:
         torch, model = loaded
+        # v3.13.1：缓存模型跨任务复用前重置 RNN 状态，防止上一条音频的状态串进来。
+        reset = getattr(model, "reset_states", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception as exc:  # noqa: BLE001 - 无状态模型/旧版本安全跳过
+                logger.debug("Silero reset_states 跳过: %s", exc)
+        threshold = resolve_silero_threshold()
         samples = torch.from_numpy(pcm.astype(np.float32) / 32768.0)
         window = 512
         if len(samples) == 0:
@@ -166,7 +184,7 @@ def _detect_silero(pcm: np.ndarray, total: float) -> list[tuple[float, float]] |
                 if len(chunk) < window:
                     chunk = torch.nn.functional.pad(chunk, (0, window - len(chunk)))
                 prob = float(model(chunk, SAMPLE_RATE).item())
-                active.append(prob >= 0.5)
+                active.append(prob >= threshold)
         arr = np.asarray(active, dtype=bool)
         return _segments_from_active(arr, window, window, SAMPLE_RATE, total)
     except Exception as exc:  # noqa: BLE001 - 运行时失败回退能量 VAD
@@ -190,7 +208,8 @@ def _detect_energy(pcm: np.ndarray, sr: int, total: float) -> tuple[list[tuple[f
     db = (20.0 * np.log10(rms + 1e-9)).astype(np.float32)
     zcr = np.mean(frames[:, 1:] * frames[:, :-1] < 0.0, axis=1)
 
-    noise_floor = float(np.percentile(db, 20.0))
+    # v3.13.1 高召回：底噪取更低分位（p10），避免高占比 BGM 抬高底噪后吞掉轻声人声。
+    noise_floor = float(np.percentile(db, 10.0))
     loud = float(np.percentile(db, 95.0))
     peak = float(np.max(db))
     spread = loud - noise_floor
@@ -199,7 +218,7 @@ def _detect_energy(pcm: np.ndarray, sr: int, total: float) -> tuple[list[tuple[f
         if peak >= -45.0:
             return [(0.0, total)], db, hop, frame_len
         return [], db, hop, frame_len
-    margin = min(12.0, max(6.0, 0.3 * spread))
+    margin = min(8.0, max(6.0, 0.3 * spread))
     threshold_db = noise_floor + margin
     loud_enough = db >= threshold_db
     strong = db >= (threshold_db + _STRONG_MARGIN_DB)
@@ -276,17 +295,17 @@ def detect_speech_segments(
         used = "energy"
         raw, db, hop, frame_len = _detect_energy(pcm, sr, total)
 
-    # 1) 丢弃极短片段（在补余量之前判断，避免 padding 把短促爆音抬过门槛）。
-    kept = [(s, e) for s, e in raw if (e - s) >= min_speech]
-    # 2) 前后补余量并夹取到 [0, total]。
-    padded = [(max(0.0, s - pad), min(total, e + pad)) for s, e in kept]
-    # 3) 合并间隔 <= merge_gap 的相邻段。
+    # 1) 前后补余量并夹取到 [0, total]。
+    padded = [(max(0.0, s - pad), min(total, e + pad)) for s, e in raw]
+    # 2) 合并间隔 <= merge_gap 的相邻段（先把同一句话的短停顿合并成一个整体）。
     merged: list[tuple[float, float]] = []
     for s, e in padded:
         if merged and s - merged[-1][1] <= merge_gap:
             merged[-1] = (merged[-1][0], max(merged[-1][1], e))
         else:
             merged.append((s, e))
+    # 3) v3.13.1：pad + merge 之后才过滤极短片段，带 80ms 短停顿的话不会被提前拆碎丢弃。
+    merged = [(s, e) for s, e in merged if (e - s) >= min_speech]
     # 4) 超长段在能量最低点切分（适配 Whisper 30s 窗口）。
     if used == "energy" and merged:
         merged = _split_long_segments(merged, db, hop, frame_len, sr, max_seg)

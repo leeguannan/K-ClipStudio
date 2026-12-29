@@ -104,11 +104,11 @@ _TIME_ROUND = 3
 
 # ---- Whisper 幻觉过滤阈值 ------------------------------------------------
 
-# no_speech_prob 超过该值，说明这一段大概率是 BGM / 掌声 / 纯静音被模型
-# “听”出了不存在的台词。配合“短片段或不含源语种文字”条件才丢弃，避免误伤长句。
-NO_SPEECH_PROB_THRESHOLD = 0.65
-# avg_logprob 低于该值，说明模型对该段的置信度极低（典型的幻觉段）。
-AVG_LOGPROB_THRESHOLD = -1.2
+# v3.13.1 高召回：放宽置信度门槛，减少对轻声台词的误杀。
+# no_speech_prob 超过该值，才判定为 BGM / 掌声 / 纯静音幻听（配合短片段/低置信条件）。
+NO_SPEECH_PROB_THRESHOLD = 0.80
+# avg_logprob 低于该值，才说明模型对该段的置信度极低（典型的幻觉段）。
+AVG_LOGPROB_THRESHOLD = -1.6
 # 段级文本在去除空白与标点后的字符数超过该值就不按“短片段”处理。
 SHORT_SEGMENT_MAX_CHARS = 24
 # 判定“孤立非源语种幻觉词”的时长与字符数上限（如片头的 Truck / MBC）。
@@ -232,9 +232,25 @@ class ASRError(RuntimeError):
 # - 结果写入指定 JSON 文件而非 stdout，避免 mlx/tqdm 的日志污染解析。
 _WHISPER_RUNNER = r'''
 import json
+import math
+import os
 import sys
 
 import mlx_whisper
+
+
+def _env_float(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return value
+
 
 wav_path, out_json, model_name, language = sys.argv[1:5]
 initial_prompt = sys.argv[5] if len(sys.argv) > 5 else ""
@@ -254,9 +270,9 @@ result = mlx_whisper.transcribe(
     path_or_hf_repo=model_name,
     word_timestamps=True,
     condition_on_previous_text=False,
-    no_speech_threshold=0.6,
-    logprob_threshold=-1.0,
-    compression_ratio_threshold=2.2,
+    no_speech_threshold=_env_float("KCLIP_ASR_NO_SPEECH_THRESHOLD", 0.85),
+    logprob_threshold=_env_float("KCLIP_ASR_LOGPROB_THRESHOLD", -1.5),
+    compression_ratio_threshold=2.4,
     **kwargs,
 )
 with open(out_json, "w", encoding="utf-8") as fh:
@@ -585,6 +601,7 @@ class KoreanASR:
         initial_prompt: str | None = None,
         language: str | None = None,
         vad_enabled: bool | None = None,
+        demucs_enabled: bool | None = None,
     ) -> list[SubtitleItem]:
         """对**已准备好的** 16kHz WAV 直接转写，返回 ``zh=""`` 的原文字幕。
 
@@ -614,15 +631,24 @@ class KoreanASR:
 
         raw_json: Path | None = None
         vad_dir: Path | None = None
+        # v3.13.1 诊断统计：默认值对应「VAD 关闭 / 未检出语音」。
+        vad_label = "off"
+        vad_segments_count = 0
+        vad_kept_seconds = 0.0
+        vad_duration = 0.0
         try:
             if use_vad:
                 segments, backend = await asyncio.to_thread(
                     detect_speech_segments, wav_path, return_backend=True
                 )
                 duration = await asyncio.to_thread(wav_duration_seconds, wav_path)
+                vad_label = backend
+                vad_duration = duration
                 if segments:
                     kept = sum(max(0.0, e - s) for s, e in segments)
                     pct = (kept / duration * 100.0) if duration > 0 else 0.0
+                    vad_segments_count = len(segments)
+                    vad_kept_seconds = kept
                     logger.info(
                         "VAD 语音活动检测（%s）：%s → %d 段 / %.1fs (%.1f%%)",
                         backend, _format_duration(duration), len(segments), kept, pct,
@@ -648,6 +674,16 @@ class KoreanASR:
                     items = build_subtitles(
                         {"segments": raw_segments}, language=effective_language
                     )
+                    self._log_asr_stats(
+                        demucs_enabled=demucs_enabled,
+                        vad_label=vad_label,
+                        segment_count=vad_segments_count,
+                        kept_seconds=vad_kept_seconds,
+                        duration=vad_duration,
+                        raw_segments=raw_segments,
+                        items=items,
+                        language=effective_language,
+                    )
                     if on_progress:
                         on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
                     logger.info(
@@ -659,6 +695,7 @@ class KoreanASR:
                     "VAD 未检出任何语音段（%s，原片 %s），回退整片转写以避免漏掉极低音量内容",
                     backend, _format_duration(duration),
                 )
+                vad_label = f"{backend}(回退整片)"
 
             raw_json = workdir / f".whisper_raw_{uuid.uuid4().hex}.json"
             raw = await self._run_whisper_subprocess(
@@ -667,6 +704,17 @@ class KoreanASR:
                 language=effective_language,
             )
             items = build_subtitles(raw, language=effective_language)
+            raw_segments = raw.get("segments") or []
+            self._log_asr_stats(
+                demucs_enabled=demucs_enabled,
+                vad_label=vad_label,
+                segment_count=vad_segments_count,
+                kept_seconds=vad_kept_seconds,
+                duration=vad_duration,
+                raw_segments=raw_segments if isinstance(raw_segments, list) else [],
+                items=items,
+                language=effective_language,
+            )
             if on_progress:
                 on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
             logger.info("语音转写完成（语种 %s）: %d 条字幕", effective_language, len(items))
@@ -677,6 +725,37 @@ class KoreanASR:
             if vad_dir is not None:
                 # 铁律：临时子 WAV 目录在成功/失败路径都彻底清理。
                 shutil.rmtree(vad_dir, ignore_errors=True)
+
+    def _log_asr_stats(
+        self,
+        *,
+        demucs_enabled: bool | None,
+        vad_label: str,
+        segment_count: int,
+        kept_seconds: float,
+        duration: float,
+        raw_segments: list[Any],
+        items: list[SubtitleItem],
+        language: str,
+    ) -> None:
+        """v3.13.1 诊断日志：一行看清 VAD / whisper 原始段 / 过滤丢弃 / 最终字幕各层损耗。"""
+        pct = (kept_seconds / duration * 100.0) if duration > 0 else 0.0
+        if demucs_enabled is None:
+            demucs_text = "unknown"
+        else:
+            demucs_text = "true" if demucs_enabled else "false"
+        raw_count = len(raw_segments)
+        dropped = sum(
+            1
+            for seg in raw_segments
+            if isinstance(seg, dict) and _is_segment_dropped(seg, language)
+        )
+        logger.info(
+            "ASR 统计：engine=mlx_whisper model=%s demucs=%s vad=%s（检出 %d 段 / %.1fs / %.1f%%）"
+            " whisper原始段=%d 过滤丢弃=%d 最终字幕=%d",
+            self.model_name, demucs_text, vad_label, segment_count, kept_seconds, pct,
+            raw_count, dropped, len(items),
+        )
 
     async def _run_whisper_subprocess(
         self,
@@ -1577,7 +1656,7 @@ def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleI
     def flush_pending() -> None:
         if not pending:
             return
-        words = _extract_words({"segments": list(pending)})
+        words = _extract_words({"segments": list(pending)}, language=language)
         pending.clear()
         for seg in _merge_short_segments(_split_segments(_dedupe_tokens(words))):
             _append_item(
@@ -1585,6 +1664,7 @@ def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleI
                 _compose_text(seg, language),
                 _to_float(seg[0]["start"]),
                 _to_float(seg[-1]["end"]),
+                language=language,
             )
 
     for segment in raw.get("segments") or []:
@@ -1607,6 +1687,7 @@ def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleI
                 _to_float(segment.get("start")),
                 _to_float(segment.get("end")),
                 strict_non_source=True,
+                language=language,
             )
             continue
         pending.append(segment)
@@ -1794,6 +1875,7 @@ def _append_item(
     end: float,
     *,
     strict_non_source: bool = False,
+    language: str = "ko",
 ) -> None:
     """收尾一条字幕：时间兜底 → 鬼畜/幻觉丢弃 → 连续 id 编号。
 
@@ -1823,12 +1905,16 @@ def _append_item(
         if strict_non_source
         else ISOLATED_HALLUCINATION_MAX_SECONDS
     )
-    if _is_non_source_hallucination(text, duration, max_seconds=max_seconds):
+    if _is_non_source_hallucination(
+        text, duration, max_seconds=max_seconds, language=language
+    ):
         return
     items.append(SubtitleItem(id=len(items), start=start, end=end, ko=text, zh=""))
 
 
-def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
+def _extract_words(
+    raw: dict[str, Any], language: str = "ko"
+) -> list[dict[str, float | str]]:
     """从 segments 展开词级时间戳；缺失 words 时回退到段级文本。
 
     段级幻觉过滤：``no_speech_prob >= 0.65``（大概率是静音/BGM）或
@@ -1843,7 +1929,7 @@ def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
         # 孤立的非源语种幻觉词（如片头 BGM 幻听出的 "Truck"）必须在进入词流
         # 之前丢弃：否则它会被"过短片段并入相邻片段"的合并规则粘到下一条
         # 真实台词上，条目含源语种文字反而逃过后置过滤。
-        if _is_isolated_non_source_segment(segment):
+        if _is_isolated_non_source_segment(segment, language=language):
             continue
         seg_words = segment.get("words")
         if seg_words:
@@ -1963,6 +2049,7 @@ def _is_non_source_hallucination(
     *,
     max_seconds: float = ISOLATED_HALLUCINATION_MAX_SECONDS,
     max_chars: int | None = ISOLATED_HALLUCINATION_MAX_CHARS,
+    language: str = "ko",
 ) -> bool:
     """判断整条字幕是否为孤立的非源语种幻觉词。
 
@@ -1975,6 +2062,10 @@ def _is_non_source_hallucination(
     ``no_speech_prob`` 兜底，改用 3.0s 时长上限且不限字符数，否则片头整句
     英文 BGM 误听（``Jingle bells all the way``）会整条留在字幕里。
     """
+    # v3.13.1：仅在显式 ko / ja 时启用“不含韩日汉字”碎片过滤；
+    # en / auto（以及其他语种）下短英文台词本身就是原文，绝不因不含韩日汉字被误删。
+    if (language or "").strip().lower() not in ("ko", "ja"):
+        return False
     if not text:
         return False
     if _SOURCE_TEXT_RE.search(text):
@@ -1989,7 +2080,9 @@ def _is_non_source_hallucination(
     return True
 
 
-def _is_isolated_non_source_segment(segment: dict[str, Any]) -> bool:
+def _is_isolated_non_source_segment(
+    segment: dict[str, Any], language: str = "ko"
+) -> bool:
     """判断整段是否为孤立的非源语种碎片（片头 BGM / 掌声幻听）。
 
     与 :func:`_is_non_source_hallucination` 同源，但作用在 **词流展开之前**：
@@ -2003,7 +2096,14 @@ def _is_isolated_non_source_segment(segment: dict[str, Any]) -> bool:
         return False
     start = _to_float(segment.get("start"))
     end = _to_float(segment.get("end"))
-    return _is_non_source_hallucination(text, max(0.0, end - start))
+    return _is_non_source_hallucination(text, max(0.0, end - start), language=language)
+
+
+def _is_segment_dropped(segment: dict[str, Any], language: str = "ko") -> bool:
+    """统计口径：段级幻觉过滤或非源语种碎片过滤任一命中即视为丢弃。"""
+    return _is_hallucination_segment(segment) or _is_isolated_non_source_segment(
+        segment, language=language
+    )
 
 
 def _dedupe_tokens(
