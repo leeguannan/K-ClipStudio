@@ -337,7 +337,7 @@ export function NewTaskDialog({
                 ))}
               </select>
               <p className="mt-1 text-[10px] leading-relaxed text-zinc-600">
-                创建任务时以该方案初始化二创配方（画幅 / 背景装饰 / 特效 / 字幕样式）；不选则保持默认配方。
+                选中方案后，初始画幅与样式以方案内配置为准。
               </p>
             </div>
           ) : null}

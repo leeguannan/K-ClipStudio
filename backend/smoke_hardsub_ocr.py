@@ -178,6 +178,77 @@ async def test_detect_and_crops(video: Path) -> None:
         str(wide_dims),
     )
 
+    # ---- 回归 a：动态背景（亮度渐变 + 动态噪点）无新字幕时不得切段爆炸 ----
+    def _make_dynamic_video(path: Path) -> None:
+        vf = (
+            "noise=alls=18:allf=t+u,"
+            "eq=brightness='-0.08+0.16*mod(t,2)/2':saturation='1.0'"
+        )
+        subprocess.run(
+            [
+                FFMPEG, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=0x101010:s=640x360:d=12:r=25",
+                "-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", str(path),
+            ],
+            check=True,
+        )
+
+    dynamic = TMP / "dynamic_bg.mp4"
+    _make_dynamic_video(dynamic)
+    dyn_segs = await ho.detect_subtitle_segments(FFMPEG, FFPROBE, dynamic, 12.0, "bottom", 1.5)
+    check(
+        "回归：背景亮度渐变 + 动态高噪视频不超 MAX_SEGMENTS 上限（默认 80）",
+        len(dyn_segs) <= ho.DEFAULT_MAX_SEGMENTS and 0 < len(dyn_segs),
+        f"segments={len(dyn_segs)} limit={ho.DEFAULT_MAX_SEGMENTS}",
+    )
+    check(
+        "回归：MAX_SEGMENTS 默认值为 80 且 KCLIP_HARDSUB_MAX_SEGMENTS 可覆盖",
+        ho.DEFAULT_MAX_SEGMENTS == 80
+        and ho.resolve_max_segments(None) == 80
+        and (lambda: (
+            os.environ.__setitem__("KCLIP_HARDSUB_MAX_SEGMENTS", "7"),
+            ho.resolve_max_segments(None) == 7,
+            os.environ.pop("KCLIP_HARDSUB_MAX_SEGMENTS", None),
+        )[1])(),
+        f"default={ho.DEFAULT_MAX_SEGMENTS}",
+    )
+    check(
+        "回归：diff 阈值支持 KCLIP_HARDSUB_DIFF_THRESHOLD 覆盖",
+        (lambda: (
+            os.environ.__setitem__("KCLIP_HARDSUB_DIFF_THRESHOLD", "33.5"),
+            abs(ho.resolve_diff_threshold(None) - 33.5) < 1e-9
+            and abs(ho.resolve_diff_threshold(12.0) - 12.0) < 1e-9,
+            os.environ.pop("KCLIP_HARDSUB_DIFF_THRESHOLD", None),
+        )[1])(),
+        "",
+    )
+
+    # 超过上限时等距抽稀：用极低阈值把动态视频切出大量碎片，验证被压到上限。
+    os.environ["KCLIP_HARDSUB_MAX_SEGMENTS"] = "5"
+    try:
+        thinned = await ho.detect_subtitle_segments(
+            FFMPEG, FFPROBE, dynamic, 12.0, "bottom", 1.5, diff_threshold=0.001
+        )
+        check(
+            "回归：候选超过上限时按时间等距抽稀到上限（≤5 且覆盖全片）",
+            len(thinned) <= 5 and len(thinned) >= 1
+            and thinned[0][0] <= 0.7 and thinned[-1][1] >= 11.0,
+            f"n={len(thinned)} first={thinned[0] if thinned else None} last={thinned[-1] if thinned else None}",
+        )
+    finally:
+        os.environ.pop("KCLIP_HARDSUB_MAX_SEGMENTS", None)
+
+    # 片尾安全夹取：候选段终点超过片长时 t_mid 夹到 duration-0.05，裁图仍成功。
+    tail_crops = await ho.extract_roi_crops(
+        FFMPEG, FFPROBE, video, [(7.5, 9.0)], "bottom", TMP / "crops-tail", duration=8.0
+    )
+    check(
+        "回归：t_mid 超出片尾时按 duration-0.05 夹取并成功裁图",
+        len(tail_crops) == 1 and tail_crops[0].is_file() and tail_crops[0].stat().st_size > 0,
+        str(tail_crops),
+    )
+
 
 # ---- 2. Mock 百炼视觉模型 -----------------------------------------------------
 
@@ -313,12 +384,70 @@ async def test_recognize_mock() -> None:
         wrapped = ho._parse_vision_json(json.dumps({"results": [{"idx": 1, "text": "B"}, {"idx": 0, "text": "A"}]}), 2)
         check("视觉模型：解析容错（对象包裹 + idx 对齐）", wrapped == ["A", "B"], str(wrapped))
 
+        # ---- 回归 b：HTTP 429 后重试成功（第 1 次 429，第 2 次 200） ----
+        class FlakyThenOkClient:
+            """第 1 次 POST 返回 429，之后返回 200 的正常响应。"""
+
+            def __init__(self, call_log: list[str], sleeps: list[float]) -> None:
+                self.calls = 0
+                self.sleeps = sleeps
+                self.call_log = call_log
+
+            async def post(self, url: str, headers: dict[str, str] | None = None, json: Any = None) -> FakeResponse:
+                self.calls += 1
+                self.call_log.append(f"post#{self.calls}")
+                if self.calls == 1:
+                    return FakeResponse(429, None, "rate limited")
+                content = json["messages"][0]["content"]
+                n = sum(1 for part in content if part.get("type") == "image_url")
+                body = json_module.dumps([{"idx": i, "text": f"R{i}"} for i in range(n)], ensure_ascii=False)
+                return FakeResponse(200, {"choices": [{"message": {"content": body}}]})
+
+        sleep_log: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def _fake_sleep(seconds: float) -> None:
+            sleep_log.append(round(float(seconds), 3))
+            await real_sleep(0)
+
+        asyncio.sleep = _fake_sleep  # type: ignore[assignment]
+        try:
+            flaky = FlakyThenOkClient([], sleep_log)
+            retry_results = await ho.recognize_crops_with_bailian(crops[:2], client=flaky)
+        finally:
+            asyncio.sleep = real_sleep  # type: ignore[assignment]
+        check(
+            "回归：视觉模型 HTTP 429 后重试成功（第 1 次 429，第 2 次 200）",
+            flaky.calls == 2 and retry_results == ["R0", "R1"],
+            f"calls={flaky.calls} results={retry_results}",
+        )
+        check(
+            "回归：429 重试退避时长为 0.5s（第一次退避）",
+            sleep_log[:1] == [0.5],
+            f"sleeps={sleep_log}",
+        )
+
         # HTTP 错误 → HardsubOcrError。
+        retry_500_log: list[float] = []
+        real_sleep2 = asyncio.sleep
+
+        async def _fake_sleep2(seconds: float) -> None:
+            retry_500_log.append(round(float(seconds), 3))
+            await real_sleep2(0)
+
+        asyncio.sleep = _fake_sleep2  # type: ignore[assignment]
         try:
             await ho.recognize_crops_with_bailian(crops[:1], client=MockVisionClient(fail_status=500))
             check("视觉模型：HTTP 500 抛 HardsubOcrError", False, "未抛异常")
         except ho.HardsubOcrError as exc:
             check("视觉模型：HTTP 500 抛 HardsubOcrError 并带状态码", "HTTP 500" in str(exc), str(exc)[:80])
+        finally:
+            asyncio.sleep = real_sleep2  # type: ignore[assignment]
+        check(
+            "回归：5xx 连续失败共尝试 3 次（2 次退避 0.5s / 1.0s）后放弃",
+            retry_500_log == [0.5, 1.0],
+            f"sleeps={retry_500_log}",
+        )
 
         # 缺模型配置：直接报可执行错误。
         for k in ("KCLIP_LLM_VISION_MODEL", "KCLIP_LLM_MODEL"):

@@ -45,6 +45,8 @@ DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_MIN_SEGMENT_SECONDS = 0.3
 # 相邻帧平均绝对差阈值（0~255 灰度尺度）：超过视为字幕换句/画面切换。
 DEFAULT_DIFF_THRESHOLD = 8.0
+# 候选区间上限：超过后按时间等距抽稀，避免动态视频上触发数百次裁图与视觉调用。
+DEFAULT_MAX_SEGMENTS = 80
 # 每批最多发给视觉模型的裁图数。
 MAX_BATCH_SIZE = 6
 # 单条裁图宽度封顶。
@@ -52,6 +54,83 @@ MAX_CROP_WIDTH = 960
 # 相邻重复文本合并阈值。
 SIMILAR_RATIO = 0.85
 SIMILAR_GAP_SECONDS = 0.8
+# 视觉模型 HTTP 429 / 5xx / 临时网络异常的重试退避（秒）。
+RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0)
+
+
+def _env_float(name: str, default: float) -> float:
+    """读取数值型环境变量，非法值回退默认值。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _env_int(name: str, default: int) -> int:
+    """读取整型环境变量，非法值回退默认值（至少为 1）。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(float(str(raw).strip()))
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def resolve_diff_threshold(diff_threshold: float | None) -> float:
+    """解析帧差阈值：显式传参优先（且不是默认哨兵）→ 环境变量 → 默认值。"""
+    if diff_threshold is not None:
+        return float(diff_threshold)
+    return _env_float("KCLIP_HARDSUB_DIFF_THRESHOLD", DEFAULT_DIFF_THRESHOLD)
+
+
+def resolve_max_segments(max_segments: int | None) -> int:
+    """解析候选区间上限：显式传参优先 → 环境变量 KCLIP_HARDSUB_MAX_SEGMENTS → 默认 80。"""
+    if max_segments is not None:
+        return max(1, int(max_segments))
+    return _env_int("KCLIP_HARDSUB_MAX_SEGMENTS", DEFAULT_MAX_SEGMENTS)
+
+
+def _change_score(frames: np.ndarray, out_w: int, out_h: int) -> tuple[np.ndarray, np.ndarray]:
+    """计算相邻帧的变化评分（不依赖原始灰度均值/背景亮度）。
+
+    返回 (diff_raw, edge_change)：
+
+    - diff_raw：相邻帧原始灰度平均绝对差（保留为兜底通道）；
+    - edge_change：先对每帧做边缘强度图（水平+垂直梯度 |dx|+|dy|，把画面里的
+      文字/轮廓从平滑背景中剥离出来），再对相邻帧的边缘强度图求平均绝对差。
+      字幕出现/换句时字符轮廓突变 → 尖峰；背景整体变亮/变暗、缓慢漂移、均匀
+      运动时边缘图几乎不变 → 接近 0，不会每帧都超阈值。
+    """
+    n = frames.shape[0]
+    if n <= 1:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+    diff_raw = np.abs(np.diff(frames, axis=0)).mean(axis=1)
+    shaped = frames.reshape(n, out_h, out_w)
+    # 水平 + 垂直梯度（边缘强度图），用相邻像素差近似 Sobel，开销极小。
+    gx = np.abs(np.diff(shaped, axis=2, prepend=shaped[:, :, :1]))
+    gy = np.abs(np.diff(shaped, axis=1, prepend=shaped[:, :1, :]))
+    edges = (gx + gy).reshape(n, -1)
+    edge_change = np.abs(np.diff(edges, axis=0)).mean(axis=1)
+    return diff_raw.astype(np.float32), edge_change.astype(np.float32)
+
+
+def _thin_segments(
+    segments: list[tuple[float, float]], max_segments: int
+) -> tuple[list[tuple[float, float]], bool]:
+    """候选区间超过上限时按时间等距抽稀（保留首尾），返回 (结果, 是否抽稀)。"""
+    if max_segments <= 0 or len(segments) <= max_segments:
+        return segments, False
+    if max_segments == 1:
+        return [segments[0]], True
+    last = len(segments) - 1
+    picked = [round(i * last / (max_segments - 1)) for i in range(max_segments)]
+    return [segments[i] for i in picked], True
 
 
 class HardsubOcrError(Exception):
@@ -125,7 +204,7 @@ def _detect_sync(
     diff_threshold: float,
     min_segment_seconds: float,
     timeout: float,
-) -> list[tuple[float, float]]:
+) -> tuple[list[tuple[float, float]], bool]:
     if not video_path.is_file():
         raise HardsubOcrError(f"视频文件不存在: {video_path}")
     if fps <= 0:
@@ -154,12 +233,20 @@ def _detect_sync(
         return []
     frames = raw[: n_frames * frame_size].reshape(n_frames, frame_size).astype(np.float32)
 
-    # 相邻帧平均绝对差：文字换句/画面切换处为尖峰，静止/重复帧接近 0。
+    # 变化评分：边缘强度图帧差（主）与原始灰度帧差（兜底，仅在边缘差极小的
+    # 全黑/整体闪烁场景启用）。文字换句处字符轮廓突变 → 尖峰；背景整体变亮、
+    # 渐变、均匀噪点时边缘图变化很小 → 不会每帧都超阈值。
+    diff_raw, edge_change = _change_score(frames, out_w, out_h)
+    change_points: list[int] = []
     if n_frames > 1:
-        diffs = np.abs(np.diff(frames, axis=0)).mean(axis=1)
-        change_points = [i + 1 for i, d in enumerate(diffs) if float(d) > diff_threshold]
-    else:
-        change_points = []
+        # 边缘差阈值取 diff_threshold 的 0.5 倍：边缘图幅值约为灰度差的 1~2 倍，
+        # 同一 diff_threshold 参数对边缘图同样可解释（仍受环境变量覆盖）。
+        edge_threshold = max(1e-6, diff_threshold * 0.5)
+        for i in range(n_frames - 1):
+            is_edge_change = float(edge_change[i]) > edge_threshold
+            is_raw_change = float(diff_raw[i]) > diff_threshold and float(diff_raw[i]) > 2.0 * float(edge_change[i])
+            if is_edge_change or is_raw_change:
+                change_points.append(i + 1)
 
     bounds = [0, *change_points, n_frames]
     segments: list[tuple[float, float]] = []
@@ -176,7 +263,8 @@ def _detect_sync(
 
     # 各边界段首尾相接是正常形态（每个帧差边界就是一次换句/画面切换），
     # 只有被过滤掉的极短闪帧会在相邻段之间留下空隙，不能把相邻段合并。
-    return segments
+    capped, thinned = _thin_segments(segments, resolve_max_segments(None))
+    return capped, thinned
 
 
 async def detect_subtitle_segments(
@@ -188,17 +276,19 @@ async def detect_subtitle_segments(
     fps: float = 1.5,
     *,
     width: int = 320,
-    diff_threshold: float = DEFAULT_DIFF_THRESHOLD,
+    diff_threshold: float | None = None,
     min_segment_seconds: float = DEFAULT_MIN_SEGMENT_SECONDS,
     timeout: float = 300.0,
 ) -> list[tuple[float, float]]:
     """检测候选字幕时间段 ``[(t_start, t_end)]``（剪裁后时间轴，单位秒）。"""
     resolved = resolve_roi(roi)
-    return await asyncio.to_thread(
+    threshold = resolve_diff_threshold(diff_threshold)
+    stripped, _ = await asyncio.to_thread(
         _detect_sync,
         ffmpeg, ffprobe, Path(video_path), duration, resolved, float(fps),
-        int(width), float(diff_threshold), float(min_segment_seconds), float(timeout),
+        int(width), float(threshold), float(min_segment_seconds), float(timeout),
     )
+    return stripped
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +299,7 @@ async def detect_subtitle_segments(
 def _extract_crops_sync(
     ffmpeg: str, video_path: Path, segments: list[tuple[float, float]],
     roi: tuple[float, float], out_dir: Path, max_width: int, timeout: float,
+    duration: float | None = None,
 ) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
@@ -216,6 +307,10 @@ def _extract_crops_sync(
     # 先探测一次源尺寸（裁剪滤镜用表达式即可，不依赖尺寸）；输出条图用表达式封顶宽度。
     for idx, (t_start, t_end) in enumerate(segments):
         t_mid = max(0.0, (float(t_start) + float(t_end)) / 2.0)
+        # 片尾安全夹取：t_mid 落在最后一帧之后时 ffmpeg 会输出空图，
+        # 当 duration 可用时回退到片尾前 50ms。
+        if duration is not None and duration > 0:
+            t_mid = min(t_mid, max(0.0, float(duration) - 0.05))
         out_path = out_dir / f"crop_{idx:04d}.jpg"
         vf = (
             f"crop=iw:trunc(ih*{y1 - y0:.6f}/2)*2:0:trunc(ih*{y0:.6f}/2)*2,"
@@ -248,6 +343,7 @@ async def extract_roi_crops(
     *,
     max_width: int = MAX_CROP_WIDTH,
     timeout: float = 60.0,
+    duration: float | None = None,
 ) -> list[Path]:
     """对每个候选区间取中间时刻裁出 ROI 条图（JPEG，宽度封顶 ``max_width``）。
 
@@ -258,7 +354,7 @@ async def extract_roi_crops(
     capped = max(160, min(int(max_width), MAX_CROP_WIDTH))
     return await asyncio.to_thread(
         _extract_crops_sync, ffmpeg, Path(video_path), list(segments), resolved,
-        target, capped, float(timeout),
+        target, capped, float(timeout), duration,
     )
 
 
@@ -378,6 +474,49 @@ def _resolve_vision_config(
     return key, url, vision_model
 
 
+async def _post_with_retry(
+    http_client: Any,
+    endpoint: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    backoff: tuple[float, ...] = RETRY_BACKOFF_SECONDS,
+) -> Any:
+    """POST 视觉模型，对 HTTP 429 / 5xx 及临时网络异常做最多 len(backoff) 次退避重试（0.5s / 1.0s）。"""
+    import asyncio as _asyncio
+
+    last_exc: HardsubOcrError | None = None
+    attempts = len(backoff) + 1
+    for attempt in range(attempts):
+        try:
+            resp = await http_client.post(endpoint, headers=headers, json=payload)
+        except Exception as exc:  # noqa: BLE001 - httpx 网络/超时错误统一包装
+            last_exc = HardsubOcrError(f"百炼视觉模型请求失败: {exc}")
+            if attempt < len(backoff):
+                await _asyncio.sleep(backoff[attempt])
+                continue
+            raise last_exc from exc
+        status = int(getattr(resp, "status_code", 200) or 200)
+        if status >= 400:
+            detail = ""
+            try:
+                detail = resp.text[:300]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            last_exc = HardsubOcrError(f"百炼视觉模型调用失败（HTTP {status}）: {detail}")
+            retryable = status == 429 or 500 <= status < 600
+            if retryable and attempt < len(backoff):
+                await _asyncio.sleep(backoff[attempt])
+                continue
+            raise last_exc
+        try:
+            return resp.json()
+        except Exception as exc:  # noqa: BLE001
+            raise HardsubOcrError(f"百炼视觉模型响应解析失败: {exc}") from exc
+    assert last_exc is not None
+    raise last_exc
+
+
 async def recognize_crops_with_bailian(
     crops: list[str | Path],
     *,
@@ -424,23 +563,7 @@ async def recognize_crops_with_bailian(
                 "messages": [{"role": "user", "content": content}],
                 "stream": False,
             }
-            try:
-                resp = await http_client.post(endpoint, headers=headers, json=payload)
-                status = int(getattr(resp, "status_code", 200) or 200)
-                if status >= 400:
-                    detail = ""
-                    try:
-                        detail = resp.text[:300]
-                    except Exception:  # noqa: BLE001
-                        detail = ""
-                    raise HardsubOcrError(
-                        f"百炼视觉模型调用失败（HTTP {status}）: {detail}"
-                    )
-                data = resp.json()
-            except HardsubOcrError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - httpx 网络/超时错误统一包装
-                raise HardsubOcrError(f"百炼视觉模型请求失败: {exc}") from exc
+            data = await _post_with_retry(http_client, endpoint, headers, payload)
             try:
                 message_content = data["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError) as exc:
@@ -534,7 +657,7 @@ async def extract_hardsub_subtitles(
     roi: str = "bottom",
     *,
     fps: float = 1.5,
-    diff_threshold: float = DEFAULT_DIFF_THRESHOLD,
+    diff_threshold: float | None = None,
     min_segment_seconds: float = DEFAULT_MIN_SEGMENT_SECONDS,
     batch_size: int = MAX_BATCH_SIZE,
     client: Any = None,
@@ -554,11 +677,20 @@ async def extract_hardsub_subtitles(
                 pass
 
     _progress(0.0, "正在检测画面硬字幕候选区间")
-    segments = await detect_subtitle_segments(
-        ffmpeg, ffprobe, video_path, duration, roi, fps,
-        diff_threshold=diff_threshold, min_segment_seconds=min_segment_seconds,
-        timeout=timeout,
+    resolved_roi = resolve_roi(roi)
+    threshold = resolve_diff_threshold(diff_threshold)
+    max_segments = resolve_max_segments(None)
+    raw_segments, thinned = await asyncio.to_thread(
+        _detect_sync,
+        ffmpeg, ffprobe, Path(video_path), duration, resolved_roi, float(fps),
+        320, float(threshold), float(min_segment_seconds), float(timeout),
     )
+    segments = raw_segments
+    if thinned:
+        _progress(
+            20.0,
+            f"候选区间过多（已等距抽稀到上限 {max_segments} 个），继续裁图识别",
+        )
     if not segments:
         raise HardsubOcrError(
             "未检测到任何硬字幕候选区间：可切换字幕区域 ROI 预设（bottom / lower_mid / top），"
@@ -569,7 +701,8 @@ async def extract_hardsub_subtitles(
     tmp_dir = Path(tempfile.mkdtemp(prefix="kclip-hardsub-"))
     try:
         crops = await extract_roi_crops(
-            ffmpeg, ffprobe, video_path, segments, roi, tmp_dir, timeout=min(timeout, 60.0)
+            ffmpeg, ffprobe, video_path, segments, roi, tmp_dir,
+            timeout=min(timeout, 60.0), duration=duration,
         )
         _progress(45.0, f"已裁取 {len(crops)} 张字幕条图，正在调用百炼视觉模型识别")
         texts = await recognize_crops_with_bailian(
