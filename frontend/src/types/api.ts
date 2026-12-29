@@ -51,7 +51,12 @@ export type SubtitleMode = "zh_only";
 export type SubtitleSource = "asr" | "platform" | "ocr";
 
 /** 画面硬字幕 OCR 的字幕区域 ROI 预设（按画面高度比例裁切）。 */
-export type HardsubRoiPreset = "bottom" | "lower_mid" | "top";
+export type HardsubRoiPreset =
+  | "bottom"
+  | "lower_mid"
+  | "top"
+  | "bottom_wide"
+  | "full";
 
 /** 原片语种：ko 韩语 / ja 日语 / en 英语 / auto 由 whisper 自动检测。 */
 export type SourceLanguage = "ko" | "ja" | "en" | "auto";
@@ -265,6 +270,10 @@ export interface TaskResponse {
   subtitle_source?: SubtitleSource;
   /** 画面硬字幕 OCR 的字幕区域预设 */
   hardsub_roi?: HardsubRoiPreset;
+  /** 翻译未完成警告（存在未获得中文译文的字幕行）；非空时禁止渲染 */
+  translation_warning?: string;
+  /** 翻译警告列表（兼容字段） */
+  translation_warnings?: string[];
   /** 百炼 qwen3-tts-flash 解说音色 */
   tts_voice?: string;
   /** AI 解说分镜脚本（仅 narration 模式） */

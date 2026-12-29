@@ -480,9 +480,11 @@ export function NewTaskDialog({
                       <option value="bottom">底部（72%~98%）</option>
                       <option value="lower_mid">偏中下（55%~85%）</option>
                       <option value="top">顶部（4%~28%）</option>
+                      <option value="bottom_wide">底部加宽（55%~98%）</option>
+                      <option value="full">全画面（0%~100%，字幕位置不固定）</option>
                     </select>
                     <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
-                      成片保留原字幕不遮挡；请选择画面中硬字幕所在的区域（默认底部 72%~98%）。
+                      成片保留原字幕不遮挡；请选择画面中硬字幕所在的区域（默认底部 72%~98%；字幕带背景板/多行/位置浮动时选「底部加宽」或「全画面」）。
                     </p>
                   </div>
                 ) : null}

@@ -1062,7 +1062,9 @@ async def check_bgm_row_filtering() -> None:
                 rid = int(row[1 : row.index("]")])
             except ValueError:
                 continue
-            if rid in bgm_row_ids:
+            system = str(((payload.get("messages") or [{}])[0] or {}).get("content") or "")
+            forced = "严禁输出 [BGM]" in system
+            if rid in bgm_row_ids and not forced:
                 rows.append({"id": rid, "clean_src": "[BGM]", "zh": ""})
             else:
                 rows.append({"id": rid, "clean_src": row, "zh": f"译{rid}"})
@@ -1075,24 +1077,32 @@ async def check_bgm_row_filtering() -> None:
     with _patched_post(mock):
         out = await end_to_end.translate(_make_items(12))
 
-    check("BGM 行被整条剔除（12 条 → 10 条）", len(out) == 10, str(len(out)))
+    # 方案 B（v3.12）：BGM 判定行不再整条剔除——保留该行、原 id 不重排，
+    # 收尾强制重译（allow_bgm=False），重译成功即写中文译文。
+    check("方案B：BGM 行保留不剔除（12 条仍为 12 条）", len(out) == 12, str(len(out)))
     check(
-        "剔除后 id 从 0 连续递增",
-        [item.id for item in out] == list(range(10)),
+        "方案B：保留后原 id 不重排（原样 1..12）",
+        [item.id for item in out] == list(range(1, 13)),
         str([item.id for item in out]),
     )
     check(
-        "被剔除的 BGM 行没有出现在结果里",
-        {item.ko for item in out} & {f"한국어 문장 {i}" for i in bgm_row_ids} == set(),
+        "方案B：被判 BGM 的行仍在结果里",
+        {item.ko for item in out} >= {f"한국어 문장 {i}" for i in bgm_row_ids},
         str([item.ko for item in out]),
     )
+    by_id = {item.id: item for item in out}
     check(
-        "BGM 行不记入 last_fallback_ids（不是漏译）",
-        end_to_end.last_fallback_ids == [],
-        str(end_to_end.last_fallback_ids),
+        "方案B：BGM 行经 allow_bgm=False 强制重译后写入中文译文",
+        all(by_id[i].zh.startswith("译") and by_id[i].zh != by_id[i].ko for i in bgm_row_ids),
+        str([(i, by_id[i].zh) for i in sorted(bgm_row_ids)]),
+    )
+    check(
+        "方案B：重译成功的 BGM 行不记入 last_fallback_ids",
+        end_to_end.last_fallback_ids == [] and end_to_end.last_untranslated_ids == [],
+        f"{end_to_end.last_fallback_ids} / {end_to_end.last_untranslated_ids}",
     )
 
-    # 3) 开关关闭时：BGM 行退化为保留原文的普通兜底，不会被丢弃。
+    # 3) 开关关闭时：BGM 行退化为保留原文的普通兜底（与旧行为一致）。
     off = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=4)
     off.filter_bgm_rows = False
     with _patched_post(_MockDashScope(handler)):
@@ -1103,6 +1113,44 @@ async def check_bgm_row_filtering() -> None:
         set(off.last_fallback_ids) == bgm_row_ids
         and kept[1].zh == "한국어 문장 2",
         f"{off.last_fallback_ids} / {[(i.id, i.zh) for i in kept[:6]]}",
+    )
+    check(
+        "关闭开关时兜底行同时记入 last_untranslated_ids（不静默）",
+        set(off.last_untranslated_ids) == bgm_row_ids,
+        str(off.last_untranslated_ids),
+    )
+
+    # 4) 方案 B：非 BGM 的漏译行同样保留原文并记入 last_untranslated_ids（不静默）。
+    miss_ids = {2, 7}
+
+    def flaky_handler(index, url, payload, headers):  # noqa: ANN001
+        if isinstance((payload.get("messages") or [{}, {}])[1].get("content"), list):
+            return _ok(_visual_body())
+        text = str((payload.get("messages") or [{}, {}])[1].get("content") or "")
+        head = text.split("请翻译以下字幕（仅输出这些 id 的 JSON）：")[1]
+        head = head.split("以下是紧接着的后续原文")[0]
+        rows = []
+        for row in head.splitlines():
+            row = row.strip()
+            if not (row.startswith("[") and "]" in row):
+                continue
+            try:
+                rid = int(row[1 : row.index("]")])
+            except ValueError:
+                continue
+            rows.append({"id": rid, "clean_src": row, "zh": "" if rid in miss_ids else f"译{rid}"})
+        return _ok(json.dumps({"translations": rows}, ensure_ascii=False))
+
+    partial = SubtitleTranslator(api_key=FAKE_KEY, base_url=FAKE_BASE_URL, batch_size=4)
+    with _patched_post(_MockDashScope(flaky_handler)):
+        got = await partial.translate(_make_items(12))
+    check(
+        "方案B：漏译行不剔除不重排，保留原文并记入 last_untranslated_ids",
+        len(got) == 12
+        and [i.id for i in got] == list(range(1, 13))
+        and set(partial.last_untranslated_ids) == miss_ids
+        and all(i.zh == i.ko for i in got if i.id in miss_ids),
+        f"{partial.last_untranslated_ids} / {[(i.id, i.zh) for i in got[:8]]}",
     )
 
 

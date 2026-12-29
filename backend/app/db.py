@@ -50,7 +50,13 @@ _DEFAULT_TTS_VOICE = "Vivian"
 _SUBTITLE_SOURCES = ("asr", "platform", "ocr")
 _DEFAULT_SUBTITLE_SOURCE = "asr"
 # 硬字幕 ROI 预设白名单。
-_HARDSUB_ROIS = ("bottom", "lower_mid", "top")
+_HARDSUB_ROIS = (
+    "bottom",
+    "lower_mid",
+    "top",
+    "bottom_wide",
+    "full",
+)
 _DEFAULT_HARDSUB_ROI = "bottom"
 
 # 进程重启时需要被判定为“僵尸态”的运行中阶段（终态/排队/待审不在此列）。
@@ -225,6 +231,9 @@ class Database:
             # 硬字幕 ROI 预设：旧库补列后统一取默认 'bottom'。
             "hardsub_roi":
                 "ALTER TABLE tasks ADD COLUMN hardsub_roi TEXT NOT NULL DEFAULT 'bottom'",
+            # 方案 B：翻译未完成显式警告（空串 = 无警告）。
+            "translation_warning":
+                "ALTER TABLE tasks ADD COLUMN translation_warning TEXT NOT NULL DEFAULT ''",
         }
         for column, ddl in additions.items():
             if column not in existing:
@@ -770,6 +779,11 @@ class Database:
                 if "hardsub_roi" in row.keys()
                 and row["hardsub_roi"] in _HARDSUB_ROIS
                 else _DEFAULT_HARDSUB_ROI
+            ),
+            translation_warning=(
+                str(row["translation_warning"])
+                if "translation_warning" in row.keys() and row["translation_warning"]
+                else ""
             ),
             glossary=json.loads(row["glossary"] or "{}"),
             # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。

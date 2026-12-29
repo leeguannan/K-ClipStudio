@@ -221,6 +221,8 @@ class SubtitleTranslator:
         self.max_retries = max_retries
         # 最近一次 translate() 中真正「没拿到译文」的条目 id（精确口径）。
         self.last_fallback_ids: list[int] = []
+        # 真正未拿到译文（既非正常译文也非 [BGM] 噪音）的条目 id，由 translate 收尾回填。
+        self.last_untranslated_ids: list[int] = []
         # 是否剔除被 Pass 2 判定为 [BGM] 的噪音行。默认开启：残余 BGM 幻听
         # 留在字幕里就是观众看到的鬼畜碎词；可用 ``KCLIP_FILTER_BGM=0`` 关闭，
         # 关闭后退化为"保留原文"的普通兜底（用于排查模型误判）。
@@ -264,6 +266,7 @@ class SubtitleTranslator:
         user_glossary = dict(glossary or {})
         # 先清空，避免上一次调用的残留被当成本次结果。
         self.last_fallback_ids = []
+        self.last_untranslated_ids = []
         self.last_visual_context = {}
         # BGM 噪音行：Pass 2 标了 [BGM] 的条目 id，收尾统一从结果里剔除。
         bgm_ids: set[int] = set()
@@ -272,6 +275,11 @@ class SubtitleTranslator:
         total = len(results)
 
         keyframe_dir: Path | None = None
+        fallback_ids: list[int] = []
+        untranslated_ids: list[int] = []
+        merged_glossary: dict[str, str] = {}
+        brief = ""
+        scene_notes: list[dict[str, Any]] = []
         try:
             if workdir is not None:
                 keyframe_dir = Path(workdir) / KEYFRAME_DIR_NAME
@@ -303,6 +311,7 @@ class SubtitleTranslator:
                 video_meta=video_meta,
                 source_language=language,
             )
+            brief = brief or ""
             # 合并优先级（后者不覆盖前者）：用户手动 > Pass 1.5 全局 > Pass 1 自动。
             merged_glossary = {
                 **auto_glossary,
@@ -321,7 +330,7 @@ class SubtitleTranslator:
                 on_progress(PASS1_5_PROGRESS, "全局纠偏词典就绪，开始批量精译")
 
             # ---- Pass 2：带上下文的批量精译 ----
-            fallback_ids: list[int] = []
+            bgm_kept: list[int] = []
             total_batches = (total + self.batch_size - 1) // self.batch_size
             for start in range(0, total, self.batch_size):
                 batch = results[start : start + self.batch_size]
@@ -339,13 +348,20 @@ class SubtitleTranslator:
                     source_language=language,
                 )
                 for item in batch:
-                    # 值为 None 表示模型判定该行是残余 BGM 噪音：不记兜底、等收尾剔除。
+                    # 值为 None 表示模型判定该行是残余 BGM 噪音：不再整条剔除，
+                    # 保留该行并记入 last_bgm_kept_ids（非漏译、非静默兜底）。
                     if item.id in mapping and mapping[item.id] is None:
                         bgm_ids.add(item.id)
                         if not self.filter_bgm_rows:
-                            # 开关关闭时退化为普通兜底，保证字幕列表不留空行。
+                            # 开关关闭时退化为普通兜底，保证字幕列表不留空行；
+                            # 同时记入 untranslated_ids，交由上层显式告警（不静默）。
                             item.zh = item.ko
                             fallback_ids.append(item.id)
+                            untranslated_ids.append(item.id)
+                        else:
+                            # 保留原文行，收尾若仍无译文再回退原文并记入 bgm_kept。
+                            item.zh = item.ko
+                        bgm_kept.append(item.id)
                         continue
                     zh = mapping.get(item.id)
                     # 兜底：模型漏译/空串一律回退原片原文，保证流程不崩。
@@ -354,6 +370,7 @@ class SubtitleTranslator:
                     else:
                         item.zh = item.ko
                         fallback_ids.append(item.id)
+                        untranslated_ids.append(item.id)
                 done = min(end, total)
                 if on_progress:
                     span = 100.0 - PASS1_5_PROGRESS
@@ -367,21 +384,38 @@ class SubtitleTranslator:
             if keyframe_dir is not None:
                 shutil.rmtree(keyframe_dir, ignore_errors=True)
 
-        # BGM 噪音行剔除：被 Pass 2 判定为片头 BGM / 纯噪音幻听的条目整条丢弃，
-        # 并重新连续编排 id（从 0 递增），保证 ASS 生成与审校页的编号不断号。
-        # 这些行**不**计入 last_fallback_ids——它们不是"漏译"，而是主动剔除。
+        # 方案 B（v3.12）：不再自动剔除被判为 BGM / 噪音的字幕行——OCR 识别到的每条原文
+        # 都必须保留并得到中文译文（或明确标记未译），不得静默丢弃 [BGM] 行。
+        # 注意：以下改为「先翻译，仍为 BGM 判定的行尝试按普通台词重译，重译仍失败再回退原文」。
         if bgm_ids and self.filter_bgm_rows:
-            removed = [item for item in results if item.id in bgm_ids]
-            results = [item for item in results if item.id not in bgm_ids]
-            fallback_ids = [i for i in fallback_ids if i not in bgm_ids]
-            if removed:
+            bgm_items = [item for item in results if item.id in bgm_ids]
+            if bgm_items:
                 logger.info(
-                    "已剔除 %d 条 BGM/噪音字幕行（ids=%s），id 重新连续编排",
-                    len(removed), sorted(bgm_ids),
+                    "保留 %d 条被判为 BGM/噪音的字幕行并强制重译（ids=%s）",
+                    len(bgm_items), sorted(bgm_ids),
                 )
-            for new_id, item in enumerate(results):
-                item.id = new_id
-            total = len(results)
+                for item in bgm_items:
+                    if not item.zh or item.zh == item.ko:
+                        retry_map = await self._translate_batch(
+                            client=None,
+                            batch=[item],
+                            context=[],
+                            lookahead=[],
+                            glossary=merged_glossary,
+                            show_brief=brief,
+                            scene_notes=scene_notes,
+                            source_language=language,
+                            allow_bgm=False,
+                        )
+                        zh2 = retry_map.get(item.id)
+                        if zh2:
+                            item.zh = self._sanitize(zh2)
+                        else:
+                            item.zh = item.ko
+                            if item.id not in fallback_ids:
+                                fallback_ids.append(item.id)
+                            if item.id not in untranslated_ids:
+                                untranslated_ids.append(item.id)
 
         if fallback_ids:
             # 静默兜底是本项目最忌讳的失败形态：字幕看起来"翻译完成"却仍是原片语言。
@@ -391,6 +425,7 @@ class SubtitleTranslator:
                 len(fallback_ids), total, fallback_ids[:20],
             )
         self.last_fallback_ids = fallback_ids
+        self.last_untranslated_ids = untranslated_ids
         return results
 
     # ---- Pass 1：视觉上下文 ---------------------------------------------
@@ -989,6 +1024,7 @@ class SubtitleTranslator:
         show_brief: str,
         scene_notes: list[dict[str, Any]],
         source_language: SourceLanguage = "ko",
+        allow_bgm: bool = True,
     ) -> dict[int, str | None]:
         """翻译单批（含双向滑窗上下文），返回 ``{id: 译文}``。
 
@@ -1007,6 +1043,7 @@ class SubtitleTranslator:
                 batch, context, lookahead, glossary, show_brief, scene_notes,
                 retry_hint=retry_hint,
                 source_language=source_language,
+                allow_bgm=allow_bgm,
             )
             payload = {
                 "model": self.text_model,
@@ -1018,7 +1055,7 @@ class SubtitleTranslator:
             try:
                 async with httpx.AsyncClient(timeout=self.request_timeout) as own:
                     raw = await self._request_chat(own, payload)
-                mapping = self._parse_translations(raw, required_ids)
+                mapping = self._parse_translations(raw, required_ids, allow_bgm=allow_bgm)
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning(
                     "翻译批次 %s 第 %d 轮失败: %s",
@@ -1062,11 +1099,18 @@ class SubtitleTranslator:
         scene_notes: list[dict[str, Any]],
         retry_hint: str | None = None,
         source_language: SourceLanguage = "ko",
+        allow_bgm: bool = True,
     ) -> list[dict[str, str]]:
         """构造 Pass 2 的 system/user 消息（含画面台账与前后双向滑窗）。"""
         system = _batch_system_prompt(source_language).replace(
             "__BRIEF_BLOCK__", self._format_brief(show_brief)
         ).replace("__GLOSSARY_BLOCK__", self._format_glossary(glossary))
+        if not allow_bgm:
+            # 方案 B：OCR 识别出的每一条都必须翻译，禁止标记 [BGM]。
+            system += (
+                "\n\n【强制】本次输入均为画面硬字幕 OCR 识别结果，每一条都必须是真实台词或画面文字："
+                "严禁输出 [BGM] 标记，clean_src 必须照抄原文，zh 必须是简体中文译文。"
+            )
 
         user_lines: list[str] = []
 
@@ -1307,7 +1351,9 @@ class SubtitleTranslator:
         return parsed
 
     @staticmethod
-    def _parse_translations(raw: str, required_ids: set[int]) -> dict[int, str | None]:
+    def _parse_translations(
+        raw: str, required_ids: set[int], *, allow_bgm: bool = True
+    ) -> dict[int, str | None]:
         """解析 ``{"translations": [{"id": int, "clean_src": str, "zh": str}]}``。
 
         三种返回口径都要兼容：
@@ -1343,8 +1389,19 @@ class SubtitleTranslator:
             if row_id not in required_ids:
                 continue
             if _is_bgm_row(row):
-                # 显式 BGM 标记：映射为 None，收尾阶段整条剔除。
-                mapping[row_id] = None
+                if allow_bgm:
+                    # 显式 BGM 标记：映射为 None（translate 会保留行并尝试重译）。
+                    mapping[row_id] = None
+                    continue
+                # allow_bgm=False：忽略 BGM 标记，若行里带了 zh 则照常采用，否则视为缺失。
+                zh_val = ""
+                for key in ("zh", "text", "translation"):
+                    value = row.get(key)
+                    if isinstance(value, str) and value.strip():
+                        zh_val = value
+                        break
+                if zh_val.strip():
+                    mapping[row_id] = zh_val
                 continue
             text = ""
             for key in ("zh", "text", "translation"):

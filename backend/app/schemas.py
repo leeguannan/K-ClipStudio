@@ -86,7 +86,7 @@ CreationMode = Literal["subtitle", "narration"]
 SubtitleSource = Literal["asr", "platform", "ocr"]
 
 # 硬字幕所在画面区域（按画面高度比例裁切）：底部 / 偏中下 / 顶部。
-HardsubRoiPreset = Literal["bottom", "lower_mid", "top"]
+HardsubRoiPreset = Literal["bottom", "lower_mid", "top", "bottom_wide", "full"]
 
 
 class SubtitleItem(BaseModel):
@@ -463,7 +463,14 @@ class TaskResponse(BaseModel):
         default="asr", description="字幕来源：asr / platform / ocr"
     )
     hardsub_roi: HardsubRoiPreset = Field(
-        default="bottom", description="硬字幕 OCR 裁切区域：bottom / lower_mid / top"
+        default="bottom",
+        description="硬字幕 OCR 裁切区域：bottom / lower_mid / top / bottom_wide / full",
+    )
+    translation_warning: str = Field(
+        default="", description="翻译未完成警告（如存在未获得中文译文的字幕行）"
+    )
+    translation_warnings: list[str] = Field(
+        default_factory=list, description="翻译警告列表（兼容字段）"
     )
 
     workdir: str | None = None

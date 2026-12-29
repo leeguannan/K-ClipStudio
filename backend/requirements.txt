@@ -30,3 +30,11 @@ mlx-whisper>=0.1.0
 # 会拉入 torch 等重依赖（约数 GB），仅高噪环境按需手动安装：
 # pip install demucs
 # demucs 以隔离子进程方式调用，结束后立即删除伴奏与临时 stems 目录。
+
+# ---- 模块 3：画面硬字幕 OCR（v3.12 方案 B，仅 macOS）----
+# 本地高召回 OCR 引擎基于 macOS 系统自带的 Vision Framework（不联网、不花钱），
+# 通过 pyobjc 绑定调用；未安装或非 macOS 时自动回退百炼 VL（KCLIP_HARDSUB_ENGINE=auto）。
+# 安装：cd backend && uv pip install --python .venv/bin/python -r requirements.txt
+#       （或 .venv/bin/python -m pip install -r requirements.txt）
+pyobjc-framework-Vision>=10.0; sys_platform == "darwin"
+pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"

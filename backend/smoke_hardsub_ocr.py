@@ -101,11 +101,13 @@ def probe_dims(path: Path) -> tuple[int, int]:
 
 async def test_detect_and_crops(video: Path) -> None:
     check(
-        "ROI 预设：bottom/lower_mid/top 比例与契约一致",
+        "ROI 预设：bottom/lower_mid/top/bottom_wide/full 五档比例与契约一致",
         ho.ROI_PRESETS == {
             "bottom": (0.72, 0.98),
             "lower_mid": (0.55, 0.85),
             "top": (0.04, 0.28),
+            "bottom_wide": (0.55, 0.98),
+            "full": (0.0, 1.0),
         },
         str(ho.ROI_PRESETS),
     )
@@ -173,8 +175,8 @@ async def test_detect_and_crops(video: Path) -> None:
     )
     wide_dims = probe_dims(wide_crops[0]) if wide_crops else (0, 0)
     check(
-        "裁图：1920 宽片源的条图宽度封顶 960px（height>0）",
-        len(wide_crops) == 1 and wide_dims[0] == 960 and wide_dims[1] > 0,
+        "裁图：1920 宽片源的条图宽度封顶 1280px（height>0）",
+        len(wide_crops) == 1 and wide_dims[0] == ho.MAX_CROP_WIDTH and wide_dims[1] > 0,
         str(wide_dims),
     )
 
@@ -540,9 +542,14 @@ def test_postprocess() -> None:
 
 
 async def test_e2e_and_cleanup(video: Path) -> None:
-    saved_env = {k: os.environ.get(k) for k in ("KCLIP_LLM_VISION_MODEL", "KCLIP_LLM_API_KEY")}
+    saved_env = {
+        k: os.environ.get(k)
+        for k in ("KCLIP_LLM_VISION_MODEL", "KCLIP_LLM_API_KEY", "KCLIP_HARDSUB_ENGINE")
+    }
     os.environ["KCLIP_LLM_VISION_MODEL"] = "qwen-vl-test"
     os.environ["KCLIP_LLM_API_KEY"] = "sk-test-key"
+    # 方案 B：默认 auto 会优先走 Apple Vision；此用例验证百炼 VL 回退链路，强制 bailian。
+    os.environ["KCLIP_HARDSUB_ENGINE"] = "bailian"
     created_dirs: list[str] = []
     original_mkdtemp = tempfile.mkdtemp
 
@@ -877,6 +884,236 @@ async def test_pipeline(video: Path) -> None:
     await db.close()
 
 
+# ---- 6. 方案 B：Apple Vision 本地 OCR / 引擎调度 / 未译拦截 ---------------------
+
+
+def test_vision_pure_helpers() -> None:
+    """方案 B 纯函数回归（不依赖 pyobjc）：语言表、时间合并、水印过滤、引擎调度。"""
+    from app.workers import vision_ocr as vo
+
+    check(
+        "Vision ROI 五档：bottom/lower_mid/top/bottom_wide/full",
+        vo.ROI_PRESETS == {
+            "bottom": (0.72, 0.98),
+            "lower_mid": (0.55, 0.85),
+            "top": (0.04, 0.28),
+            "bottom_wide": (0.55, 0.98),
+            "full": (0.0, 1.0),
+        },
+        str(vo.ROI_PRESETS),
+    )
+    check(
+        "Vision 语种：ko/ja/en/zh/其他",
+        vo.resolve_vision_languages("ko") == ["ko-KR", "en-US"]
+        and vo.resolve_vision_languages("ja") == ["ja-JP", "en-US"]
+        and vo.resolve_vision_languages("en") == ["en-US"]
+        and vo.resolve_vision_languages("zh") == ["zh-Hans", "zh-Hant", "en-US"]
+        and vo.resolve_vision_languages("auto")
+        == ["ko-KR", "ja-JP", "zh-Hans", "zh-Hant", "en-US"],
+        str(vo.resolve_vision_languages("ko")),
+    )
+
+    # temporal_merge：相邻相似且间隔<=0.65s 合并（延长 end、取更长文本）；
+    # 不相似不合并；极短低置信噪声丢弃；极短高置信保留。
+    samples = [
+        {"t_start": 0.0, "t_end": 0.5, "text": "HELLO", "confidence": 0.9},
+        {"t_start": 0.6, "t_end": 1.0, "text": "HELLO WORLD", "confidence": 0.8},
+        {"t_start": 1.4, "t_end": 2.0, "text": "HELLO WORLD", "confidence": 0.85},
+        {"t_start": 4.0, "t_end": 5.0, "text": "GOODBYE", "confidence": 0.9},
+        {"t_start": 5.6, "t_end": 5.7, "text": "低置信噪音", "confidence": 0.2},
+        {"t_start": 6.0, "t_end": 6.1, "text": "好", "confidence": 0.95},
+    ]
+    merged = vo.temporal_merge(samples, similar_ratio=0.55)
+    texts = [m.ko for m in merged]
+    check(
+        "temporal_merge：相邻相似帧合并为一条并延长 end",
+        texts[:2] == ["HELLO WORLD", "GOODBYE"] and not any("低置信噪音" in t for t in texts),
+        str([(m.start, m.end, m.ko) for m in merged]),
+    )
+    check(
+        "temporal_merge：合并条目覆盖到 2.0s（末帧终点），不相似条目间隔保留",
+        bool(merged) and merged[0].end == 2.0 and merged[1].start == 4.0,
+        str([(m.start, m.end) for m in merged]),
+    )
+
+    # _filter_watermarks：同一文本出现在绝大多数帧 → 判为水印剔除。
+    frames = [
+        [{"text": "MY CHANNEL", "confidence": 0.9, "x": 0.85, "y": 0.02, "w": 0.1, "h": 0.03},
+         {"text": f"LINE {i}", "confidence": 0.9, "x": 0.3, "y": 0.8, "w": 0.4, "h": 0.05}]
+        for i in range(10)
+    ]
+    kept, watermarks = vo._filter_watermarks(frames, total_frames=10, ratio=0.6)
+    check(
+        "水印过滤：贯穿全片的台标/水印被剔除、台词保留",
+        len(watermarks) >= 1 and all(w["text"] != "MY CHANNEL" for f in kept for w in f)
+        and sum(1 for f in kept for w in f) == 10,
+        str([w["text"] for w in watermarks]),
+    )
+    short = [
+        [{"text": "ONCE", "confidence": 0.9, "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.05}]
+        for _ in range(2)
+    ] + [[] for _ in range(18)]
+    kept2, watermarks2 = vo._filter_watermarks(short, total_frames=20, ratio=0.6)
+    check(
+        "水印过滤：仅出现 2/20 帧的文本不判为水印",
+        watermarks2 == [] and sum(len(f) for f in kept2) == 2,
+        str(watermarks2),
+    )
+
+    # 引擎调度：KCLIP_HARDSUB_ENGINE=vision 且不可用 → 明确报错，不静默回落。
+    saved = os.environ.get("KCLIP_HARDSUB_ENGINE")
+    original_avail = ho._vision_available
+    try:
+        os.environ["KCLIP_HARDSUB_ENGINE"] = "vision"
+        ho._vision_available = lambda: False  # type: ignore[assignment]
+        check("引擎调度：KCLIP_HARDSUB_ENGINE=vision 时解析为 vision", ho._engine_setting() == "vision", ho._engine_setting())
+        os.environ["KCLIP_HARDSUB_ENGINE"] = "bogus"
+        check("引擎调度：非法取值回落 auto", ho._engine_setting() == "auto", ho._engine_setting())
+    finally:
+        ho._vision_available = original_avail  # type: ignore[assignment]
+        if saved is None:
+            os.environ.pop("KCLIP_HARDSUB_ENGINE", None)
+        else:
+            os.environ["KCLIP_HARDSUB_ENGINE"] = saved
+
+
+async def test_vision_real(video: Path) -> None:
+    """真实 Apple Vision OCR（仅 darwin 且 pyobjc 可用）；不可用时跳过并说明。"""
+    from app.workers import vision_ocr as vo
+
+    if not ho._vision_available():
+        print("SKIP  真实 Apple Vision OCR：当前环境未安装 pyobjc-framework-Vision（非 darwin）")
+        return
+    saved = {k: os.environ.get(k) for k in ("KCLIP_HARDSUB_ENGINE", "KCLIP_HARDSUB_DEBUG", "KCLIP_LLM_VISION_MODEL", "KCLIP_LLM_API_KEY")}
+    try:
+        for k in ("KCLIP_LLM_VISION_MODEL", "KCLIP_LLM_API_KEY"):
+            os.environ.pop(k, None)
+        os.environ["KCLIP_HARDSUB_ENGINE"] = "vision"
+        os.environ.pop("KCLIP_HARDSUB_DEBUG", None)
+        created: list[str] = []
+        original_mkdtemp = tempfile.mkdtemp
+
+        def recording_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            d = original_mkdtemp(*args, **kwargs)
+            created.append(d)
+            return d
+
+        tempfile.mkdtemp = recording_mkdtemp  # type: ignore[assignment]
+        try:
+            progress: list[tuple[float, str]] = []
+            items = await ho.extract_hardsub_subtitles(
+                FFMPEG, FFPROBE, video, 8.0, "bottom", source_language="en",
+                on_progress=lambda p, m: progress.append((p, m)),
+            )
+        finally:
+            tempfile.mkdtemp = original_mkdtemp  # type: ignore[assignment]
+        texts = [i.ko for i in items]
+        check(
+            "Vision 真实识别：8s 合成视频识别出 HELLO WORLD 与 GOODBYE NOW 两条",
+            len(items) == 2 and texts == ["HELLO WORLD", "GOODBYE NOW"]
+            and all(i.zh == "" for i in items),
+            str([(i.id, i.start, i.end, i.ko) for i in items]),
+        )
+        check(
+            "Vision 时间轴：两条各自落在字幕出现的 2s 附近区间、互不重叠且递增",
+            len(items) == 2 and items[0].start < 2.5 and items[0].end <= items[1].start
+            and items[1].start >= 4.0 and items[1].end <= 8.0,
+            str([(i.start, i.end) for i in items]),
+        )
+        check(
+            "Vision 进度：首帧 0% 起、末帧 100% 终，消息含 OCR 完成汇总",
+            bool(progress) and abs(progress[0][0]) < 1e-6 and abs(progress[-1][0] - 100.0) < 1e-6
+            and "Apple Vision OCR 完成" in progress[-1][1],
+            str(progress[-1] if progress else None),
+        )
+        check(
+            "Vision 临时裁图目录在 finally 中彻底清理",
+            len(created) >= 1 and all(not Path(d).exists() for d in created),
+            f"created={created}",
+        )
+        # 全画面 ROI 在纯黑上无文字：应抛 HardsubOcrError 并提示 ROI/语音转写。
+        empty_video = TMP / "vision_empty.mp4"
+        subprocess.run(
+            [FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x000000:s=320x180:d=2:r=10",
+             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(empty_video)],
+            check=True,
+        )
+        try:
+            await ho.extract_hardsub_subtitles(FFMPEG, FFPROBE, empty_video, 2.0, "full", source_language="en")
+            check("Vision 空画面：无文字时抛 HardsubOcrError", False, "未抛异常")
+        except ho.HardsubOcrError as exc:
+            msg = str(exc)
+            check(
+                "Vision 空画面：抛 HardsubOcrError 并提示切换 ROI 或语音转写",
+                "ROI" in msg and "语音转写" in msg,
+                msg[:80],
+            )
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+async def test_untranslated_gate() -> None:
+    """方案 B：存在未译行时禁止静默渲染（auto_pipeline 也停在审校关卡）。"""
+    db = Database()
+    await db.connect()
+    orch = Orchestrator(db=db, downloader=HardsubFakeDownloader(TMP / "gate_video.mp4"), workspace_root=TMP / "workspace-gate")
+    orch._capture_loop()
+    workdir = TMP / "workspace-gate" / "tasks" / "gate-1"
+    workdir.mkdir(parents=True, exist_ok=True)
+    await db.create_task(
+        task_id="gate-1", source_url="https://example.invalid/v", workdir=str(workdir), cookies_path=None,
+        auto_pipeline=True, pause_for_trim=False, source_language="ko", subtitle_source="ocr", hardsub_roi="bottom",
+    )
+    try:
+        await db.update_task(
+            "gate-1",
+            status=TaskStatus.AWAITING_REVIEW,
+            subtitles=[
+                {"id": 0, "start": 0.0, "end": 1.0, "ko": "HELLO", "zh": "你好"},
+                {"id": 1, "start": 1.0, "end": 2.0, "ko": "WORLD", "zh": ""},
+            ],
+            translation_warning="警告：1/2 条字幕未获得中文译文，已保留原片原文（ids=[1]）",
+            recipe={"output_preset": "portrait_1080p"},
+        )
+        await db.update_task("gate-1", source_path=str(workdir / "missing.mp4"))
+        await orch._advance("gate-1", TaskStatus.AWAITING_REVIEW)
+        task = await db.get_task("gate-1")
+        assert task is not None
+        check(
+            "未译拦截：auto_pipeline 遇 translation_warning 停在 AWAITING_REVIEW（不自动渲染）",
+            task.status == TaskStatus.AWAITING_REVIEW,
+            f"status={task.status.value}",
+        )
+        try:
+            await orch._stage_rendering("gate-1")
+            check("未译拦截：_stage_rendering 抛 TaskConflictError", False, "未抛异常")
+        except Exception as exc:  # noqa: BLE001
+            check(
+                "未译拦截：渲染被拒绝并提示补齐译文",
+                "未获得中文译文" in str(exc) and "拒绝渲染" in str(exc),
+                str(exc)[:90],
+            )
+        # 人工补齐所有 zh 后应清空警告，允许继续渲染。
+        from app.schemas import SubtitleItem
+        await orch.update_subtitles("gate-1", [
+            SubtitleItem(id=0, start=0.0, end=1.0, ko="HELLO", zh="你好"),
+            SubtitleItem(id=1, start=1.0, end=2.0, ko="WORLD", zh="世界"),
+        ])
+        task = await db.get_task("gate-1")
+        assert task is not None
+        check(
+            "未译拦截：审校补齐译文保存后清空 translation_warning",
+            (task.translation_warning or "") == "",
+            repr(task.translation_warning),
+        )
+    finally:
+        await db.close()
+
+
 def main() -> None:
     if not Path(FFMPEG).is_file() or not Path(FFPROBE).is_file():
         print(f"FAIL  找不到 ffmpeg/ffprobe：{FFMPEG} / {FFPROBE}")
@@ -890,6 +1127,9 @@ def main() -> None:
     asyncio.run(test_e2e_and_cleanup(video))
     test_api()
     asyncio.run(test_pipeline(video))
+    test_vision_pure_helpers()
+    asyncio.run(test_vision_real(video))
+    asyncio.run(test_untranslated_gate())
     print()
     if FAILED:
         print(f"FAILED {len(FAILED)} 项：")

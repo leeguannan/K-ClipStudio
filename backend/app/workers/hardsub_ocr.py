@@ -31,11 +31,13 @@ import numpy as np
 
 from ..schemas import SubtitleItem
 
-# 三个 ROI 预设（按画面高度比例裁切，y0, y1）。
+# ROI 预设（按画面高度比例裁切，y0, y1）：底部 / 偏中下 / 顶部 / 底部加宽 / 全画面。
 ROI_PRESETS: dict[str, tuple[float, float]] = {
     "bottom": (0.72, 0.98),
     "lower_mid": (0.55, 0.85),
     "top": (0.04, 0.28),
+    "bottom_wide": (0.55, 0.98),
+    "full": (0.0, 1.0),
 }
 
 # 与 translator.py 对齐的百炼 OpenAI 兼容接口默认地址。
@@ -50,7 +52,7 @@ DEFAULT_MAX_SEGMENTS = 80
 # 每批最多发给视觉模型的裁图数。
 MAX_BATCH_SIZE = 6
 # 单条裁图宽度封顶。
-MAX_CROP_WIDTH = 960
+MAX_CROP_WIDTH = 1280
 # 相邻重复文本合并阈值。
 SIMILAR_RATIO = 0.85
 SIMILAR_GAP_SECONDS = 0.8
@@ -412,6 +414,7 @@ def _parse_vision_json(content: str, batch_len: int) -> list[str]:
         items = []
 
     out = [""] * batch_len
+    seen: set[int] = set()
     for pos, item in enumerate(items):
         if isinstance(item, dict):
             raw_idx = item.get("idx", item.get("index", pos))
@@ -426,7 +429,18 @@ def _parse_vision_json(content: str, batch_len: int) -> list[str]:
             continue
         if 0 <= idx < batch_len:
             out[idx] = _clean_text(raw_text)
+            seen.add(idx)
+    # 记录缺失编号：调用方据此在单批内对这些编号补发一次重试。
+    missing = [i for i in range(batch_len) if i not in seen]
+    if missing:
+        _LAST_PARSE_MISSING.clear()
+        _LAST_PARSE_MISSING.extend(missing)
+    else:
+        _LAST_PARSE_MISSING.clear()
     return out
+
+
+_LAST_PARSE_MISSING: list[int] = []
 
 
 def _vision_prompt(batch_len: int) -> str:
@@ -438,7 +452,7 @@ def _vision_prompt(batch_len: int) -> str:
         '[{"idx": 0, "text": "..."}]，必须覆盖编号 0 到 '
         f"{batch_len - 1}，每个编号出现一次。\n"
         "2. text 必须是图中字幕的原文；原文是什么语种就原样抄写，不要翻译、不要改写、不要补全。\n"
-        "3. 水印、台标、频道 logo、装饰性花字或没有台词时，text 返回空串 \"\"。\n"
+        "3. 只跳过纯台标 / 水印 / 账号 ID；所有台词、解说、彩色描边字、综艺花字都必须保留识别，不得返回空串。\n"
         "4. 同一张图里有多行台词时按从上到下、从左到右用空格连接。"
     )
 
@@ -560,6 +574,7 @@ async def recognize_crops_with_bailian(
                 "model": vision_model,
                 "messages": [{"role": "user", "content": content}],
                 "stream": False,
+                "temperature": 0,
             }
             data = await _post_with_retry(http_client, endpoint, headers, payload)
             try:
@@ -574,6 +589,43 @@ async def recognize_crops_with_bailian(
                     for part in message_content
                 )
             batch_texts = _parse_vision_json(str(message_content or ""), len(batch))
+            missing = list(_LAST_PARSE_MISSING)
+            if missing:
+                # 单批内对缺失编号补发 1 次重试（只重发缺失裁图，按原编号提示）。
+                retry_content: list[dict[str, Any]] = [
+                    {"type": "image_url", "image_url": {"url": _data_url(batch[i])}}
+                    for i in missing
+                ]
+                retry_prompt = (
+                    f"上一次输出缺少编号 {missing}。以下是缺失的 {len(missing)} 张裁图，"
+                    f"按顺序编号为 {', '.join(str(i) for i in missing)}。\n"
+                    "请严格只返回一个 JSON 数组，格式为 [{\"idx\": 编号, \"text\": \"...\"}]，"
+                    "text 原样抄写图中字幕原文（不要翻译），水印/台标/无台词返回空串。"
+                )
+                retry_content.append({"type": "text", "text": retry_prompt})
+                retry_payload = {
+                    "model": vision_model,
+                    "messages": [{"role": "user", "content": retry_content}],
+                    "stream": False,
+                    "temperature": 0,
+                }
+                data2 = await _post_with_retry(http_client, endpoint, headers, retry_payload)
+                try:
+                    content2 = data2["choices"][0]["message"]["content"]
+                except (KeyError, IndexError, TypeError):
+                    content2 = ""
+                if isinstance(content2, list):
+                    content2 = "".join(
+                        str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                        for part in content2
+                    )
+                try:
+                    retry_texts = _parse_vision_json(str(content2 or ""), len(batch))
+                except HardsubOcrError:
+                    retry_texts = []
+                for pos, idx in enumerate(missing):
+                    if idx < len(batch_texts) and pos < len(retry_texts) and retry_texts[pos]:
+                        batch_texts[idx] = retry_texts[pos]
             results.extend(batch_texts)
             if on_progress:
                 on_progress(
@@ -647,7 +699,7 @@ def postprocess_segments(
 # ---------------------------------------------------------------------------
 
 
-async def extract_hardsub_subtitles(
+async def _extract_hardsub_bailian(
     ffmpeg: str,
     ffprobe: str,
     video_path: str | Path,
@@ -663,10 +715,7 @@ async def extract_hardsub_subtitles(
     timeout: float = 300.0,
     vision_timeout: float = 90.0,
 ) -> list[SubtitleItem]:
-    """检测 → 裁图 → 百炼视觉识别 → 后处理，返回 ``SubtitleItem(ko=原文, zh="")`` 列表。
-
-    临时裁图目录在 ``finally`` 中彻底清理；结果为空时抛 ``HardsubOcrError``。
-    """
+    """百炼视觉模型链路：检测 → 裁图 → 百炼视觉识别 → 后处理。"""
     def _progress(p: float, msg: str) -> None:
         if on_progress:
             try:
@@ -712,3 +761,115 @@ async def extract_hardsub_subtitles(
         return items
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _engine_setting() -> str:
+    raw = os.environ.get("KCLIP_HARDSUB_ENGINE", "auto").strip().lower()
+    if raw in ("auto", "vision", "bailian"):
+        return raw
+    return "auto"
+
+
+def _vision_available() -> bool:
+    try:
+        from . import vision_ocr  # noqa: F401
+
+        vision_ocr._vision_modules()
+        return True
+    except Exception:  # noqa: BLE001 - 缺 pyobjc / 非 macOS
+        return False
+
+
+async def extract_hardsub_subtitles(
+    ffmpeg: str,
+    ffprobe: str,
+    video_path: str | Path,
+    duration: float | None,
+    roi: str = "bottom",
+    *,
+    source_language: str | None = None,
+    engine: str | None = None,
+    fps: float | None = None,
+    diff_threshold: float | None = None,
+    min_segment_seconds: float = DEFAULT_MIN_SEGMENT_SECONDS,
+    batch_size: int = MAX_BATCH_SIZE,
+    client: Any = None,
+    on_progress: Callable[[float, str], None] | None = None,
+    timeout: float = 300.0,
+    vision_timeout: float = 90.0,
+) -> list[SubtitleItem]:
+    """硬字幕提取统一入口：按 ``KCLIP_HARDSUB_ENGINE``（或 ``engine`` 参数）调度引擎。
+
+    - ``vision``：强制 macOS Apple Vision 本地 OCR；不可用直接报错（附安装指令）。
+    - ``bailian``：强制百炼视觉模型（旧链路）。
+    - ``auto``（默认）：可用 Vision 时优先本地 Vision（高召回、不联网）；否则回退百炼并日志明示。
+    """
+    requested = (str(engine).strip().lower() if engine else _engine_setting())
+    if requested not in ("auto", "vision", "bailian"):
+        requested = "auto"
+    if requested == "vision":
+        return await _vision_extract(
+            ffmpeg, ffprobe, video_path, duration, roi,
+            source_language=source_language, fps=fps, on_progress=on_progress,
+            timeout=max(float(timeout), 300.0),
+        )
+    if requested == "bailian":
+        return await _extract_hardsub_bailian(
+            ffmpeg, ffprobe, video_path, duration, roi,
+            fps=float(fps) if fps else 1.5,
+            diff_threshold=diff_threshold,
+            min_segment_seconds=min_segment_seconds,
+            batch_size=batch_size,
+            client=client,
+            on_progress=on_progress,
+            timeout=timeout,
+            vision_timeout=vision_timeout,
+        )
+    # auto: 优先本地 Apple Vision。
+    if _vision_available():
+        return await _vision_extract(
+            ffmpeg, ffprobe, video_path, duration, roi,
+            source_language=source_language, fps=fps, on_progress=on_progress,
+            timeout=max(float(timeout), 300.0),
+        )
+    logger.info(
+        "硬字幕 OCR：Apple Vision 不可用，自动回退百炼视觉模型链路（可通过 KCLIP_HARDSUB_ENGINE=vision 强制本地）"
+    )
+    return await _extract_hardsub_bailian(
+        ffmpeg, ffprobe, video_path, duration, roi,
+        fps=float(fps) if fps else 1.5,
+        diff_threshold=diff_threshold,
+        min_segment_seconds=min_segment_seconds,
+        batch_size=batch_size,
+        client=client,
+        on_progress=on_progress,
+        timeout=timeout,
+        vision_timeout=vision_timeout,
+    )
+
+
+async def _vision_extract(
+    ffmpeg: str,
+    ffprobe: str,
+    video_path: str | Path,
+    duration: float | None,
+    roi: str,
+    *,
+    source_language: str | None,
+    fps: float | None,
+    on_progress: Callable[[float, str], None] | None,
+    timeout: float,
+) -> list[SubtitleItem]:
+    from . import vision_ocr
+
+    return await vision_ocr.extract_hardsub_vision(
+        ffmpeg,
+        ffprobe,
+        video_path,
+        duration,
+        roi,
+        source_language=source_language,
+        fps=fps,
+        on_progress=on_progress,
+        timeout=timeout,
+    )

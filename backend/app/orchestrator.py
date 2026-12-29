@@ -516,10 +516,16 @@ class Orchestrator:
                     f"进入阶段 {current.value}", {"stage": current.value},
                 )
                 task = await self._require_task(task_id)
-                if task.auto_pipeline:
+                if task.auto_pipeline and not (task.translation_warning or "").strip():
                     # 自动流水线：人工关卡直接放行，继续进入 RENDERING。
                     await self._mark_stage_done(task_id, current)
                     continue
+                if (task.translation_warning or "").strip():
+                    # 方案 B：有未译行时即使自动流水线也停在审校关卡，等待人工补齐译文。
+                    await self._publish(
+                        task_id, EventType.LOG,
+                        "检测到未获得中文译文的字幕行：自动流水线已暂停，请在审校页补齐译文后手动渲染",
+                    )
                 await self._publish(
                     task_id, EventType.LOG,
                     "等待人工校对字幕与二创配方：提交后点击渲染即可继续",
@@ -1174,6 +1180,7 @@ class Orchestrator:
             source,
             duration,
             task.hardsub_roi,
+            source_language=task.source_language,
             on_progress=on_progress,
         )
 
@@ -1352,13 +1359,30 @@ class Orchestrator:
         # 精确口径用 translator.last_fallback_ids（真兜底）；另有启发式
         # 「译文与原文恰好相同」（如专有名词 I）单独提示人工确认，不误报成未译。
         fallback_ids = list(getattr(self.translator, "last_fallback_ids", []))
-        if fallback_ids:
-            await self._publish(
-                task_id, EventType.LOG,
+        untranslated_ids = list(getattr(self.translator, "last_untranslated_ids", fallback_ids))
+        if fallback_ids or untranslated_ids:
+            # 方案 B：把「未翻译」显式落库到翻译警告字段，前端展示并阻止当作译好成品。
+            warn_ids = untranslated_ids or fallback_ids
+            warn_msg = (
                 f"警告：{len(fallback_ids)}/{len(translated)} 条字幕未获得中文译文，"
-                f"已保留原片原文（ids={fallback_ids[:10]}）",
+                f"已保留原片原文（ids={fallback_ids[:10]}）"
+            )
+            try:
+                await self.db.update_task(task_id, translation_warning=warn_msg)
+            except Exception:  # noqa: BLE001 - 字段缺失时退化为仅广播
+                await self.db.update_task(task_id, translation_warnings=[warn_msg])
+            await self._publish(
+                task_id, EventType.LOG, warn_msg,
+                {"untranslated_ids": warn_ids[:50]},
             )
         else:
+            try:
+                await self.db.update_task(task_id, translation_warning="")
+            except Exception:  # noqa: BLE001
+                try:
+                    await self.db.update_task(task_id, translation_warnings=[])
+                except Exception:  # noqa: BLE001
+                    pass
             same = [
                 item.id for item in translated
                 if item.zh.strip() == item.ko.strip() and item.ko.strip()
@@ -1519,6 +1543,15 @@ class Orchestrator:
         # 铁律：渲染前重新读一次 DB，拿人工校对后的字幕与二创配方。
         task = await self._require_task(task_id)
         workdir = self._workdir_of(task_id, task)
+
+        # 方案 B：存在未获得中文译文的字幕行时，禁止把原文当作成品静默渲染。
+        # 该检查放在最前（早于源片检查），保证提示始终指向真正要解决的问题。
+        warning = (task.translation_warning or "").strip()
+        if warning:
+            raise TaskConflictError(
+                f"存在未获得中文译文的字幕行，拒绝渲染：{warning}；"
+                "请在审校页补齐译文或重新翻译后再渲染"
+            )
 
         source = Path(task.source_path) if task.source_path else None
         if source is None or not source.is_file():
@@ -1768,6 +1801,13 @@ class Orchestrator:
         await self.db.update_task(
             task_id, subtitles=[item.model_dump() for item in subtitles]
         )
+        # 方案 B：人工补齐译文后解除渲染阻断。只要每条字幕都有了非空 zh，-
+        # 就清空「未获得中文译文」警告（OCR 空译文/原样保留译文均视为已补）。
+        if subtitles and all(item.zh.strip() for item in subtitles):
+            try:
+                await self.db.update_task(task_id, translation_warning="")
+            except Exception:  # noqa: BLE001
+                pass
         await self._publish(
             task_id, EventType.LOG, f"字幕已更新，共 {len(subtitles)} 条"
         )

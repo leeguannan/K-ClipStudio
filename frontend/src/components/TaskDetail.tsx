@@ -170,6 +170,14 @@ export function TaskDetail({
       </nav>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        {(task.translation_warning ?? "").trim() ? (
+          <div
+            role="alert"
+            className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-200"
+          >
+            {task.translation_warning}
+          </div>
+        ) : null}
         {tab === "monitor" ? (
           <div className="flex min-h-full flex-col gap-4">
             <StageMonitor
