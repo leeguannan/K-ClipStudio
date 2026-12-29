@@ -1075,7 +1075,18 @@ class Orchestrator:
 
         # 画面硬字幕模式：跳过 ASR（不提取音频），在剪裁后的源片上做 OCR 提取硬字幕。
         if task.subtitle_source == "ocr":
-            if TaskStatus.TRANSCRIBING in task.completed_stages and task.subtitles:
+            # 断点：OCR 阶段已完成、字幕非空，且下游未留下「已翻译/已审校」断点时才跳过。
+            # 如果下游断点仍在（例如之前的 OCR 结果已有翻译/审校），则重跑 OCR：
+            # 下面会清掉 TRANSLATING/AWAITING_REVIEW 断点与旧翻译警告，让新字幕重新走翻译。
+            has_downstream_checkpoint = any(
+                stage in task.completed_stages
+                for stage in (TaskStatus.TRANSLATING, TaskStatus.AWAITING_REVIEW)
+            )
+            if (
+                TaskStatus.TRANSCRIBING in task.completed_stages
+                and task.subtitles
+                and not has_downstream_checkpoint
+            ):
                 await self._publish(
                     task_id, EventType.LOG,
                     f"硬字幕已存在，断点跳过硬字幕识别阶段（已有 {len(task.subtitles)} 条字幕）",
@@ -1092,10 +1103,19 @@ class Orchestrator:
             )
             on_progress = self._stage_progress(task_id, TaskStatus.TRANSCRIBING)
             items = await self._extract_hardsub(task_id, task, workdir, on_progress)
+            # 重新跑 OCR 后字幕内容可能变化：清掉下游断点（翻译/审校）与旧翻译警告，
+            # 让流水线继续执行翻译、审校，而不是被旧断点误判为已完成而跳过。
+            remaining_stages = [
+                s.value
+                for s in task.completed_stages
+                if s not in (TaskStatus.TRANSLATING, TaskStatus.AWAITING_REVIEW)
+            ]
             await self.db.update_task(
                 task_id,
                 subtitles=[item.model_dump() for item in items],
                 progress=100.0,
+                completed_stages=remaining_stages,
+                translation_warning="",
             )
             await self._publish_progress(
                 task_id, f"硬字幕识别完成，共 {len(items)} 条",
@@ -1347,6 +1367,7 @@ class Orchestrator:
             duration=duration,
             video_meta=video_meta,
             source_language=task.source_language,
+            allow_bgm=(task.subtitle_source != "ocr"),
         )
 
         await self.db.update_task(
@@ -1367,22 +1388,13 @@ class Orchestrator:
                 f"警告：{len(fallback_ids)}/{len(translated)} 条字幕未获得中文译文，"
                 f"已保留原片原文（ids={fallback_ids[:10]}）"
             )
-            try:
-                await self.db.update_task(task_id, translation_warning=warn_msg)
-            except Exception:  # noqa: BLE001 - 字段缺失时退化为仅广播
-                await self.db.update_task(task_id, translation_warnings=[warn_msg])
+            await self.db.update_task(task_id, translation_warning=warn_msg)
             await self._publish(
                 task_id, EventType.LOG, warn_msg,
                 {"untranslated_ids": warn_ids[:50]},
             )
         else:
-            try:
-                await self.db.update_task(task_id, translation_warning="")
-            except Exception:  # noqa: BLE001
-                try:
-                    await self.db.update_task(task_id, translation_warnings=[])
-                except Exception:  # noqa: BLE001
-                    pass
+            await self.db.update_task(task_id, translation_warning="")
             same = [
                 item.id for item in translated
                 if item.zh.strip() == item.ko.strip() and item.ko.strip()

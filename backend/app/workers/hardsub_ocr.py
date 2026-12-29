@@ -600,7 +600,9 @@ async def recognize_crops_with_bailian(
                     f"上一次输出缺少编号 {missing}。以下是缺失的 {len(missing)} 张裁图，"
                     f"按顺序编号为 {', '.join(str(i) for i in missing)}。\n"
                     "请严格只返回一个 JSON 数组，格式为 [{\"idx\": 编号, \"text\": \"...\"}]，"
-                    "text 原样抄写图中字幕原文（不要翻译），水印/台标/无台词返回空串。"
+                    "每个编号出现一次。text 原样抄写图中字幕原文（不要翻译、不要改写）。"
+                    "只跳过纯台标 / 水印 / 账号 ID；所有台词、解说、彩色描边字、综艺花字都必须保留识别，"
+                    "不得返回空串；确实无台词才返回空串。"
                 )
                 retry_content.append({"type": "text", "text": retry_prompt})
                 retry_payload = {
@@ -624,8 +626,8 @@ async def recognize_crops_with_bailian(
                 except HardsubOcrError:
                     retry_texts = []
                 for pos, idx in enumerate(missing):
-                    if idx < len(batch_texts) and pos < len(retry_texts) and retry_texts[pos]:
-                        batch_texts[idx] = retry_texts[pos]
+                    if idx < len(batch_texts) and idx < len(retry_texts) and retry_texts[idx]:
+                        batch_texts[idx] = retry_texts[idx]
             results.extend(batch_texts)
             if on_progress:
                 on_progress(

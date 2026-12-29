@@ -245,6 +245,7 @@ class SubtitleTranslator:
         duration: float | None = None,
         video_meta: dict[str, Any] | None = None,
         source_language: SourceLanguage = "ko",
+        allow_bgm: bool = True,
     ) -> list[SubtitleItem]:
         """批译全部字幕，返回填充 ``zh`` 的新列表（不修改入参对象）。
 
@@ -254,6 +255,9 @@ class SubtitleTranslator:
 
         ``source_language`` 指定原片语种（``ko`` / ``ja`` / ``auto``），只影响
         提示词中对原片语言的称谓与术语表措辞，翻译目标恒为简体中文。
+
+        ``allow_bgm=False`` 时禁止把任何行标成 BGM / 非台词（用于画面硬字幕 OCR 结果：
+        短句不应首轮被判 [BGM] 后再产生多余的单条重试请求）。
         """
         if not self.api_key:
             raise TranslatorError(
@@ -262,6 +266,7 @@ class SubtitleTranslator:
             )
         if not items:
             return []
+        allow_bgm = bool(allow_bgm)
         language = _normalize_source_language(source_language)
         user_glossary = dict(glossary or {})
         # 先清空，避免上一次调用的残留被当成本次结果。
@@ -346,6 +351,7 @@ class SubtitleTranslator:
                     show_brief=brief,
                     scene_notes=scene_notes,
                     source_language=language,
+                    allow_bgm=allow_bgm,
                 )
                 for item in batch:
                     # 值为 None 表示模型判定该行是残余 BGM 噪音：不再整条剔除，

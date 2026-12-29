@@ -265,24 +265,19 @@ def recognize_image_vision(
         raise HardsubOcrError(f"待识别图片不存在: {path}")
     Vision, Quartz, NSURL, _ = _vision_modules()
     try:
-        url = NSURL.fileURLWithPath_(str(path))
-        source = Quartz.CGImageSourceCreateWithURL(url, None)
-        if source is None:
-            raise HardsubOcrError(f"无法读取图片: {path}")
-        cg_image = Quartz.CGImageSourceCreateImageAtIndex(source, 0, None)
-        if cg_image is None:
-            raise HardsubOcrError(f"无法解码图片: {path}")
-        request = Vision.VNRecognizeTextRequest.alloc().init()
-        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        request.setUsesLanguageCorrection_(True)
-        if languages:
-            request.setRecognitionLanguages_(list(languages))
-        request.setMinimumTextHeight_(float(minimum_text_height))
-        handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_image, None)
-        ok, err = handler.performRequests_error_([request], None)
-        if not ok:
-            raise HardsubOcrError(f"Apple Vision 识别失败: {err}")
-        observations = request.results() or []
+        import objc  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001 - 没装 pyobjc 顶层包时退回无 autorelease pool
+        objc = None  # type: ignore[assignment]
+    try:
+        if objc is not None:
+            with objc.autorelease_pool():
+                observations = _recognize_with_vision(
+                    Vision, Quartz, NSURL, path, languages, minimum_text_height
+                )
+        else:
+            observations = _recognize_with_vision(
+                Vision, Quartz, NSURL, path, languages, minimum_text_height
+            )
     except HardsubOcrError:
         raise
     except Exception as exc:  # noqa: BLE001 - pyobjc 异常统一包装
@@ -306,6 +301,35 @@ def recognize_image_vision(
             {"text": text, "confidence": confidence, "x": x, "y": y, "w": w, "h": h}
         )
     return _cluster_lines(detections)
+
+
+def _recognize_with_vision(
+    Vision: Any,
+    Quartz: Any,
+    NSURL: Any,
+    path: Path,
+    languages: list[str],
+    minimum_text_height: float,
+) -> list[Any]:
+    """单帧 CGImage 解码 + VNRecognizeTextRequest，返回 observations（调用方负责 autorelease pool）。"""
+    url = NSURL.fileURLWithPath_(str(path))
+    source = Quartz.CGImageSourceCreateWithURL(url, None)
+    if source is None:
+        raise HardsubOcrError(f"无法读取图片: {path}")
+    cg_image = Quartz.CGImageSourceCreateImageAtIndex(source, 0, None)
+    if cg_image is None:
+        raise HardsubOcrError(f"无法解码图片: {path}")
+    request = Vision.VNRecognizeTextRequest.alloc().init()
+    request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    request.setUsesLanguageCorrection_(True)
+    if languages:
+        request.setRecognitionLanguages_(list(languages))
+    request.setMinimumTextHeight_(float(minimum_text_height))
+    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_image, None)
+    ok, err = handler.performRequests_error_([request], None)
+    if not ok:
+        raise HardsubOcrError(f"Apple Vision 识别失败: {err}")
+    return request.results() or []
 
 
 # ---------------------------------------------------------------------------
@@ -424,17 +448,45 @@ def _edge_mean_sync(paths: list[Path], width: int = STATIC_DIFF_MAX_WIDTH) -> li
             if data is None:
                 out.append(None)
                 continue
-            raw = np.frombuffer(bytes(data), dtype=np.uint8)
-            if raw.size < ow * oh:
+            count = ow * oh
+            raw = None
+            # CGBitmapContextGetData 在 pyobjc 下返回 objc.varlist（不是 bytes-like），
+            # 需要用 as_buffer(n) / 取内存视图读取；再兼容 memoryview / bytes 与 numpy buffer。
+            try:
+                as_buffer = getattr(data, "as_buffer", None)
+                if callable(as_buffer):
+                    raw = np.frombuffer(as_buffer(count), dtype=np.uint8)
+                elif isinstance(data, (memoryview, bytes, bytearray)):
+                    raw = np.frombuffer(data, dtype=np.uint8, count=count)
+                else:
+                    raw = np.frombuffer(data, dtype=np.uint8, count=count)
+            except Exception as exc:  # noqa: BLE001
+                logging.debug("边缘图读取位图缓冲区失败: %s", exc)
+                try:
+                    raw = np.frombuffer(bytes(data), dtype=np.uint8, count=count)
+                except Exception as exc2:  # noqa: BLE001
+                    logging.debug("边缘图读取位图缓冲区 bytes 兜底失败: %s", exc2)
+                    raw = None
+            if raw is None or raw.size < count:
                 out.append(None)
                 continue
-            img = raw[: ow * oh].reshape(oh, ow).astype(np.float32)
-            gx = np.abs(np.diff(img, axis=1)).mean()
-            gy = np.abs(np.diff(img, axis=0)).mean()
-            out.append(np.array([gx + gy], dtype=np.float32))
-        except Exception:  # noqa: BLE001 - 单张解码失败按需识别
+            img = raw[:count].reshape(oh, ow).astype(np.float32)
+            # 缩略二维边缘强度图（gx + gy），逐像素比较而非压成单一标量，
+            # 这样同背景换句也能被识别为变化帧。
+            gx = np.abs(np.diff(img, axis=1, prepend=img[:, :1]))
+            gy = np.abs(np.diff(img, axis=0, prepend=img[:1, :]))
+            out.append((gx + gy).astype(np.float32))
+        except Exception as exc:  # noqa: BLE001 - 单张解码失败按需识别
+            logging.debug("边缘图计算失败 %s: %s", path, exc)
             out.append(None)
     return out
+
+
+def _edge_diff(cur: np.ndarray, prev: np.ndarray) -> float:
+    """两张缩略二维边缘强度图的逐像素平均绝对差（形状不同 → 视为变化）。"""
+    if getattr(cur, "shape", None) != getattr(prev, "shape", None):
+        return float("inf")
+    return float(np.abs(cur - prev).mean())
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +514,34 @@ def _same_position(a: dict[str, Any], b: dict[str, Any], tol: float = 0.02) -> b
     return all(abs(float(a.get(k, 0.0)) - float(b.get(k, 0.0))) <= tol for k in ("x", "y", "w", "h"))
 
 
+def _is_watermark_line(line: dict[str, Any], boxes: list[dict[str, Any]]) -> bool:
+    norm = _normalize_text(str(line.get("text", "")))
+    if len(norm) <= 1:
+        return False
+    lx = float(line.get("x", 0.0))
+    ly = float(line.get("y", 0.0))
+    lw = float(line.get("w", 0.0))
+    lh = float(line.get("h", 0.0))
+    tol = 0.02
+    for box in boxes:
+        bx = float(box.get("x", 0.0))
+        by = float(box.get("y", 0.0))
+        bw = float(box.get("w", 0.0))
+        bh = float(box.get("h", 0.0))
+        if abs(bx - lx) > tol:
+            continue
+        if abs(by - ly) > tol:
+            continue
+        if abs(bw - lw) > tol:
+            continue
+        if abs(bh - lh) > tol:
+            continue
+        btext = _normalize_text(str(box.get("text", "")))
+        if difflib.SequenceMatcher(None, btext, norm).ratio() >= MERGE_SIMILAR_RATIO:
+            return True
+    return False
+
+
 def _filter_watermarks(
     frame_lines: list[list[dict[str, Any]]],
     total_frames: int,
@@ -474,12 +554,12 @@ def _filter_watermarks(
     """
     if total_frames <= 0:
         return frame_lines, []
-    # 每条 (text, bbox, frames_seen_in: set[int])
     tracks: list[dict[str, Any]] = []
     for f_idx, lines in enumerate(frame_lines):
         for line in lines:
             norm = _normalize_text(line["text"])
-            if not norm:
+            if len(norm) <= 1:
+                # 极短单字符不参与水印追踪（避免把 HUD 数字/单字台词误删）。
                 continue
             matched = False
             for tr in tracks:
@@ -497,7 +577,9 @@ def _filter_watermarks(
                 tracks.append(
                     {"norm": norm, "text": line["text"], "bbox": dict(line), "frames": {f_idx}}
                 )
-    watermark_keys: set[tuple[str, int]] = set()
+    # 只保留覆盖超过阈值的静态框作为水印框；删除时按「文本相似 + 位置一致」双重校验，
+    # 避免把同帧里居中出现的相同短词（正常字幕）一并删掉。
+    watermark_boxes: list[dict[str, Any]] = []
     filtered: list[dict[str, Any]] = []
     for tr in tracks:
         cover = len(tr["frames"]) / float(total_frames)
@@ -510,21 +592,20 @@ def _filter_watermarks(
                     "bbox": {k: tr["bbox"].get(k, 0.0) for k in ("x", "y", "w", "h")},
                 }
             )
-            for f_idx in tr["frames"]:
-                watermark_keys.add((_normalize_text(tr["text"]), f_idx))
+            # 只保留几何位置（x/y/w/h）作为水印框；文本相似度用该框对应的水印文本单独比对，
+            # 且位置判定严格按四元组距离 + 容差，避免同帧同文本不同位置互相误删。
+            watermark_boxes.append(
+                {
+                    "text": tr["text"],
+                    "x": float(tr["bbox"].get("x", 0.0)),
+                    "y": float(tr["bbox"].get("y", 0.0)),
+                    "w": float(tr["bbox"].get("w", 0.0)),
+                    "h": float(tr["bbox"].get("h", 0.0)),
+                }
+            )
     out: list[list[dict[str, Any]]] = []
-    for f_idx, lines in enumerate(frame_lines):
-        kept = []
-        for line in lines:
-            norm = _normalize_text(line["text"])
-            is_wm = False
-            for wm_text, wm_f in watermark_keys:
-                if wm_f == f_idx and difflib.SequenceMatcher(None, wm_text, norm).ratio() >= MERGE_SIMILAR_RATIO:
-                    is_wm = True
-                    break
-            if not is_wm:
-                kept.append(line)
-        out.append(kept)
+    for lines in frame_lines:
+        out.append([line for line in lines if not _is_watermark_line(line, watermark_boxes)])
     return out, filtered
 
 
@@ -636,32 +717,42 @@ def _run_vision_sync(
             "未采集到任何硬字幕采样帧：请确认视频可解码，或切换字幕区域 ROI 预设"
         )
     paths = [p for _, p in samples]
-    # 轻量跳帧：预先计算每帧 ROI 的边缘强度均值（numpy / Quartz 解码）。
+    # 轻量跳帧：预先计算每帧 ROI 的缩略二维边缘强度图（numpy / Quartz 解码）。
     edge = _edge_mean_sync(paths)
     ocr_frames = 0
     skipped = 0
     last_ocr_idx = -10**9
     last_ocr_t = -10**9
     last_result: list[dict[str, Any]] = []
+    reused_flags: list[bool] = []
+    static_escaped = 0
     frame_lines: list[list[dict[str, Any]]] = []
     frame_conf: list[float] = []
     for idx, (t, path) in enumerate(samples):
         cur_edge = edge[idx]
         reuse = False
-        if (
-            cur_edge is not None
-            and last_ocr_idx >= 0
-            and idx - last_ocr_idx > 0
-            and (t - last_ocr_t) < force_interval
-        ):
+        if cur_edge is not None and last_ocr_idx >= 0 and idx - last_ocr_idx > 0:
             prev_edge = edge[last_ocr_idx]
-            if prev_edge is not None and float(np.abs(cur_edge - prev_edge).mean()) < static_diff:
+            # 逐像素比较两张缩略边缘图：同背景换句时文字位置不同 → 边缘图差异大 → 不跳帧。
+            static_frame = (
+                prev_edge is not None
+                and getattr(cur_edge, "shape", None) == getattr(prev_edge, "shape", None)
+                and _edge_diff(cur_edge, prev_edge) < static_diff
+            )
+            if (t - last_ocr_t) < force_interval:
+                reuse = static_frame
+            elif static_frame:
+                # 保底扫描到点但画面 ROI 与上次真实 OCR 帧几乎相同（字幕未变）：继续复用，
+                # 避免静态台标被强制重复识别成多条重复字幕。
                 reuse = True
+                static_escaped += 1
         if reuse:
             skipped += 1
+            reused_flags.append(True)
             frame_lines.append([dict(d) for d in last_result])
             frame_conf.append(frame_conf[-1] if frame_conf else 0.0)
         else:
+            reused_flags.append(False)
             try:
                 lines = recognize_image_vision(path, languages, min_confidence)
             except HardsubOcrError:
@@ -674,6 +765,22 @@ def _run_vision_sync(
             frame_conf.append(max((float(d["confidence"]) for d in lines), default=0.0))
         if on_progress and ((idx + 1) % max(1, progress_step) == 0):
             on_progress(min(99.0, 100.0 * (idx + 1) / len(samples)))
+    # 收尾兜底：头部被复用的帧可能仍挂着上一镜头；尾部只有「从未有过真实 OCR 变化」
+    # （static_escaped == 0 且尾部紧跟最后一个真实 OCR 帧）时补测，避免整段沿用上一句。
+    # 画面确实静止且已按保底扫描顺延过的情况不复测，防止把静态台标拆成多条重复字幕。
+    extra_indices: list[int] = []
+    if reused_flags:
+        if reused_flags[0]:
+            extra_indices.append(0)
+        tail_idx = len(samples) - 1
+        if reused_flags[-1] and tail_idx not in extra_indices and static_escaped == 0:
+            extra_indices.append(tail_idx)
+    for extra_idx in extra_indices:
+        lines = recognize_image_vision(samples[extra_idx][1], languages, min_confidence)
+        ocr_frames += 1
+        skipped = max(0, skipped - 1)
+        frame_lines[extra_idx] = lines
+        frame_conf[extra_idx] = max((float(d["confidence"]) for d in lines), default=0.0)
     report["ocr_frames"] = ocr_frames
     report["skipped_frames"] = skipped
 
@@ -787,4 +894,3 @@ async def extract_hardsub_vision(
             shutil.rmtree(tmp_dir, ignore_errors=True)
         else:
             logger.info("KCLIP_HARDSUB_DEBUG=1，保留临时目录: %s", tmp_dir)
-
