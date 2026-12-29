@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _utcnow() -> datetime:
@@ -78,6 +78,15 @@ SourceLanguage = Literal["ko", "ja", "en", "auto"]
 #   narration —— AI 解说混剪模式。AI 规划「旁白概括段 / 原声高光段」交替的分镜脚本，
 #                旁白段用百炼 qwen3-tts-flash 配音、原声压底 15%，并保留原片中文字幕。
 CreationMode = Literal["subtitle", "narration"]
+
+# 字幕来源：
+#   asr      —— 默认，提取 16kHz 音频走语音转写；
+#   platform —— 平台原文轨（下载阶段由字幕轨落库，跳过提音与转写）；
+#   ocr      —— 画面硬字幕识字（剪裁后抽帧裁 ROI 交给视觉模型抄写原文，跳过提音与转写）。
+SubtitleSource = Literal["asr", "platform", "ocr"]
+
+# 硬字幕所在画面区域（按画面高度比例裁切）：底部 / 偏中下 / 顶部。
+HardsubRoiPreset = Literal["bottom", "lower_mid", "top"]
 
 
 class SubtitleItem(BaseModel):
@@ -222,6 +231,34 @@ class RemixRecipe(BaseModel):
     frame: FrameConfig = Field(default_factory=FrameConfig)
     effects: EffectsConfig = Field(default_factory=EffectsConfig)
     subtitle_style: SubtitleStyleConfig = Field(default_factory=SubtitleStyleConfig)
+
+
+class RecipePresetCreate(BaseModel):
+    """新建二创配方方案请求体（POST /api/recipe-presets）。"""
+
+    name: str = Field(..., min_length=1, max_length=40, description="方案名称（trim 后 1~40 字）")
+    recipe: RemixRecipe
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+
+class RecipePresetUpdate(RecipePresetCreate):
+    """更新二创配方方案请求体（PUT /api/recipe-presets/{id}）。"""
+
+    pass
+
+
+class RecipePresetResponse(BaseModel):
+    """已保存的二创配方方案。"""
+
+    id: str
+    name: str
+    recipe: RemixRecipe
+    created_at: datetime
+    updated_at: datetime
 
 
 class PublishMeta(BaseModel):
@@ -375,6 +412,23 @@ class TaskCreate(BaseModel):
     tts_voice: str = Field(
         default="Vivian", description="百炼 qwen3-tts-flash 解说音色"
     )
+    subtitle_source: SubtitleSource = Field(
+        default="asr", description="字幕来源：asr 语音转写 / platform 平台原文轨 / ocr 画面硬字幕识字"
+    )
+    hardsub_roi: HardsubRoiPreset = Field(
+        default="bottom", description="硬字幕 OCR 裁切区域：bottom / lower_mid / top"
+    )
+    recipe_preset_id: str | None = Field(
+        default=None, description="可选：创建任务时套用的配方方案 id"
+    )
+
+    @model_validator(mode="after")
+    def _normalize_subtitle_source(self) -> "TaskCreate":
+        """向后兼容旧字段 use_platform_subtitles。"""
+        if "subtitle_source" not in self.model_fields_set and self.use_platform_subtitles:
+            self.subtitle_source = "platform"
+        self.use_platform_subtitles = self.subtitle_source == "platform"
+        return self
 
 class TaskResponse(BaseModel):
     """任务的完整对外状态。
@@ -404,6 +458,12 @@ class TaskResponse(BaseModel):
     )
     tts_voice: str = Field(
         default="Vivian", description="百炼 qwen3-tts-flash 解说音色"
+    )
+    subtitle_source: SubtitleSource = Field(
+        default="asr", description="字幕来源：asr / platform / ocr"
+    )
+    hardsub_roi: HardsubRoiPreset = Field(
+        default="bottom", description="硬字幕 OCR 裁切区域：bottom / lower_mid / top"
     )
 
     workdir: str | None = None

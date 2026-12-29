@@ -165,6 +165,38 @@ pnpm dev
   not available`；v3.9 起改为**构造期注入 callable 选流器**（`_ShortEdgeFormatSelector`），
   按**短边 ≤ 1080** 选流，事后重算 spec 救不回来这件事不再发生。
 
+- **画面硬字幕提取翻译模式（`subtitle_source="ocr"`）**：
+  原片没有平台字幕轨、台词已压在画面上的视频，新建任务「字幕来源」选「画面硬字幕识字」，
+  并用「字幕位置（`hardsub_roi`）」指明硬字幕所在区域：`bottom`（底部 72%~98%，默认）、
+  `lower_mid`（偏中下 55%~85%）、`top`（顶部 4%~28%）。`AUDIO_PROCESSING` 只做剪裁与
+  代理片重建（跳过 16kHz 音频提取与 Demucs，`demucs_enabled` 被强制置 `false`）；
+  `TRANSCRIBING` 不跑 ASR，而是调用 `backend/app/workers/hardsub_ocr.py`：
+  ① `ffmpeg rawvideo` 灰度流只解码 ROI 条带（宽 320px），numpy 求相邻帧平均绝对差，
+  合并稳定区间得到候选时间段（过滤 <0.3s 闪帧）；② 每个候选段取中间时刻裁一张 ROI 条图
+  （单条宽封顶 960px），按每批最多 6 张发给百炼视觉模型（`KCLIP_LLM_VISION_MODEL`，
+  留空沿用 `KCLIP_LLM_MODEL`），在提示词里按顺序标编号并要求严格返回
+  `[{"idx":0,"text":"..."}]`，原文字种原样抄写、不翻译，水印/台标/无台词返回空串；
+  ③ 丢弃空文本，合并相邻且 `difflib.SequenceMatcher` 相似度 ≥0.85、间隔 ≤0.8s 的重复文本，
+  落库为 `SubtitleItem(ko=原文, zh="")`。临时裁图目录在 `finally` 中彻底清理。
+  识别为空会直接失败并提示切换 ROI 或改用语音转写。OCR 在剪裁**之后**执行、天然对齐
+  剪裁后的时间轴，因此**不做** `remap_subtitles_after_trim`；随后 `TRANSLATING` /
+  `AWAITING_REVIEW` / `RENDERING` 完全复用现有链路（精翻补 `zh`、人工校对、烧录中文字幕），
+  **成片保留原硬字幕，不做任何遮挡处理**。推荐开启 `recipe.subtitle_style` 的底部留白
+  或把中文字幕放在顶部/上方，避免与底部原硬字幕重叠。
+- **二创配方方案（Recipe Presets）**：
+  二创配方（画幅/顶部标题/背景装饰/特效/字幕样式）可存为多个具名方案，接口为
+  `GET/POST /api/recipe-presets` 与 `PUT/DELETE /api/recipe-presets/{id}`（`name` 去空白后
+  1~40 字，空名 422；不存在 404）。`RemixStudio` 顶部「配方方案」栏可下拉选方案并「套用」
+  （先经 `normalizeRecipe` 归一化；当前 `recipe.frame.top_title_text` 非空时保留当前标题
+  不被覆盖）、「另存为方案」、选中方案的「覆盖更新」与「删除」（全部行内交互 +
+  行内二次确认）。新建任务对话框在有已保存方案时可「套用配方方案」（`recipe_preset_id`），
+  服务端在创建任务时用该方案的 `recipe` 直接固化为任务初始配方，预设不存在返回 404；
+  删除预设不影响已创建任务。旧任务与旧调用零影响：只传 `use_platform_subtitles=true`
+  且未显式指定 `subtitle_source` 时归一化为 `platform`，`subtitle_source=="platform"`
+  同步 `use_platform_subtitles=true`、其余置 `false`；旧库自动补列
+  `subtitle_source`（按旧 `use_platform_subtitles` 回填 `platform`/`asr`）与
+  `hardsub_roi`（默认 `bottom`）。
+
 ### 清理：清缓存 vs 删任务
 
 两个动作都不可静默，必须在界面上明确点出来：
@@ -357,6 +389,7 @@ backend/app/
     downloader.py    yt-dlp 采集 + 代理视频 + 精准剪裁 + 富元数据
     asr.py           音频抽取 / demucs 分离 / mlx_whisper 隔离转写
     translator.py    百炼看图精翻（Pass 1 摘要 + Pass 2 双向滑窗批译）
+    hardsub_ocr.py   画面硬字幕提取（ROI 灰度帧差切段 + 裁图 + 百炼视觉模型识字）
     ass_builder.py   ASS 字幕生成（自动折行 + 色块/描边双模式）
     renderer.py      ffmpeg 1080p 合成
 frontend/src/
@@ -409,6 +442,8 @@ cd frontend && pnpm run build
 # 后端冒烟（全部走临时目录，不污染 data/）
 cd backend
 .venv/bin/python smoke_m5.py        # 五端点 + capabilities + 发布文案路由 + v3.3 旧库自动补列
+.venv/bin/python smoke_recipe_presets.py # 配方方案：CRUD/404/空名 422/倒序/重读一致/任务套用预设/旧任务零影响/旧库回填（离线）
+.venv/bin/python smoke_hardsub_ocr.py  # 硬字幕 OCR：ROI 帧差切段/裁图封顶/Mock VL 分批/空串过滤/相似合并/临时目录清理/API 与编排契约（真 FFmpeg + 离线 Mock）
 .venv/bin/python smoke_platform_subs.py # 平台原文轨：选原文轨/解析/仅存原文/剪裁重映射/下载器只抓原文轨/流水线跳过转写并进大模型精翻/API 契约（离线）
 .venv/bin/python smoke_pipeline.py  # 八阶段状态机 + 成片渲染 + 剪裁闭环 + 日语场景
 .venv/bin/python smoke_translator.py # 百炼看图精翻 + 发布文案离线自检（Mock 端点，不发网络请求）
@@ -454,6 +489,11 @@ cd backend
   不再要求 `zh-Hans` 自动翻译轨；找不到原文轨时命中「平台字幕轨缺失」并失败，
   此时请取消勾选改用转写+精译，或确认原片语种设置是否正确。平台原文轨的条目切分
   以平台轨自身时间轴为准，中文一律由百炼大模型精翻补齐，不再做原文-中文轨对齐。
+- **画面硬字幕 OCR 模式**：依赖画面中可见的硬字幕与百炼视觉模型，原片无硬字幕、字幕被裁剪
+  出画面或 ROI 预设没覆盖到字幕时，识别结果会为空并直接失败（不会回退到 ASR），此时请换
+  `hardsub_roi`（`bottom` / `lower_mid` / `top`）或改用语音转写。OCR 只抄写原文不翻译，
+  原文语种由后续百炼大模型精翻补齐中文；成片保留原硬字幕不做遮挡，中文字幕的摆放位置需
+  通过配方自行避让；OCR 在剪裁之后执行，时间轴天然对齐剪裁后的视频。
 - **TikTok 原文轨依赖页面数据块**：TikTok 页面若返回风控空壳页（拿不到
   `__UNIVERSAL_DATA_FOR_REHYDRATION__`）或该视频本身没有字幕轨，会明确失败并提示，
   不静默回退到转写。此时可取消勾选改用转写 + 精译。字幕轨 URL 带时效签名，

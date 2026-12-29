@@ -9,9 +9,12 @@ import { LoaderCircle, Plus, Trash2, Volume2, VolumeX, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
   CreationMode,
+  HardsubRoiPreset,
   LoginSourceInfo,
   OutputPreset,
+  RecipePreset,
   SourceLanguage,
+  SubtitleSource,
   TaskCreate,
   TTSVoiceOption,
 } from "../types/api";
@@ -54,9 +57,12 @@ const emptyForm = (demucsDefault = false) => ({
   sourceLanguage: "ko" as SourceLanguage,
   // 制作模式：字幕精翻（默认）/ AI 解说混剪。
   creationMode: "subtitle" as CreationMode,
-  // 平台原文轨：直接拉 YouTube 原文字幕，跳过转写，交由百炼大模型精翻。
-  // 默认关闭，保持旧行为；subtitle 与 narration 两种制作模式均可用。
-  usePlatformSubtitles: false,
+  // 字幕来源：asr 语音转写（默认）/ platform 平台原文轨 / ocr 画面硬字幕识字。
+  subtitleSource: "asr" as SubtitleSource,
+  // 画面硬字幕 OCR 的字幕区域预设（仅 subtitleSource=ocr 时生效）。
+  hardsubRoi: "bottom" as HardsubRoiPreset,
+  // 套用的配方方案 id；空串 = 不使用方案（默认配方，保持旧行为）。
+  recipePresetId: "",
   // 解说音色：百炼 qwen3-tts-flash 预置音色。
   ttsVoice: "Vivian",
   autoPipeline: false,
@@ -81,6 +87,8 @@ export function NewTaskDialog({
   const [previewState, setPreviewState] = useState<"loading" | "playing" | null>(null);
   /** 本机可用的浏览器登录态（登录态来源预设下拉的候选）。 */
   const [loginSources, setLoginSources] = useState<LoginSourceInfo[]>([]);
+  /** 已保存的二创配方方案（有值时展示「套用配方方案」下拉）。 */
+  const [recipePresets, setRecipePresets] = useState<RecipePreset[]>([]);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
 
@@ -112,6 +120,24 @@ export function NewTaskDialog({
     };
   }, [open]);
 
+  // 打开时拉取已保存的配方方案，供「套用配方方案」下拉直接选用。
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    api
+      .listRecipePresets()
+      .then((list) => {
+        if (!cancelled) setRecipePresets(list);
+      })
+      .catch(() => {
+        // 方案拉取失败不阻断建任务：保持默认配方行为。
+        if (!cancelled) setRecipePresets([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
   // 卸载时释放试听音频的 objectURL，避免内存泄漏。
   useEffect(() => {
     return () => {
@@ -133,7 +159,8 @@ export function NewTaskDialog({
 
   const patch = (next: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...next }));
 
-  const platformSubActive = form.usePlatformSubtitles;
+  /** platform / ocr 都不跑语音转写，因此不提取音频、人声分离无意义。 */
+  const skipAudioActive = form.subtitleSource !== "asr";
 
   const addGlossaryRow = () =>
     setForm((prev) => ({
@@ -220,13 +247,16 @@ export function NewTaskDialog({
         output_preset: form.outputPreset,
         source_language: form.sourceLanguage,
         creation_mode: form.creationMode,
-        // subtitle 与 narration 两种制作模式均支持平台原文轨。
-        use_platform_subtitles: form.usePlatformSubtitles,
+        // 兼容旧字段：仅 platform 模式为 true，其余为 false；后端会按 subtitle_source 归一化。
+        use_platform_subtitles: form.subtitleSource === "platform",
+        subtitle_source: form.subtitleSource,
+        hardsub_roi: form.hardsubRoi,
+        ...(form.recipePresetId ? { recipe_preset_id: form.recipePresetId } : {}),
         tts_voice: form.ttsVoice,
         auto_pipeline: form.autoPipeline,
         // capabilities 未取回时省略该字段，交由服务端默认值决定。
-        // 平台原文模式不跑语音转写，勾选时显式传 false，人声分离不会生效。
-        demucs_enabled: form.usePlatformSubtitles
+        // platform / ocr 模式不跑语音转写，显式传 false，人声分离不会生效。
+        demucs_enabled: skipAudioActive
           ? false
           : demucsDefault === null
             ? undefined
@@ -286,6 +316,31 @@ export function NewTaskDialog({
               spellCheck={false}
             />
           </div>
+
+          {recipePresets.length > 0 ? (
+            <div>
+              <label className="studio-label" htmlFor="recipe-preset-id">
+                套用配方方案（可选）
+              </label>
+              <select
+                id="recipe-preset-id"
+                aria-label="套用配方方案"
+                value={form.recipePresetId}
+                onChange={(event) => patch({ recipePresetId: event.target.value })}
+                className="studio-input text-xs"
+              >
+                <option value="">不使用配方方案（默认配方）</option>
+                {recipePresets.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-[10px] leading-relaxed text-zinc-600">
+                创建任务时以该方案初始化二创配方（画幅 / 背景装饰 / 特效 / 字幕样式）；不选则保持默认配方。
+              </p>
+            </div>
+          ) : null}
 
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-4">
@@ -374,25 +429,69 @@ export function NewTaskDialog({
                 </p>
               </div>
 
-              <label
-                className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900/70 px-3 py-2"
-                title="直接拉取 YouTube 原文轨（人工原文字幕优先，不要求中文轨），跳过音频提取与语音转写，随后交由百炼大模型精翻。"
-              >
-                <span className="text-xs text-zinc-300">
-                  平台原文轨
-                  <span className="ml-1.5 text-[10px] text-zinc-500">
-                    use_platform_subtitles（直接拉 YouTube 原文字幕，跳过转写，交由百炼大模型精翻）
-                  </span>
-                </span>
-                <input
-                  type="checkbox"
-                  checked={form.usePlatformSubtitles}
-                  onChange={(event) =>
-                    patch({ usePlatformSubtitles: event.target.checked })
-                  }
-                  className="h-4 w-4 accent-[#ffd400]"
-                />
-              </label>
+              <div>
+                <span className="studio-label">字幕来源（subtitle_source）</span>
+                <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="字幕来源">
+                  {(
+                    [
+                      { value: "asr", label: "语音转写" },
+                      { value: "platform", label: "平台原文轨" },
+                      { value: "ocr", label: "画面硬字幕识字" },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={form.subtitleSource === option.value}
+                      onClick={() => patch({ subtitleSource: option.value })}
+                      className={`rounded-lg border px-2 py-2 text-xs font-medium transition ${
+                        form.subtitleSource === option.value
+                          ? "border-brand-400/70 bg-brand-300/15 text-brand-200"
+                          : "border-zinc-700 bg-zinc-900/70 text-zinc-400 hover:border-zinc-600"
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                  {form.subtitleSource === "ocr"
+                    ? "画面硬字幕识字：按所选位置裁取画面识别原文（原样抄写不翻译），跳过提音与语音转写，随后交由百炼大模型精翻。成片保留原字幕不遮挡。"
+                    : form.subtitleSource === "platform"
+                      ? "平台原文轨：直接拉取 YouTube 原文轨（人工原文字幕优先，不要求中文轨），跳过提音与语音转写，交由百炼大模型精翻。"
+                      : "语音转写：提取 16kHz 音频做语音识别（ASR），再交由百炼大模型精翻。"}
+                </p>
+
+                {form.subtitleSource === "ocr" ? (
+                  <div className="mt-2">
+                    <label className="studio-label" htmlFor="hardsub-roi">
+                      字幕位置（hardsub_roi）
+                    </label>
+                    <select
+                      id="hardsub-roi"
+                      aria-label="硬字幕位置"
+                      value={form.hardsubRoi}
+                      onChange={(event) =>
+                        patch({ hardsubRoi: event.target.value as HardsubRoiPreset })
+                      }
+                      className="studio-input text-xs"
+                    >
+                      <option value="bottom">底部（72%~98%）</option>
+                      <option value="lower_mid">偏中下（55%~85%）</option>
+                      <option value="top">顶部（4%~28%）</option>
+                    </select>
+                    <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                      成片保留原字幕不遮挡；请选择画面中硬字幕所在的区域（默认底部 72%~98%）。
+                    </p>
+                  </div>
+                ) : null}
+                {form.subtitleSource === "platform" ? (
+                  <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                    旧字段 use_platform_subtitles 等价于此项；subtitle 与 narration 两种制作模式均可用。
+                  </p>
+                ) : null}
+              </div>
 
               {form.creationMode === "narration" ? (
                 <div>
@@ -455,7 +554,7 @@ export function NewTaskDialog({
               </label>
               <label
                 className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
-                  platformSubActive
+                  skipAudioActive
                     ? "cursor-not-allowed border-zinc-800 bg-zinc-900/30 opacity-60"
                     : "cursor-pointer border-zinc-700 bg-zinc-900/70"
                 }`}
@@ -466,15 +565,17 @@ export function NewTaskDialog({
                 </span>
                 <input
                   type="checkbox"
-                  checked={form.demucsEnabled && !platformSubActive}
-                  disabled={platformSubActive}
+                  checked={form.demucsEnabled && !skipAudioActive}
+                  disabled={skipAudioActive}
                   onChange={(event) => patch({ demucsEnabled: event.target.checked })}
                   className="h-4 w-4 accent-[#ffd400]"
                 />
               </label>
-              {platformSubActive ? (
+              {skipAudioActive ? (
                 <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
-                  平台原文模式不跑语音转写，人声分离不会生效。
+                  {form.subtitleSource === "ocr"
+                    ? "画面硬字幕模式不跑语音转写，人声分离不会生效；成片保留原字幕不遮挡。"
+                    : "平台原文模式不跑语音转写，人声分离不会生效。"}
                 </p>
               ) : null}
               <label

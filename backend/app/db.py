@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from .schemas import (
     EventType,
     NarrationSegment,
     PublishMeta,
+    RecipePresetResponse,
     RemixRecipe,
     SubtitleItem,
     TaskResponse,
@@ -44,6 +46,12 @@ _BOOL_FIELDS = (
 _CREATION_MODES = ("subtitle", "narration")
 _DEFAULT_CREATION_MODE = "subtitle"
 _DEFAULT_TTS_VOICE = "Vivian"
+# 字幕来源白名单：asr（默认）/ platform（平台原文轨）/ ocr（画面硬字幕识字）。
+_SUBTITLE_SOURCES = ("asr", "platform", "ocr")
+_DEFAULT_SUBTITLE_SOURCE = "asr"
+# 硬字幕 ROI 预设白名单。
+_HARDSUB_ROIS = ("bottom", "lower_mid", "top")
+_DEFAULT_HARDSUB_ROI = "bottom"
 
 # 进程重启时需要被判定为“僵尸态”的运行中阶段（终态/排队/待审不在此列）。
 _INTERRUPTED_STATUSES: tuple[TaskStatus, ...] = (
@@ -152,6 +160,14 @@ class Database:
 
             CREATE INDEX IF NOT EXISTS idx_task_events_task_seq
                 ON task_events(task_id, seq);
+
+            CREATE TABLE IF NOT EXISTS recipe_presets (
+                id         TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                recipe     TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         self._migrate_columns()
@@ -204,10 +220,27 @@ class Database:
             # 封面专用标题：用户在成片导出面板里手输的封面文字，与成片顶部标题
             # 各存各的，改封面不会回头改已渲染成片的配方。
             "cover_title": "ALTER TABLE tasks ADD COLUMN cover_title TEXT",
+            # 字幕来源：旧库补列后为 NULL，下面按 use_platform_subtitles 回填。
+            "subtitle_source": "ALTER TABLE tasks ADD COLUMN subtitle_source TEXT",
+            # 硬字幕 ROI 预设：旧库补列后统一取默认 'bottom'。
+            "hardsub_roi":
+                "ALTER TABLE tasks ADD COLUMN hardsub_roi TEXT NOT NULL DEFAULT 'bottom'",
         }
         for column, ddl in additions.items():
             if column not in existing:
                 self._conn.execute(ddl)
+
+        # 旧库 subtitle_source 回填（幂等）：原平台字幕模式 → 'platform'，其余 → 'asr'。
+        self._conn.execute(
+            """
+            UPDATE tasks
+            SET subtitle_source = CASE
+                WHEN use_platform_subtitles = 1 THEN 'platform'
+                ELSE 'asr'
+            END
+            WHERE subtitle_source IS NULL
+            """
+        )
 
         # 事件游标自愈（幂等）：tasks.last_event_seq 必须与 task_events 的最大 seq 一致。
         # 旧库补列后该列默认 0，若不回填就会出现「GET /api/tasks/{id} 报 0、
@@ -247,10 +280,26 @@ class Database:
         creation_mode: str = "subtitle",
         tts_voice: str = "Vivian",
         use_platform_subtitles: bool = False,
+        recipe: RemixRecipe | None = None,
+        subtitle_source: str | None = None,
+        hardsub_roi: str = "bottom",
     ) -> TaskResponse:
         now = datetime.now(timezone.utc).isoformat()
         # 创建即固化一份带全部安全默认值的强类型配方，后续模块只读/改这份结构。
-        recipe = RemixRecipe(output_preset=output_preset)
+        # 传入 recipe（如由配方方案初始化）时直接固化，忽略 output_preset。
+        if recipe is None:
+            recipe = RemixRecipe(output_preset=output_preset)
+        elif isinstance(recipe, dict):
+            recipe = RemixRecipe(**recipe)
+        # 字幕来源归一化：显式传入优先；未传时由旧字段 use_platform_subtitles 推导。
+        if subtitle_source is None:
+            subtitle_source = "platform" if use_platform_subtitles else _DEFAULT_SUBTITLE_SOURCE
+        if subtitle_source not in _SUBTITLE_SOURCES:
+            subtitle_source = _DEFAULT_SUBTITLE_SOURCE
+        # 同步旧字段：仅 platform 为 True，其余为 False。
+        use_platform_subtitles = subtitle_source == "platform"
+        if hardsub_roi not in _HARDSUB_ROIS:
+            hardsub_roi = _DEFAULT_HARDSUB_ROI
         glossary = glossary or {}
         # 语种白名单：只接受 ko / ja / en / auto，其余一律回落到 ko。
         source_language = (
@@ -272,12 +321,12 @@ class Database:
                     completed_stages, auto_pipeline, demucs_enabled, pause_for_trim, glossary,
                     source_language, creation_mode, tts_voice, workdir, media_info, subtitles,
                     recipe, narration_segments, error, created_at, updated_at,
-                    use_platform_subtitles
+                    use_platform_subtitles, subtitle_source, hardsub_roi
                 ) VALUES (
                     ?, ?, ?, NULL, ?, 0, NULL,
                     '[]', ?, ?, ?, ?,
                     ?, ?, ?, ?, '{}', '[]',
-                    ?, '[]', NULL, ?, ?, ?
+                    ?, '[]', NULL, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -297,6 +346,8 @@ class Database:
                     now,
                     now,
                     int(bool(use_platform_subtitles)),
+                    subtitle_source,
+                    hardsub_roi,
                 ),
             )
             self._conn.commit()
@@ -306,6 +357,112 @@ class Database:
         task = await self.get_task(task_id)
         assert task is not None  # 刚插入，必然存在
         return task
+
+    # ---- 配方方案 CRUD --------------------------------------------------
+
+    @staticmethod
+    def _row_to_preset(row: sqlite3.Row) -> RecipePresetResponse:
+        return RecipePresetResponse(
+            id=row["id"],
+            name=row["name"],
+            recipe=RemixRecipe(**json.loads(row["recipe"])),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    async def list_recipe_presets(self) -> list[RecipePresetResponse]:
+        """列出全部配方方案，按 updated_at 倒序。"""
+        def _select() -> list[sqlite3.Row]:
+            assert self._conn is not None
+            cur = self._conn.execute(
+                "SELECT * FROM recipe_presets ORDER BY updated_at DESC, rowid DESC"
+            )
+            return cur.fetchall()
+
+        async with self._lock:
+            rows = await asyncio.to_thread(_select)
+        return [self._row_to_preset(r) for r in rows]
+
+    async def get_recipe_preset(self, preset_id: str) -> RecipePresetResponse | None:
+        def _select() -> sqlite3.Row | None:
+            assert self._conn is not None
+            cur = self._conn.execute(
+                "SELECT * FROM recipe_presets WHERE id = ?", (preset_id,)
+            )
+            return cur.fetchone()
+
+        async with self._lock:
+            row = await asyncio.to_thread(_select)
+        return self._row_to_preset(row) if row is not None else None
+
+    async def create_recipe_preset(
+        self, name: str, recipe: RemixRecipe | dict
+    ) -> RecipePresetResponse:
+        """新建配方方案（名称 trim 后须为 1~40 字，recipe 为强类型 RemixRecipe）。"""
+        clean_name = (name or "").strip()
+        if not 1 <= len(clean_name) <= 40:
+            raise ValueError("方案名称 trim 后须为 1~40 字")
+        recipe_obj = recipe if isinstance(recipe, RemixRecipe) else RemixRecipe(**recipe)
+        preset_id = uuid.uuid4().hex[:12]
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _insert() -> None:
+            assert self._conn is not None
+            self._conn.execute(
+                """
+                INSERT INTO recipe_presets (id, name, recipe, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (preset_id, clean_name, recipe_obj.model_dump_json(), now, now),
+            )
+            self._conn.commit()
+
+        async with self._lock:
+            await asyncio.to_thread(_insert)
+        preset = await self.get_recipe_preset(preset_id)
+        assert preset is not None
+        return preset
+
+    async def update_recipe_preset(
+        self, preset_id: str, name: str, recipe: RemixRecipe | dict
+    ) -> RecipePresetResponse | None:
+        """更新配方方案；不存在返回 None。"""
+        clean_name = (name or "").strip()
+        if not 1 <= len(clean_name) <= 40:
+            raise ValueError("方案名称 trim 后须为 1~40 字")
+        recipe_obj = recipe if isinstance(recipe, RemixRecipe) else RemixRecipe(**recipe)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _update() -> int:
+            assert self._conn is not None
+            cur = self._conn.execute(
+                """
+                UPDATE recipe_presets
+                   SET name = ?, recipe = ?, updated_at = ?
+                 WHERE id = ?
+                """,
+                (clean_name, recipe_obj.model_dump_json(), now, preset_id),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+        async with self._lock:
+            changed = await asyncio.to_thread(_update)
+        if changed <= 0:
+            return None
+        return await self.get_recipe_preset(preset_id)
+
+    async def delete_recipe_preset(self, preset_id: str) -> bool:
+        def _delete() -> bool:
+            assert self._conn is not None
+            cur = self._conn.execute(
+                "DELETE FROM recipe_presets WHERE id = ?", (preset_id,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+        async with self._lock:
+            return await asyncio.to_thread(_delete)
 
     async def get_task(self, task_id: str) -> TaskResponse | None:
         def _select() -> sqlite3.Row | None:
@@ -597,6 +754,22 @@ class Database:
                 bool(row["use_platform_subtitles"])
                 if "use_platform_subtitles" in row.keys()
                 else False
+            ),
+            subtitle_source=(
+                row["subtitle_source"]
+                if "subtitle_source" in row.keys()
+                and row["subtitle_source"] in _SUBTITLE_SOURCES
+                else (
+                    "platform"
+                    if ("use_platform_subtitles" in row.keys() and row["use_platform_subtitles"])
+                    else _DEFAULT_SUBTITLE_SOURCE
+                )
+            ),
+            hardsub_roi=(
+                row["hardsub_roi"]
+                if "hardsub_roi" in row.keys()
+                and row["hardsub_roi"] in _HARDSUB_ROIS
+                else _DEFAULT_HARDSUB_ROI
             ),
             glossary=json.loads(row["glossary"] or "{}"),
             # 旧库可能尚未迁移该列（迁移在 connect 时补齐，这里再兜一层）。

@@ -52,6 +52,9 @@ from .schemas import (
     LoginSourceInfo,
     NarrationPlanUpdate,
     PublishMeta,
+    RecipePresetCreate,
+    RecipePresetResponse,
+    RecipePresetUpdate,
     RemixRecipe,
     SubtitlesUpdate,
     TaskCreate,
@@ -133,6 +136,16 @@ def _not_found(task_id: str) -> HTTPException:
 
 @app.post("/api/tasks", response_model=TaskResponse, status_code=201)
 async def create_task(body: TaskCreate) -> TaskResponse:
+    # 可选：创建任务时套用已保存的配方方案作为初始配方。
+    preset_recipe: RemixRecipe | None = None
+    if body.recipe_preset_id:
+        preset = await _db.get_recipe_preset(body.recipe_preset_id)
+        if preset is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"配方方案不存在: {body.recipe_preset_id}",
+            )
+        preset_recipe = preset.recipe
     task = await _orchestrator.create_task(
         source_url=body.source_url,
         cookies_path=body.cookies_path,
@@ -146,6 +159,9 @@ async def create_task(body: TaskCreate) -> TaskResponse:
         creation_mode=body.creation_mode,
         use_platform_subtitles=body.use_platform_subtitles,
         tts_voice=body.tts_voice,
+        recipe=preset_recipe,
+        subtitle_source=body.subtitle_source,
+        hardsub_roi=body.hardsub_roi,
     )
     # 后台跑流水线，请求立即返回，进度经 SSE 推送。
     _orchestrator.spawn_pipeline(task.id)
@@ -155,6 +171,39 @@ async def create_task(body: TaskCreate) -> TaskResponse:
 @app.get("/api/tasks", response_model=list[TaskResponse])
 async def list_tasks() -> list[TaskResponse]:
     return await _db.list_tasks()
+
+
+# ---- 二创配方方案（Recipe Presets） ------------------------------------
+
+@app.get("/api/recipe-presets", response_model=list[RecipePresetResponse])
+async def list_recipe_presets() -> list[RecipePresetResponse]:
+    """列出全部配方方案（按 updated_at 倒序）。"""
+    return await _db.list_recipe_presets()
+
+
+@app.post("/api/recipe-presets", response_model=RecipePresetResponse, status_code=201)
+async def create_recipe_preset(body: RecipePresetCreate) -> RecipePresetResponse:
+    return await _db.create_recipe_preset(name=body.name, recipe=body.recipe)
+
+
+@app.put("/api/recipe-presets/{preset_id}", response_model=RecipePresetResponse)
+async def update_recipe_preset(
+    preset_id: str, body: RecipePresetUpdate
+) -> RecipePresetResponse:
+    preset = await _db.update_recipe_preset(
+        preset_id, name=body.name, recipe=body.recipe
+    )
+    if preset is None:
+        raise HTTPException(status_code=404, detail=f"配方方案不存在: {preset_id}")
+    return preset
+
+
+@app.delete("/api/recipe-presets/{preset_id}")
+async def delete_recipe_preset(preset_id: str) -> dict:
+    deleted = await _db.delete_recipe_preset(preset_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"配方方案不存在: {preset_id}")
+    return {"deleted": True, "id": preset_id}
 
 
 @app.get("/api/tasks/{task_id}", response_model=TaskResponse)

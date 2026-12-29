@@ -47,6 +47,12 @@ export type FrameStyle = "blur_bg" | "solid_bg" | "none";
 export type ColorPreset = "none" | "vivid" | "warm";
 export type SubtitleMode = "zh_only";
 
+/** 字幕来源：语音转写 / 平台原文轨 / 画面硬字幕 OCR（成片保留原硬字幕不遮挡）。 */
+export type SubtitleSource = "asr" | "platform" | "ocr";
+
+/** 画面硬字幕 OCR 的字幕区域 ROI 预设（按画面高度比例裁切）。 */
+export type HardsubRoiPreset = "bottom" | "lower_mid" | "top";
+
 /** 原片语种：ko 韩语 / ja 日语 / en 英语 / auto 由 whisper 自动检测。 */
 export type SourceLanguage = "ko" | "ja" | "en" | "auto";
 
@@ -147,6 +153,15 @@ export interface RemixRecipe {
   subtitle_style: SubtitleStyleConfig;
 }
 
+/** 已保存的二创配方方案（与 schemas.RecipePresetResponse 一致）。 */
+export interface RecipePreset {
+  id: string;
+  name: string;
+  recipe: RemixRecipe;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface TaskCreate {
   source_url: string;
   /**
@@ -176,6 +191,12 @@ export interface TaskCreate {
    * subtitle 与 narration 两种制作模式均可用。
    */
   use_platform_subtitles?: boolean;
+  /** 字幕来源：asr 语音转写（默认）/ platform 平台原文轨 / ocr 画面硬字幕识字 */
+  subtitle_source?: SubtitleSource;
+  /** 画面硬字幕 OCR 的字幕区域（subtitle_source=ocr 时生效，默认 bottom） */
+  hardsub_roi?: HardsubRoiPreset;
+  /** 创建任务时套用的配方方案 id；不存在返回 404 */
+  recipe_preset_id?: string | null;
   /** 百炼 qwen3-tts-flash 解说音色 */
   tts_voice?: string;
 }
@@ -240,6 +261,10 @@ export interface TaskResponse {
   creation_mode?: CreationMode;
   /** 平台原文轨模式：原文来自 YouTube 原文轨，跳过转写，中文由百炼大模型精翻 */
   use_platform_subtitles?: boolean;
+  /** 字幕来源：asr / platform / ocr */
+  subtitle_source?: SubtitleSource;
+  /** 画面硬字幕 OCR 的字幕区域预设 */
+  hardsub_roi?: HardsubRoiPreset;
   /** 百炼 qwen3-tts-flash 解说音色 */
   tts_voice?: string;
   /** AI 解说分镜脚本（仅 narration 模式） */

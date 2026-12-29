@@ -9,6 +9,7 @@
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import {
+  Bookmark,
   CircleAlert,
   CircleCheck,
   Crop,
@@ -16,8 +17,10 @@ import {
   Film,
   LoaderCircle,
   Play,
+  RefreshCw,
   Save,
   Square,
+  Trash2,
   Type,
   WandSparkles,
 } from "lucide-react";
@@ -26,6 +29,7 @@ import type {
   ColorPreset,
   FrameStyle,
   OutputPreset,
+  RecipePreset,
   RemixRecipe,
   SubtitleStyleConfig,
 } from "../types/api";
@@ -36,6 +40,7 @@ import {
   COLOR_PRESET_OPTIONS,
   FRAME_STYLE_OPTIONS,
   OUTPUT_PRESET_OPTIONS,
+  normalizeRecipe,
 } from "../lib/recipe";
 import { presetCanvasSize } from "../lib/format";
 import { RecipePreview } from "./RecipePreview";
@@ -296,6 +301,142 @@ export function RemixStudio({
     };
   }, []);
 
+  // ---- 配方方案（Recipe Presets）：轻量多方案栏 --------------------------
+  const [presets, setPresets] = useState<RecipePreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState("");
+  const [presetBusy, setPresetBusy] = useState(false);
+  const [presetMessage, setPresetMessage] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+  /** 另存为方案：行内输入名称（不用 window.prompt）。 */
+  const [savePresetOpen, setSavePresetOpen] = useState(false);
+  const [savePresetName, setSavePresetName] = useState("");
+  /** 覆盖更新 / 删除的行内二次确认（不用 window.confirm）。 */
+  const [overwriteConfirm, setOverwriteConfirm] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .listRecipePresets()
+      .then((list) => {
+        if (alive) setPresets(list);
+      })
+      .catch(() => {
+        if (alive) setPresets([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const selectedPreset = presets.find((p) => p.id === selectedPresetId) ?? null;
+
+  const resetPresetActions = () => {
+    setSavePresetOpen(false);
+    setOverwriteConfirm(false);
+    setDeleteConfirm(false);
+  };
+
+  /** 套用选中方案：normalizeRecipe；当前顶部标题非空时保留当前 top_title_text。 */
+  const applySelectedPreset = () => {
+    if (!selectedPreset) return;
+    const next = normalizeRecipe(selectedPreset.recipe);
+    const currentTopTitle = recipe.frame.top_title_text;
+    const keepTopTitle = currentTopTitle.trim().length > 0;
+    if (keepTopTitle) {
+      next.frame = { ...next.frame, top_title_text: currentTopTitle };
+    }
+    onRecipeChange(next);
+    resetPresetActions();
+    setPresetMessage({
+      kind: "ok",
+      text: `已套用方案「${selectedPreset.name}」${keepTopTitle ? "（保留当前顶部标题）" : ""}，记得点击「保存配方」`,
+    });
+  };
+
+  /** 另存为方案：行内输入名称后确认保存当前配方。 */
+  const saveAsPreset = async () => {
+    const name = savePresetName.trim();
+    if (!name) {
+      setPresetMessage({ kind: "error", text: "请填写方案名称（1~40 字）" });
+      return;
+    }
+    if (name.length > 40) {
+      setPresetMessage({ kind: "error", text: "方案名称不能超过 40 字" });
+      return;
+    }
+    setPresetBusy(true);
+    setPresetMessage(null);
+    try {
+      const created = await api.createRecipePreset(name, recipe);
+      setPresets((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+      setSelectedPresetId(created.id);
+      setSavePresetOpen(false);
+      setSavePresetName("");
+      setOverwriteConfirm(false);
+      setDeleteConfirm(false);
+      setPresetMessage({ kind: "ok", text: `已另存为方案「${created.name}」` });
+    } catch (cause) {
+      setPresetMessage({
+        kind: "error",
+        text: (cause as Error).message || "保存配方方案失败",
+      });
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  /** 覆盖更新选中方案：以当前配方覆写（二次确认后执行）。 */
+  const overwriteSelectedPreset = async () => {
+    if (!selectedPreset) return;
+    setPresetBusy(true);
+    setPresetMessage(null);
+    try {
+      const updated = await api.updateRecipePreset(
+        selectedPreset.name,
+        recipe,
+        selectedPreset.id,
+      );
+      setPresets((prev) => [
+        updated,
+        ...prev.filter((p) => p.id !== updated.id),
+      ]);
+      setOverwriteConfirm(false);
+      setDeleteConfirm(false);
+      setPresetMessage({ kind: "ok", text: `已覆盖更新方案「${updated.name}」` });
+    } catch (cause) {
+      setPresetMessage({
+        kind: "error",
+        text: (cause as Error).message || "覆盖更新配方方案失败",
+      });
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  /** 删除选中方案（行内二次确认后执行）。 */
+  const deleteSelectedPreset = async () => {
+    if (!selectedPreset) return;
+    setPresetBusy(true);
+    setPresetMessage(null);
+    try {
+      await api.deleteRecipePreset(selectedPreset.id);
+      setPresets((prev) => prev.filter((p) => p.id !== selectedPreset.id));
+      setSelectedPresetId("");
+      resetPresetActions();
+      setPresetMessage({ kind: "ok", text: `已删除方案「${selectedPreset.name}」` });
+    } catch (cause) {
+      setPresetMessage({
+        kind: "error",
+        text: (cause as Error).message || "删除配方方案失败",
+      });
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
   /** 选曲：选中即给出垫底用的默认音量（此前为 0 时），取消选曲保留音量设置。 */
   const changeBgmKey = (key: string) => {
     const nextVolume =
@@ -376,6 +517,192 @@ export function RemixStudio({
           <span className="font-mono text-[11px] text-zinc-500">
             task {taskId.slice(0, 8) || "—"}
           </span>
+        </div>
+
+        {/* 配方方案：下拉选择 + 套用 / 另存为 / 覆盖更新 / 删除（行内确认） */}
+        <div className="studio-panel flex flex-col gap-2 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
+              <Bookmark className="h-3.5 w-3.5 text-brand-300" aria-hidden="true" />
+              配方方案
+            </span>
+            <select
+              aria-label="选择已保存的配方方案"
+              className="studio-input min-w-[150px] flex-1 text-xs"
+              value={selectedPresetId}
+              onChange={(event) => {
+                setSelectedPresetId(event.target.value);
+                resetPresetActions();
+                setPresetMessage(null);
+              }}
+            >
+              <option value="">
+                {presets.length > 0 ? "选择已保存的配方方案…" : "暂无已保存的配方方案"}
+              </option>
+              {presets.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="studio-btn text-xs"
+              disabled={!selectedPreset || presetBusy}
+              onClick={applySelectedPreset}
+              title="套用选中方案到当前配方（保留当前顶部标题；保存配方后生效）"
+            >
+              套用
+            </button>
+            <button
+              type="button"
+              className="studio-btn inline-flex items-center gap-1 text-xs"
+              disabled={presetBusy}
+              onClick={() => {
+                setSavePresetOpen((v) => !v);
+                setOverwriteConfirm(false);
+                setDeleteConfirm(false);
+                setPresetMessage(null);
+              }}
+            >
+              <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
+              另存为方案
+            </button>
+            {selectedPreset ? (
+              <button
+                type="button"
+                className="studio-btn inline-flex items-center gap-1 text-xs"
+                disabled={presetBusy}
+                onClick={() => {
+                  setOverwriteConfirm((v) => !v);
+                  setDeleteConfirm(false);
+                }}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                覆盖更新
+              </button>
+            ) : null}
+            {selectedPreset ? (
+              <button
+                type="button"
+                className="studio-btn inline-flex items-center gap-1 text-xs text-rose-300 hover:border-rose-700"
+                disabled={presetBusy}
+                onClick={() => {
+                  setDeleteConfirm((v) => !v);
+                  setOverwriteConfirm(false);
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                删除
+              </button>
+            ) : null}
+          </div>
+
+          {savePresetOpen ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900/70 px-2.5 py-2">
+              <input
+                aria-label="新配方方案名称"
+                value={savePresetName}
+                onChange={(event) => setSavePresetName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void saveAsPreset();
+                  }
+                }}
+                placeholder="输入方案名称（1~40 字）"
+                maxLength={40}
+                className="studio-input min-w-[160px] flex-1 text-xs"
+                autoFocus
+              />
+              <button
+                type="button"
+                className="studio-btn-primary text-xs"
+                disabled={presetBusy}
+                onClick={() => void saveAsPreset()}
+              >
+                {presetBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
+                确认保存
+              </button>
+              <button
+                type="button"
+                className="studio-btn text-xs"
+                disabled={presetBusy}
+                onClick={() => {
+                  setSavePresetOpen(false);
+                  setSavePresetName("");
+                }}
+              >
+                取消
+              </button>
+            </div>
+          ) : null}
+
+          {overwriteConfirm && selectedPreset ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-700/70 bg-amber-950/30 px-2.5 py-2 text-xs text-amber-200">
+              <span>确认以当前配方覆盖方案「{selectedPreset.name}」？</span>
+              <span className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="studio-btn-primary text-xs"
+                  disabled={presetBusy}
+                  onClick={() => void overwriteSelectedPreset()}
+                >
+                  {presetBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
+                  确认覆盖
+                </button>
+                <button
+                  type="button"
+                  className="studio-btn text-xs"
+                  disabled={presetBusy}
+                  onClick={() => setOverwriteConfirm(false)}
+                >
+                  取消
+                </button>
+              </span>
+            </div>
+          ) : null}
+
+          {deleteConfirm && selectedPreset ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-800/70 bg-rose-950/40 px-2.5 py-2 text-xs text-rose-200">
+              <span>确认删除方案「{selectedPreset.name}」？此操作不可恢复。</span>
+              <span className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="studio-btn-primary text-xs"
+                  disabled={presetBusy}
+                  onClick={() => void deleteSelectedPreset()}
+                >
+                  {presetBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
+                  确认删除
+                </button>
+                <button
+                  type="button"
+                  className="studio-btn text-xs"
+                  disabled={presetBusy}
+                  onClick={() => setDeleteConfirm(false)}
+                >
+                  取消
+                </button>
+              </span>
+            </div>
+          ) : null}
+
+          {presetMessage ? (
+            <p
+              role="status"
+              className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                presetMessage.kind === "ok"
+                  ? "border-emerald-800/70 bg-emerald-950/40 text-emerald-300"
+                  : "border-rose-800/70 bg-rose-950/40 text-rose-300"
+              }`}
+            >
+              {presetMessage.text}
+            </p>
+          ) : null}
+          <p className="px-0.5 text-[10px] leading-relaxed text-zinc-600">
+            配方方案保存的是整份二创配方（画幅 / 背景装饰 / 特效 / 字幕样式）；套用后需点击「保存配方」写入当前任务。
+          </p>
         </div>
 
       {/* 1. 画幅 */}

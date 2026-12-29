@@ -23,6 +23,7 @@ import type {
   LoginSourceInfo,
   NarrationSegment,
   PublishMeta,
+  RecipePreset,
   RemixRecipe,
   SubtitleItem,
   TaskCreate,
@@ -175,6 +176,37 @@ export const api = {
    */
   bgmTrackAudioUrl(key: string): string {
     return `/api/system/bgm-tracks/${encodeURIComponent(key)}/audio`;
+  },
+
+  // ---- 二创配方方案（Recipe Presets）-----------------------------------
+
+  /** 列出全部配方方案（按 updated_at 倒序）。 */
+  listRecipePresets(): Promise<RecipePreset[]> {
+    return request<RecipePreset[]>("/recipe-presets");
+  },
+
+  /** 新建配方方案（name 去首尾空白后 1~40 字，空名返回 422）。 */
+  createRecipePreset(name: string, recipe: RemixRecipe): Promise<RecipePreset> {
+    return request<RecipePreset>("/recipe-presets", {
+      method: "POST",
+      body: JSON.stringify({ name, recipe }),
+    });
+  },
+
+  /** 覆盖更新配方方案（不存在返回 404）。 */
+  updateRecipePreset(name: string, recipe: RemixRecipe, id: string): Promise<RecipePreset> {
+    return request<RecipePreset>(`/recipe-presets/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ name, recipe }),
+    });
+  },
+
+  /** 删除配方方案（不存在返回 404）。 */
+  deleteRecipePreset(id: string): Promise<{ deleted: boolean; id: string }> {
+    return request<{ deleted: boolean; id: string }>(
+      `/recipe-presets/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    );
   },
 
   // ---- 预留端点（后端对应模块落地后即可用）------------------------------

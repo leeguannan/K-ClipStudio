@@ -67,6 +67,7 @@ from .workers.asr import resolve_asr_engine
 from .workers.ass_builder import build_ass_file
 from .workers import bgm as bgm_library
 from .workers.downloader import DownloadOutcome, MediaInfo, VideoDownloader
+from .workers import hardsub_ocr
 from .workers.platform_subs import (
     PlatformSubtitleError,
     build_source_subtitles_from_file,
@@ -378,6 +379,9 @@ class Orchestrator:
         creation_mode: str = "subtitle",
         tts_voice: str = "Vivian",
         use_platform_subtitles: bool = False,
+        recipe: RemixRecipe | None = None,
+        subtitle_source: str | None = None,
+        hardsub_roi: str = "bottom",
     ) -> TaskResponse:
         # demucs 人声分离的默认值由服务端决定：请求体留空（None）时沿用
         # ``KCLIP_DEFAULT_DEMUCS``（默认 0 = 关闭），显式 true/false 则覆盖。
@@ -385,6 +389,12 @@ class Orchestrator:
         # 部署侧可用 KCLIP_DEFAULT_DEMUCS=1 让新任务默认勾上人声分离。
         if demucs_enabled is None:
             demucs_enabled = env_flag("KCLIP_DEFAULT_DEMUCS", False)
+        # 字幕来源归一化：显式传入优先；未传时由旧字段 use_platform_subtitles 推导。
+        if subtitle_source is None:
+            subtitle_source = "platform" if use_platform_subtitles else "asr"
+        if subtitle_source not in ("asr", "platform", "ocr"):
+            subtitle_source = "asr"
+        use_platform_subtitles = subtitle_source == "platform"
         task_id = uuid.uuid4().hex[:12]
         workdir = self.tasks_root / task_id
         workdir.mkdir(parents=True, exist_ok=True)
@@ -402,6 +412,9 @@ class Orchestrator:
             creation_mode=creation_mode,
             tts_voice=tts_voice,
             use_platform_subtitles=use_platform_subtitles,
+            recipe=recipe,
+            subtitle_source=subtitle_source,
+            hardsub_roi=hardsub_roi,
         )
         await self._publish(task_id, EventType.LOG, "任务已创建，进入队列")
         return task
@@ -696,14 +709,20 @@ class Orchestrator:
             task_id, status=TaskStatus.AUDIO_PROCESSING, progress=0.0
         )
 
-        # 平台字幕模式不跑 ASR：本阶段只兑现人工剪裁与代理片重建，不提 16kHz 音频。
-        if task.use_platform_subtitles:
+        # 平台原文轨 / 画面硬字幕模式都不跑 ASR：本阶段只兑现人工剪裁与代理片重建，
+        # 不提 16kHz 音频（OCR 在剪裁之后执行，天然对齐剪裁后的时间轴）。
+        if task.use_platform_subtitles or task.subtitle_source == "ocr":
             new_source = await self._apply_trim_plan(task_id, task, workdir)
             if new_source is not None:
                 task = await self._require_task(task_id)
             await self.db.update_task(task_id, progress=100.0)
+            skip_msg = (
+                "平台字幕模式：跳过音频提取"
+                if task.use_platform_subtitles
+                else "画面硬字幕模式：跳过音频提取"
+            )
             await self._publish_progress(
-                task_id, "平台字幕模式：跳过音频提取",
+                task_id, skip_msg,
                 {"progress": 100.0, "stage": TaskStatus.AUDIO_PROCESSING.value},
             )
             return
@@ -1048,6 +1067,36 @@ class Orchestrator:
             await self.db.update_task(task_id, progress=100.0)
             return
 
+        # 画面硬字幕模式：跳过 ASR（不提取音频），在剪裁后的源片上做 OCR 提取硬字幕。
+        if task.subtitle_source == "ocr":
+            if TaskStatus.TRANSCRIBING in task.completed_stages and task.subtitles:
+                await self._publish(
+                    task_id, EventType.LOG,
+                    f"硬字幕已存在，断点跳过硬字幕识别阶段（已有 {len(task.subtitles)} 条字幕）",
+                )
+                await self.db.update_task(task_id, progress=100.0)
+                return
+            await self.db.update_task(
+                task_id, status=TaskStatus.TRANSCRIBING, progress=0.0
+            )
+            await self._publish(
+                task_id, EventType.LOG,
+                "画面硬字幕模式：跳过语音转写，开始硬字幕 OCR 提取",
+                {"stage": TaskStatus.TRANSCRIBING.value, "hardsub_roi": task.hardsub_roi},
+            )
+            on_progress = self._stage_progress(task_id, TaskStatus.TRANSCRIBING)
+            items = await self._extract_hardsub(task_id, task, workdir, on_progress)
+            await self.db.update_task(
+                task_id,
+                subtitles=[item.model_dump() for item in items],
+                progress=100.0,
+            )
+            await self._publish_progress(
+                task_id, f"硬字幕识别完成，共 {len(items)} 条",
+                {"progress": 100.0, "stage": TaskStatus.TRANSCRIBING.value},
+            )
+            return
+
         # 断点：阶段已完成且字幕已落库则跳过。
         if TaskStatus.TRANSCRIBING in task.completed_stages and task.subtitles:
             await self._publish(task_id, EventType.LOG, "字幕已存在，断点跳过转写阶段")
@@ -1091,6 +1140,41 @@ class Orchestrator:
         await self._publish_progress(
             task_id, f"字幕生成完成，共 {len(items)} 条",
             {"progress": 100.0, "stage": TaskStatus.TRANSCRIBING.value},
+        )
+
+    async def _extract_hardsub(
+        self,
+        task_id: str,
+        task: TaskResponse,
+        workdir: Path,
+        on_progress: Any,
+    ) -> list[SubtitleItem]:
+        """画面硬字幕 OCR：在剪裁后的源片上检测、裁图并调用百炼视觉模型抄写原文。"""
+        source: Path | None = Path(task.source_path) if task.source_path else None
+        if source is None or not source.is_file():
+            proxy = Path(task.proxy_path) if task.proxy_path else None
+            if proxy is not None and proxy.is_file():
+                source = proxy
+            else:
+                raise TaskConflictError("画面硬字幕模式缺少可用的视频文件：请重新下载或重试")
+        caps = await self.renderer.probe_capabilities()
+        ffmpeg = caps.get("path") or shutil.which("ffmpeg")
+        ffprobe = caps.get("ffprobe_path") or shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            raise TaskConflictError("画面硬字幕模式需要 ffmpeg 与 ffprobe：请安装 ffmpeg-full 后重试")
+        duration = float((task.media_info or {}).get("duration") or 0.0) or None
+        await self._publish(
+            task_id, EventType.LOG,
+            f"画面硬字幕 OCR：源片 {source.name}，ROI 预设 {task.hardsub_roi}",
+            {"stage": TaskStatus.TRANSCRIBING.value, "hardsub_roi": task.hardsub_roi},
+        )
+        return await hardsub_ocr.extract_hardsub_subtitles(
+            ffmpeg,
+            ffprobe,
+            source,
+            duration,
+            task.hardsub_roi,
+            on_progress=on_progress,
         )
 
     async def _transcribe_with_bailian(
