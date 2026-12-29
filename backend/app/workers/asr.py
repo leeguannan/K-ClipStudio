@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import importlib.util
 import json
 import logging
@@ -42,6 +43,12 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
 from ..schemas import SubtitleItem
+from .vad import (
+    detect_speech_segments,
+    mute_non_speech_wav,
+    slice_wav_segments,
+    wav_duration_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +114,28 @@ SHORT_SEGMENT_MAX_CHARS = 24
 # 判定“孤立非源语种幻觉词”的时长与字符数上限（如片头的 Truck / MBC）。
 ISOLATED_HALLUCINATION_MAX_SECONDS = 0.8
 ISOLATED_HALLUCINATION_MAX_CHARS = 20
+# ---- v3.13 幻听过滤增强：纯音乐装饰行 / 片尾 BGM 套话 / 重复循环 -----------
+
+# 纯音乐 / 装饰符号行：整行只由这些符号、空白或标点组成时整行丢弃。
+DECORATIVE_HALLUCINATION_SYMBOLS = "♪♫♩♬🎵🎶"
+# 常见的片尾 / BGM 套话（归一化：小写 + 仅保留字母数字）。
+_END_CARD_HALLUCINATION_PHRASES = (
+    "시청해주셔서감사합니다",
+    "구독과좋아요",
+    "다음영상에서만나요",
+    "mbc뉴스",
+    "자막제공",
+    "thankyouforwatching",
+    "thanksforwatching",
+    "subscribetomychannel",
+    "ご視聴ありがとうございました",
+)
+# 套话过滤仅在低置信度时生效，避免误删真实台词。
+_END_CARD_NO_SPEECH_THRESHOLD = 0.5
+_END_CARD_AVG_LOGPROB_THRESHOLD = -0.8
+_END_CARD_SIMILAR_RATIO = 0.9
+# whisper segment.compression_ratio 超过该值视为重复循环幻觉。
+LOOP_COMPRESSION_RATIO_THRESHOLD = 2.4
 # ---- v3.2 字幕质量专项：句子级保留 + 鬼畜重复过滤 ------------------------
 
 # 百炼 ``sentences[]`` 单句时长不超过该值时**整句原样保留**（不再拆词重拼），
@@ -225,6 +254,9 @@ result = mlx_whisper.transcribe(
     path_or_hf_repo=model_name,
     word_timestamps=True,
     condition_on_previous_text=False,
+    no_speech_threshold=0.6,
+    logprob_threshold=-1.0,
+    compression_ratio_threshold=2.2,
     **kwargs,
 )
 with open(out_json, "w", encoding="utf-8") as fh:
@@ -439,6 +471,41 @@ class AudioProcessor:
         )
 
 
+def _bool_env(key: str, default: bool) -> bool:
+    raw = os.environ.get(key)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() not in ("0", "false", "no", "off", "none", "disabled")
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(float(seconds))))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def _shift_segments(segments: list[Any], offset: float) -> list[dict[str, Any]]:
+    """把子片段 whisper segments（含 words）的时间戳整体加上原片偏移。"""
+    shifted: list[dict[str, Any]] = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        seg = dict(segment)
+        seg["start"] = _to_float(seg.get("start")) + offset
+        seg["end"] = _to_float(seg.get("end")) + offset
+        words = seg.get("words")
+        if isinstance(words, list):
+            new_words: list[Any] = []
+            for word in words:
+                if isinstance(word, dict):
+                    item = dict(word)
+                    item["start"] = _to_float(word.get("start")) + offset
+                    item["end"] = _to_float(word.get("end")) + offset
+                    new_words.append(item)
+            seg["words"] = new_words
+        shifted.append(seg)
+    return shifted
+
+
 class KoreanASR:
     """原片语种转写编排器：隔离子进程跑 mlx-whisper，主进程做字幕切分后处理。"""
 
@@ -517,6 +584,7 @@ class KoreanASR:
         on_progress: ProgressHook | None = None,
         initial_prompt: str | None = None,
         language: str | None = None,
+        vad_enabled: bool | None = None,
     ) -> list[SubtitleItem]:
         """对**已准备好的** 16kHz WAV 直接转写，返回 ``zh=""`` 的原文字幕。
 
@@ -539,9 +607,59 @@ class KoreanASR:
         if not wav_path.is_file():
             raise ASRError(f"待转写的音频不存在: {wav_path}")
         effective_language = self._resolve_language(language)
+        # VAD 开关：显式参数优先；未传时读 env KCLIP_ASR_VAD（默认 True）。
+        use_vad = (
+            _bool_env("KCLIP_ASR_VAD", True) if vad_enabled is None else bool(vad_enabled)
+        )
 
         raw_json: Path | None = None
+        vad_dir: Path | None = None
         try:
+            if use_vad:
+                segments, backend = await asyncio.to_thread(
+                    detect_speech_segments, wav_path, return_backend=True
+                )
+                duration = await asyncio.to_thread(wav_duration_seconds, wav_path)
+                if segments:
+                    kept = sum(max(0.0, e - s) for s, e in segments)
+                    pct = (kept / duration * 100.0) if duration > 0 else 0.0
+                    logger.info(
+                        "VAD 语音活动检测（%s）：%s → %d 段 / %.1fs (%.1f%%)",
+                        backend, _format_duration(duration), len(segments), kept, pct,
+                    )
+                    vad_dir = workdir / f".vad_segments_{uuid.uuid4().hex[:8]}"
+                    slices = await asyncio.to_thread(
+                        slice_wav_segments, wav_path, segments, vad_dir
+                    )
+                    raw_segments: list[dict[str, Any]] = []
+                    for seg_start, _seg_end, seg_wav in slices:
+                        seg_json = workdir / f".whisper_seg_{uuid.uuid4().hex}.json"
+                        try:
+                            seg_raw = await self._run_whisper_subprocess(
+                                seg_wav, seg_json, on_progress,
+                                initial_prompt=initial_prompt,
+                                language=effective_language,
+                            )
+                        finally:
+                            seg_json.unlink(missing_ok=True)
+                        raw_segments.extend(
+                            _shift_segments(seg_raw.get("segments") or [], float(seg_start))
+                        )
+                    items = build_subtitles(
+                        {"segments": raw_segments}, language=effective_language
+                    )
+                    if on_progress:
+                        on_progress(100.0, f"转写完成，共 {len(items)} 条字幕")
+                    logger.info(
+                        "VAD 分段转写完成（语种 %s）：%d 段语音 → %d 条字幕",
+                        effective_language, len(slices), len(items),
+                    )
+                    return items
+                logger.warning(
+                    "VAD 未检出任何语音段（%s，原片 %s），回退整片转写以避免漏掉极低音量内容",
+                    backend, _format_duration(duration),
+                )
+
             raw_json = workdir / f".whisper_raw_{uuid.uuid4().hex}.json"
             raw = await self._run_whisper_subprocess(
                 wav_path, raw_json, on_progress,
@@ -556,6 +674,9 @@ class KoreanASR:
         finally:
             if raw_json is not None:
                 raw_json.unlink(missing_ok=True)
+            if vad_dir is not None:
+                # 铁律：临时子 WAV 目录在成功/失败路径都彻底清理。
+                shutil.rmtree(vad_dir, ignore_errors=True)
 
     async def _run_whisper_subprocess(
         self,
@@ -761,6 +882,7 @@ class BailianFileTransASR:
         on_progress: ProgressHook | None = None,
         context: str | None = None,
         language: str | None = None,
+        vad_enabled: bool | None = None,
     ) -> list[SubtitleItem]:
         """对 16kHz WAV 走云端高精度转写，返回 ``zh=""`` 的原文字幕列表。
 
@@ -774,11 +896,40 @@ class BailianFileTransASR:
         if not wav_path.is_file():
             raise ASRError(f"待转写的音频不存在: {wav_path}")
         effective_language = self._resolve_language(language)
+        # VAD 开关：显式参数优先；未传时读 env KCLIP_ASR_VAD（默认 True）。
+        use_vad = (
+            _bool_env("KCLIP_ASR_VAD", True) if vad_enabled is None else bool(vad_enabled)
+        )
 
         upload_mp3 = workdir / _ASR_UPLOAD_MP3_NAME
+        vad_muted: Path | None = None
         file_id: str | None = None
         try:
-            await self._compress_to_mp3(wav_path, upload_mp3, on_progress)
+            effective_wav = wav_path
+            if use_vad:
+                segments, backend = await asyncio.to_thread(
+                    detect_speech_segments, wav_path, return_backend=True
+                )
+                duration = await asyncio.to_thread(wav_duration_seconds, wav_path)
+                if segments:
+                    kept = sum(max(0.0, e - s) for s, e in segments)
+                    pct = (kept / duration * 100.0) if duration > 0 else 0.0
+                    logger.info(
+                        "云端转写 VAD 语音活动检测（%s）：%s → %d 段 / %.1fs (%.1f%%)，"
+                        "非语音段将置零静音（总时长不变）",
+                        backend, _format_duration(duration), len(segments), kept, pct,
+                    )
+                    vad_muted = workdir / f".asr_vad_muted_{uuid.uuid4().hex[:8]}.wav"
+                    await asyncio.to_thread(
+                        mute_non_speech_wav, wav_path, segments, vad_muted
+                    )
+                    effective_wav = vad_muted
+                else:
+                    logger.warning(
+                        "VAD 未检出任何语音段（%s，原片 %s），上传完整音频以避免漏掉极低音量内容",
+                        backend, _format_duration(duration),
+                    )
+            await self._compress_to_mp3(effective_wav, upload_mp3, on_progress)
             file_id, remote_url = await self._upload_to_relay(upload_mp3, on_progress)
             raw = await self._transcribe_remote(
                 remote_url, effective_language, context, on_progress
@@ -793,6 +944,8 @@ class BailianFileTransASR:
             if file_id:
                 await self._delete_relay_file(file_id)
             upload_mp3.unlink(missing_ok=True)
+            if vad_muted is not None:
+                vad_muted.unlink(missing_ok=True)
 
     # ---- 内部步骤 ---------------------------------------------------------
 
@@ -1440,6 +1593,14 @@ def build_subtitles(raw: dict[str, Any], language: str = "ko") -> list[SubtitleI
         if segment.get("verbatim"):
             # 整句保留段：先收口前面积压的词流，保证条目顺序与时间轴一致。
             flush_pending()
+            verbatim_text = str(segment.get("text") or "")
+            if (
+                _is_decorative_music_text(verbatim_text)
+                or _is_compression_loop(segment)
+                or _is_end_card_hallucination(verbatim_text, segment)
+            ):
+                # v3.13：百炼整句链路同样丢弃纯音乐行 / 重复循环 / 低置信度片尾套话。
+                continue
             _append_item(
                 items,
                 str(segment.get("text") or ""),
@@ -1644,6 +1805,8 @@ def _append_item(
     text = text.strip()
     if not text:
         return
+    if _is_decorative_music_text(text):
+        return
     start = round(start, _TIME_ROUND)
     end = round(end, _TIME_ROUND)
     # 防御：极端情况下词级 end==start，补 50ms 满足 SubtitleItem 校验。
@@ -1707,6 +1870,50 @@ def _extract_words(raw: dict[str, Any]) -> list[dict[str, float | str]]:
     return words
 
 
+def _normalize_end_card_text(text: str) -> str:
+    """套话归一化：小写 + 仅保留字母数字（去空白、标点、音乐符号）。"""
+    return "".join(ch for ch in text.casefold() if ch.isalnum())
+
+
+def _is_decorative_music_text(text: str) -> bool:
+    """整行只含音乐装饰符号 / 空白 / 标点（无任何字母数字）时判为纯音乐行。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    return all(
+        ch in DECORATIVE_HALLUCINATION_SYMBOLS
+        or ch.isspace()
+        or unicodedata.category(ch).startswith(("P", "S"))
+        for ch in stripped
+    )
+
+
+def _is_end_card_hallucination(text: str, segment: Mapping[str, Any]) -> bool:
+    """片尾 / BGM 套话过滤：归一化后全等或高度相似，且仅在低置信度时丢弃。"""
+    norm = _normalize_end_card_text(text)
+    if not norm:
+        return False
+    matched = any(
+        norm == phrase
+        or difflib.SequenceMatcher(None, norm, phrase).ratio() >= _END_CARD_SIMILAR_RATIO
+        for phrase in _END_CARD_HALLUCINATION_PHRASES
+    )
+    if not matched:
+        return False
+    no_speech = _to_optional_float(segment.get("no_speech_prob"))
+    avg_logprob = _to_optional_float(segment.get("avg_logprob"))
+    return (
+        (no_speech is not None and no_speech >= _END_CARD_NO_SPEECH_THRESHOLD)
+        or (avg_logprob is not None and avg_logprob <= _END_CARD_AVG_LOGPROB_THRESHOLD)
+    )
+
+
+def _is_compression_loop(segment: Mapping[str, Any]) -> bool:
+    """compression_ratio 过高（> 2.4）视为重复循环幻觉。"""
+    ratio = _to_optional_float(segment.get("compression_ratio"))
+    return ratio is not None and ratio > LOOP_COMPRESSION_RATIO_THRESHOLD
+
+
 def _is_hallucination_segment(segment: dict[str, Any]) -> bool:
     """判断整段是否为 whisper 幻觉（静音/BGM 幻听），用于段级丢弃。
 
@@ -1716,6 +1923,14 @@ def _is_hallucination_segment(segment: dict[str, Any]) -> bool:
     text = str(segment.get("text") or "")
     if not text:
         return False
+
+    # v3.13 幻听过滤增强：纯音乐装饰行 / 重复循环 / 低置信度片尾套话，先于长短豁免。
+    if _is_decorative_music_text(text):
+        return True
+    if _is_compression_loop(segment):
+        return True
+    if _is_end_card_hallucination(text, segment):
+        return True
 
     has_source_text = bool(_SOURCE_TEXT_RE.search(text))
     compact = "".join(

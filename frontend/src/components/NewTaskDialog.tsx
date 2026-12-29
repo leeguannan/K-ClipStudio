@@ -579,7 +579,11 @@ export function NewTaskDialog({
                     ? "画面硬字幕模式不跑语音转写，人声分离不会生效；成片保留原字幕不遮挡。"
                     : "平台原文模式不跑语音转写，人声分离不会生效。"}
                 </p>
-              ) : null}
+              ) : (
+                <p className="px-1 text-[10px] leading-relaxed text-zinc-600">
+                  长 BGM / 少量说话视频建议勾选人声分离（后端默认自动叠加 VAD 语音切片屏蔽纯音乐段）。
+                </p>
+              )}
               <label
                 className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
                   form.autoPipeline

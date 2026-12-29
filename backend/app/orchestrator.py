@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -1141,15 +1142,31 @@ class Orchestrator:
                 await self._prepare_audio_input(task_id, task, workdir)
             # 引擎解析失败（显式云端却缺配置）在这里抛出，**不回退**本地。
             engine = resolve_asr_engine()
+            # VAD 语音活动检测（屏蔽纯音乐段）：ASR 链路统一开关，读 env KCLIP_ASR_VAD（默认 True）。
+            vad_enabled = env_flag("KCLIP_ASR_VAD", True)
+            if vad_enabled:
+                if task.demucs_enabled:
+                    await self._publish(
+                        task_id, EventType.LOG,
+                        "已启用 Demucs 人声分离 + VAD 语音切片（屏蔽纯音乐段，提升轻声台词召回）",
+                    )
+                else:
+                    await self._publish(
+                        task_id, EventType.LOG,
+                        "已启用 VAD 语音切片（屏蔽纯音乐段，提升轻声台词召回）",
+                    )
             if engine == ASR_ENGINE_BAILIAN:
                 items = await self._transcribe_with_bailian(
-                    task_id, task, workdir, asr_input, on_progress
+                    task_id, task, workdir, asr_input, on_progress,
+                    vad_enabled=vad_enabled,
                 )
             else:
-                items = await self.asr.transcribe_audio(
-                    asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
+                items = await self._call_transcribe_audio(
+                    self.asr, asr_input, workdir,
+                    self._milestone_hook(on_progress, 10.0, 95.0),
                     initial_prompt=self._build_asr_prompt(task, workdir),
                     language=task.source_language,
+                    vad_enabled=vad_enabled,
                 )
         finally:
             # 铁律：转写结束（成功或失败）立即删除临时 WAV，释放 512GB SSD 空间。
@@ -1211,6 +1228,7 @@ class Orchestrator:
         workdir: Path,
         asr_input: Path,
         on_progress: Any,
+        vad_enabled: bool = True,
     ) -> list[SubtitleItem]:
         """走云端百炼长音频转写；失败时回退本地 mlx-whisper。
 
@@ -1218,10 +1236,12 @@ class Orchestrator:
         :func:`resolve_asr_engine` 阶段直接报错，不走这里。
         """
         try:
-            return await self.bailian_asr.transcribe_audio(
+            return await self._call_transcribe_audio(
+                self.bailian_asr,
                 asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
                 context=self._build_asr_context(task, workdir),
                 language=task.source_language,
+                vad_enabled=vad_enabled,
             )
         except ASRError as exc:
             detail = self._scrub_secrets(str(exc))
@@ -1229,11 +1249,33 @@ class Orchestrator:
             await self._publish(
                 task_id, EventType.LOG, f"云端转写失败，回退本地转写：{detail}"
             )
-            return await self.asr.transcribe_audio(
+            return await self._call_transcribe_audio(
+                self.asr,
                 asr_input, workdir, self._milestone_hook(on_progress, 10.0, 95.0),
                 initial_prompt=self._build_asr_prompt(task, workdir),
                 language=task.source_language,
+                vad_enabled=vad_enabled,
             )
+
+    @staticmethod
+    async def _call_transcribe_audio(
+        worker: Any, *args: Any, vad_enabled: bool = True, **kwargs: Any
+    ) -> list[SubtitleItem]:
+        """调用 ASR 工作器的 ``transcribe_audio``，按签名兼容地透传 ``vad_enabled``。
+
+        自定义测试桩 / 旧子类若未声明 ``vad_enabled`` 也不抛 TypeError（向后兼容）。
+        """
+        try:
+            params = inspect.signature(worker.transcribe_audio).parameters.values()
+            accepts = any(
+                p.name == "vad_enabled" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params
+            )
+        except (TypeError, ValueError):
+            accepts = False
+        if accepts:
+            kwargs["vad_enabled"] = vad_enabled
+        return await worker.transcribe_audio(*args, **kwargs)
 
     @staticmethod
     def _scrub_secrets(text: str) -> str:
